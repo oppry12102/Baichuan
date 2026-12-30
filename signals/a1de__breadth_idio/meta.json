@@ -1,0 +1,14 @@
+{
+  "author": "a1de",
+  "name": "宽度状态特质波动",
+  "thesis": "市场60日均线宽度大于50%时承担个股特质波动，宽度不足时转向低特质波动；个股残差与Beta严格对齐指数交易日，表达风险偏好状态下的风险补偿切换。",
+  "top_n": 20,
+  "horizon_days": 20,
+  "weighting": "equal",
+  "params": {
+    "breadth_ma": 60,
+    "breadth_threshold": 0.5,
+    "residual_window": 60,
+    "min_pairs": 55
+  }
+}
