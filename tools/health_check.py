@@ -232,6 +232,24 @@ def check():
     if s2.get("asof") and asof and s2.get("asof") != asof:
         add("asof_consistency", WARN, f"status.asof={s2.get('asof')} vs computed {asof}")
 
+    # I. 执行方式（盘中实时 vs 日线回放）
+    try:
+        ex = (cfg.get("execution") or {})
+        mode = str(ex.get("mode") or "daily_replay")
+        ist = C.read_json(os.path.join(BASE, "state", "intraday_status.json"), {}) or {}
+        mr = (C.read_json(os.path.join(BASE, "state", "mother_curve.json"), []) or [])
+        last_path = mr[-1].get("exec_path") if mr else None
+        detail = (f"mode={mode} bar_minutes={ex.get('bar_minutes', 5)} "
+                  f"last_curve_exec_path={last_path} intraday_phase={ist.get('phase')} "
+                  f"intraday_date={ist.get('date')} last_bar_ts={ist.get('last_bar_ts')} "
+                  f"fills_today={ist.get('fills_today')} errors={len(ist.get('errors') or [])}")
+        lvl = OK
+        if mode == "intraday" and str(ist.get("phase")) == "error":
+            lvl = WARN
+        add("execution_mode", lvl, detail)
+    except Exception as e:
+        add("execution_mode", WARN, f"{type(e).__name__}: {e}")
+
     res["verdict"] = FAIL if any(c["level"] == FAIL for c in res["checks"]) else (
         WARN if any(c["level"] == WARN for c in res["checks"]) else OK)
     return res

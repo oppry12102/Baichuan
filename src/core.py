@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 import common as C
 import market as M
 import allocator as A
+import minute as MIN
 
 STATE_DIR = os.path.join(C.BASE, "state")
 LEDGERS_DIR = os.path.join(STATE_DIR, "ledgers")
@@ -43,6 +44,24 @@ SID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 # 进程内缓存 Engine 实例，避免每次结算全量重放账本
 _ENG_CACHE = {}
 _HEAL_THREAD_LOCK = threading.Lock()
+# 盘中实时执行 loop 与 15:30 收盘 settle 的进程内互斥（同一 Engine 不能同时被两边写）
+EXEC_LOCK = threading.RLock()
+INTRADAY_STATUS_P = os.path.join(STATE_DIR, "intraday_status.json")
+
+
+def in_trading_window(now=None):
+    """交易日盘中窗口（保守按周一至周五钟点）：09:00–15:30 北京时间。"""
+    now = now or C.now_bj()
+    if now.weekday() >= 5:
+        return False
+    hms = now.strftime("%H:%M:%S")
+    return "09:00:00" <= hms < "15:30:00"
+
+
+def intraday_now(now=None):
+    """盘中执行窗口：交易日 09:30–15:30（分钟 bar 09:35 首根可用）。"""
+    now = now or C.now_bj()
+    return now.weekday() < 5 and "09:30:00" <= now.strftime("%H:%M:%S") < "15:30:00"
 
 
 def write_status(**kw):
@@ -124,11 +143,12 @@ def restore_marks_for_target(e, asof, target):
     a price-priming mechanism.  This function only restores in-memory marks from
     the already stored, point-in-time daily cache; it writes no ledger events.
     """
-    if e.bars:
+    missing = [s for s in sorted((target or {}).keys()) if s not in e.bars]
+    if not missing:
         return
-    raw_map = M.ensure_bars(sorted((target or {}).keys()), C.load_config()["data"]["history_start"],
+    raw_map = M.ensure_bars(missing, C.load_config()["data"]["history_start"],
                             asof, cfg=C.load_config(), allow_net=False)
-    for sym in sorted((target or {}).keys()):
+    for sym in missing:
         b = (raw_map.get(sym) or {}).get(asof)
         if b:
             prime_close_bars(e, asof, [dict(b, symbol=sym)])
@@ -341,6 +361,53 @@ def advance_engine_bars(e, key, kind, asof, tdates, panels, bench_close, cfg, pe
     feed_dates = [d for d in panels["dates"] if lbd < d <= asof]
     fills_added = 0
     for di, d in enumerate(feed_dates):
+        # 盘中实时执行已把该日分钟 bar 喂完（15:00 触发 _on_day_close）：不再回放日线 bar，
+        # 只补记该日 perf row（exec_path=intraday），fills 用盘中累计成交笔数。
+        if (prog.get("intraday_done_date") != d and prog.get("intraday_date") == d
+                and prog.get("intraday_last_ts")):
+            # 盘中执行到一半（服务中断/分钟数据缺尾），15:00 bar 未喂入：
+            # 不重放整日 open+close（那会与上午的分钟成交混在一起），只补喂当日最后一根
+            # 15:00 收盘 bar 让 Engine 走 _on_day_close 写 DAY_SNAPSHOT，然后把该日
+            # perf row 记为 intraday_partial_close。
+            day_map_p = panels["eng_by_date"].get(d) or {}
+            tgt_syms = {t["symbol"] for t in (e.current_target or {}).get("targets") or []}
+            close_bars = [M.close_bar(sym, d, b) for sym, b in sorted(day_map_p.items())
+                          if (sym in e.pos or sym in tgt_syms)]
+            rp = e.feed_bars(close_bars) if close_bars else {}
+            prog["intraday_fills"] = int(prog.get("intraday_fills") or 0) + int(rp.get("fills") or 0)
+            prog["intraday_done_date"] = d
+            prog["intraday_last_ts"] = f"{d}T15:00:00"
+            prog["intraday_partial_close"] = True
+            prog["intraday_partial_close_date"] = d
+            set_prog(e, prog)
+        if prog.get("intraday_done_date") == d:
+            eq = float(e.equity())
+            prev_eq = prog.get("prev_day_equity") or cash_init
+            ret = (eq / prev_eq - 1.0) if prev_eq > 0 else 0.0
+            b1 = bench_close.get(d)
+            prev_bd = max((x for x in bench_close if x < d), default=None)
+            b0 = bench_close.get(prev_bd) if prev_bd else None
+            b_ret = (b1 / b0 - 1.0) if (b1 and b0 and b0 > 0) else 0.0
+            cash_w = (float(e.cash) / eq) if eq > 0 else 1.0
+            is_init = was_new and di == 0
+            row = {"date": d, "equity": round(eq, 2), "nav": round(eq / cash_init, 6),
+                   "ret": round(ret, 8), "bench_ret": round(b_ret, 8),
+                   "ex_ret": round(ret - b_ret, 8), "pos_w": round(1.0 - cash_w, 4),
+                   "fills": int(prog.get("intraday_fills") or 0),
+                   "exec_path": ("intraday_partial_close"
+                                 if prog.get("intraday_partial_close_date") == d
+                                 else "intraday")}
+            if is_init and abs(ret) < 1e-12:
+                row["init_day"] = True
+            if kind == "mother":
+                perf_store["mother_rows"] = update_perf_series(perf_store.get("mother_rows", []), row)
+            else:
+                cur = perf_store["perf"].get(key, [])
+                perf_store["perf"][key] = update_perf_series(cur, row)
+            prog["last_bar_date"] = d
+            prog["prev_day_equity"] = eq
+            set_prog(e, prog)
+            continue
         day_map = panels["eng_by_date"].get(d) or {}
         # 推进所有有行情的成分股（持仓+目标+新申报全覆盖，约 200 只，速度极快）
         open_bars = []
@@ -363,7 +430,8 @@ def advance_engine_bars(e, key, kind, asof, tdates, panels, bench_close, cfg, pe
         is_init = was_new and di == 0
         row = {"date": d, "equity": round(eq, 2), "nav": round(eq / cash_init, 6),
                "ret": round(ret, 8), "bench_ret": round(b_ret, 8), "ex_ret": round(ret - b_ret, 8),
-               "pos_w": round(1.0 - cash_w, 4), "fills": int(r1.get("fills", 0) or 0) + int(r2.get("fills", 0) or 0)}
+               "pos_w": round(1.0 - cash_w, 4), "fills": int(r1.get("fills", 0) or 0) + int(r2.get("fills", 0) or 0),
+               "exec_path": "daily_replay_fallback"}
         if is_init and abs(ret) < 1e-12:
             row["init_day"] = True
         if kind == "mother":
@@ -452,6 +520,7 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         return {"ok": False, "busy": True, "error": "另一轮结算正在进行中"}
 
     t_start = time.time()
+    EXEC_LOCK.acquire()
     try:
         cfg = C.load_config()
         write_status(running=True, phase="init", reason=reason, error=None)
@@ -691,6 +760,10 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         write_status(running=False, phase="error", error=f"{type(e).__name__}: {e}", traceback=tb)
         return {"ok": False, "error": f"{type(e).__name__}: {e}", "traceback": tb}
     finally:
+        try:
+            EXEC_LOCK.release()
+        except Exception:
+            pass
         try:
             fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
         except Exception:
@@ -992,3 +1065,320 @@ def heal_missing_open_orders(cfg=None):
                 pass
             lockf.close()
         _HEAL_THREAD_LOCK.release()
+
+
+# ============================================================================
+# 盘中实时执行（docs/EXECUTION_INTRADAY_PLAN.md；司衡 a94c 2026-12-30）
+# ============================================================================
+
+def _intraday_cfg(cfg):
+    ex = (cfg or {}).get("execution") or {}
+    return {
+        "mode": str(ex.get("mode") or "daily_replay").lower(),
+        "bar_minutes": int(ex.get("bar_minutes") or 5),
+        "poll_seconds": int(ex.get("poll_seconds") or 20),
+        "fetch_workers": int(ex.get("fetch_workers") or 4),
+        "fetch_timeout_s": float(ex.get("fetch_timeout_s") or 10.0),
+        "fetch_retries": int(ex.get("fetch_retries") or 2),
+        "source": str(ex.get("source") or "sina"),
+    }
+
+
+def write_intraday_status(**kw):
+    cur = C.read_json(INTRADAY_STATUS_P, {}) or {}
+    cur.update(kw)
+    cur["updated_at"] = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
+    C.atomic_write_json(INTRADAY_STATUS_P, cur)
+    return cur
+
+
+def _intraday_engine_targets(cfg):
+    """哪些账本需要盘中喂：母组合 + 所有已决策且有目标的活跃信号子账户。
+
+    返回 {key: (kind, sid_or_mother)}。
+    """
+    out = {"mother": ("mother", "mother")}
+    registry = C.read_json(REGISTRY_P, {}) or {}
+    for sid, ent in sorted(registry.items()):
+        if not ent.get("present", True):
+            continue
+        if not (ent.get("target_portfolio") or {}):
+            continue
+        out[sid] = ("sig", sid)
+    return out
+
+
+def _bar_slot_hms(cur_hms, minutes):
+    """给定当前 HH:MM:SS，返回当前已完成的分钟 bar 槽位（HH:MM:00）；09:35 前返回 None。"""
+    hh, mm, _ = [int(x) for x in (cur_hms.split(":") + ["0", "0"])[:3]]
+    m = hh * 60 + mm
+    if m < 9 * 60 + 35:
+        return None
+    m = min(m, 15 * 60)
+    if m > 11 * 60 + 30 and m < 13 * 60 + 5:
+        m = 11 * 60 + 30
+    k = (m - (9 * 60 + 30)) // max(1, int(minutes))
+    bm = 9 * 60 + 30 + k * max(1, int(minutes))
+    return f"{bm // 60:02d}:{bm % 60:02d}:00"
+
+
+def _intraday_ledger_symbols(e, prog):
+    """该账本当日需要喂的标的：现行目标 ∪ 持仓 ∪ 未结挂单。"""
+    syms = set()
+    cur = getattr(e, "current_target", None) or {}
+    for t in cur.get("targets") or []:
+        syms.add(str(t.get("symbol")).lower())
+    for s in (e.pos or {}):
+        syms.add(str(s).lower())
+    for o in (e.orders or {}).values():
+        if o.get("state") in ("open", "pending"):
+            syms.add(str(o.get("symbol")).lower())
+    # 若盘中重启后目标未重放（不应发生），用 prog 里记录的相关标的兜底
+    for s in prog.get("intraday_syms") or []:
+        syms.add(str(s).lower())
+    return sorted(syms)
+
+
+def _prime_prev_day_for_intraday(e, date, syms, cfg):
+    """喂 D 日第一根分钟 bar 之前，用 D-1 日线 raw bar prime Engine 的 prev_close。
+
+    Engine._replay 重启后清空 bars/prev_close；不 prime 则 _limit_prices 拿不到昨收、
+    涨跌停失效、_on_new_trading_day 也拿不到 prev_close。只写内存，不落账本事件。
+    """
+    if not syms:
+        return 0
+    prev_days = [d for d in _recent_trade_dates(date, 8) if d < date]
+    if not prev_days:
+        return 0
+    pd = prev_days[-1]
+    raw_map = M.ensure_bars(sorted(syms), (datetime.strptime(pd, "%Y-%m-%d")
+                                           - timedelta(days=20)).strftime("%Y-%m-%d"),
+                            pd, cfg=cfg, allow_net=False)
+    pts = C.get_parse_cn_ts()
+    n = 0
+    for s in syms:
+        b = (raw_map.get(s) or {}).get(pd)
+        if not b or not b.get("close"):
+            continue
+        bb = dict(b, symbol=s, ts=pd)
+        e.bars[s] = bb
+        # 与 Engine._on_new_trading_day 同口径：昨收 = 昨日 raw 收盘（除权参考价由 action bar 自己算）
+        e.prev_close[s] = float(b["close"])
+        n += 1
+    if n:
+        e.bar_now = pts(f"{pd}T15:00:00") or e.bar_now
+        if getattr(e, "trading_day", None) is None:
+            e.trading_day = pd
+    return n
+
+
+def _recent_trade_dates(date, n=8):
+    """cache/bars 指数（sh000300）中 ≤ date 的最近 n 个交易日。只读本地缓存。"""
+    loc = M.load_local_bars("sh000300")
+    ds = sorted(k for k in loc if k <= date)
+    return ds[-n:]
+
+
+def _day_actions_for(syms, date, cfg):
+    """取当日公司行动（含 D 日除权的标的），供挂到第一根分钟 bar。
+
+    窗口必须从 history_start 起：get_actions_map 会把合并表截断到 [start, end] 落盘，
+    传窄窗口会删掉历史事件表。allow_net=True 走每日一次增量刷新（今日已刷过则不再拉网）。
+    """
+    hstart = cfg["data"]["history_start"]
+    raw_map = M.ensure_bars(sorted(syms), (datetime.strptime(date, "%Y-%m-%d")
+                                           - timedelta(days=20)).strftime("%Y-%m-%d"),
+                            date, cfg=cfg, allow_net=False)
+    acts = {}
+    for allow in (True, False):
+        try:
+            acts = M.get_actions_map(sorted(syms), hstart, date, raw_map, cfg=cfg,
+                                     allow_net=allow, refresh_daily=allow) or {}
+            break
+        except Exception:
+            acts = {}
+    return {str(s).lower(): a.get(date) for s, a in acts.items()
+            if isinstance(a, dict) and isinstance(a.get(date), dict)}
+
+
+def _minutes_to_engine_bars(sym, mbar, date, first_of_day, action=None, prev_close=None):
+    """分钟 bar（新浪/东财）→ Engine feed_bars 格式。"""
+    ts = mbar.get("ts") or (date + "T" + str(mbar.get("day", ""))[11:19])
+    b = {"symbol": sym, "ts": ts,
+         "open": float(mbar["open"]), "high": float(mbar["high"]),
+         "low": float(mbar["low"]), "close": float(mbar["close"]),
+         "volume": float(mbar.get("volume") or 0.0)}
+    if prev_close is not None:
+        b["prev_close"] = float(prev_close)
+    if first_of_day and action:
+        b["action"] = {k: action.get(k) for k in
+                       ("date", "share_mult", "cash_div", "source", "validated", "ref_ratio")}
+    return b
+
+
+def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
+                      force_catchup=False, engines_filter=None, symbols_override=None,
+                      minutes_override=None, write_status=True):
+    """盘中执行一次 tick：抓当日已完成分钟 bar → 逐账本按 (账本, ts) 增量喂给官方 Engine 撮合。
+
+    幂等：每账本 engine state 的 stock_live 进度记 intraday_date/intraday_last_ts/
+    intraday_fills/intraday_done_date/intraday_syms，同一 ts 绝不重复喂；
+    盘中重启从 intraday_last_ts 之后 catch-up 补喂（payload ts 仍是真实分钟时刻）。
+    返回摘要 dict（供测试与 /status 使用）。
+    """
+    cfg = cfg or C.load_config()
+    ex = _intraday_cfg(cfg)
+    now = now or C.now_bj()
+    date = date or now.strftime("%Y-%m-%d")
+    # 当前已完成分钟槽位（同一槽位内只拉一次网，其余 tick 用缓存）
+    cur_hms0 = now.strftime("%H:%M:%S")
+    if date < now.strftime("%Y-%m-%d"):
+        cur_hms0 = "15:00:00"
+    slot_hms = _bar_slot_hms(cur_hms0, ex["bar_minutes"])
+    need_min_ts = (f"{date}T{slot_hms}") if slot_hms else None
+    if minutes_override is None and not slot_hms:
+        return {"date": date, "skipped": "before_first_bar", "engines": {},
+                "bars_fed": 0, "fills": 0, "errors": [],
+                "fetch": {"fetched": 0, "failed": 0, "sources": {}, "errors": {}},
+                "skipped_done": [], "total_fills_today": None}
+    with EXEC_LOCK:
+        # 1) 收集所有需要喂的账本及其相关标的
+        targets_map = _intraday_engine_targets(cfg)
+        if engines_filter is not None:
+            targets_map = {k: v for k, v in targets_map.items() if k in engines_filter}
+        engs = {}
+        need_syms = set()
+        for key, (kind, sid) in targets_map.items():
+            try:
+                e = get_engine(sid, kind, cfg)
+            except Exception as exc:  # noqa: BLE001
+                continue
+            prog = get_prog(e)
+            if prog.get("intraday_done_date") == date and not force_catchup:
+                engs[key] = (e, prog, [])
+                continue
+            syms = _intraday_ledger_symbols(e, prog)
+            if symbols_override is not None:
+                syms = [s for s in syms if s in set(symbols_override)]
+            engs[key] = (e, prog, syms)
+            need_syms.update(syms)
+
+        # 2) 取分钟行情：优先传参（测试）；否则按 cache/net
+        mmap = {}
+        fmeta = {"fetched": 0, "failed": 0, "sources": {}, "errors": {}, "mode": "param"}
+        if minutes_override is not None:
+            mmap = minutes_override
+        elif need_syms:
+            # 交易日闸：节假日（如元旦）指数没有当日分钟 bar → 直接跳过，避免每 20 秒白抓 189 只
+            idx_bars, idx_src, idx_err = MIN.fetch_minutes(
+                cfg["universe"].get("index_symbol", "sh000300"), date,
+                scale=ex["bar_minutes"], timeout=ex["fetch_timeout_s"],
+                retries=ex["fetch_retries"], source=ex["source"])
+            if not idx_bars:
+                res = {"date": date, "skipped": "no_index_minutes",
+                       "index_error": (idx_err or "")[:160], "engines": {},
+                       "bars_fed": 0, "fills": 0, "errors": [],
+                       "fetch": {"fetched": 0, "failed": 0, "sources": {}, "errors": {}},
+                       "skipped_done": [], "total_fills_today": None}
+                if write_status:
+                    write_intraday_status(date=date, phase="waiting",
+                                          note="index minutes not available yet",
+                                          index_error=(idx_err or "")[:160])
+                return res
+            mmap, fmeta = MIN.load_minutes(
+                sorted(need_syms), date, scale=ex["bar_minutes"], allow_net=allow_net,
+                force_refresh=True, workers=ex["fetch_workers"],
+                timeout=ex["fetch_timeout_s"], retries=ex["fetch_retries"],
+                source=ex["source"], need_min_ts=need_min_ts)
+
+        # 3) 每个账本按分钟 ts 顺序喂 (ts > intraday_last_ts 且 <= 当前已完成最新分钟)
+        cur_hms = now.strftime("%H:%M:%S")
+        if date < now.strftime("%Y-%m-%d"):
+            cur_hms = "15:00:00"
+        res = {"date": date, "engines": {}, "bars_fed": 0, "fills": 0,
+               "errors": [], "fetch": fmeta, "skipped_done": []}
+        for key, (e, prog, syms) in engs.items():
+            if prog.get("intraday_done_date") == date and not force_catchup:
+                res["skipped_done"].append(key)
+                continue
+            last_ts = prog.get("intraday_last_ts") if prog.get("intraday_date") == date else None
+            # 汇总本账本各标的已完成分钟 ts（升序）
+            by_ts = {}
+            for s in syms:
+                for mb in (mmap.get(s) or []):
+                    ts = mb.get("ts")
+                    if not ts or not ts.startswith(date):
+                        continue
+                    if ts[11:19] > cur_hms:
+                        continue
+                    if last_ts and ts <= last_ts:
+                        continue
+                    by_ts.setdefault(ts, []).append((s, mb))
+            if not by_ts:
+                res["engines"][key] = {"fed_ts": 0, "fills": 0, "last_ts": last_ts}
+                continue
+            # prime 昨收：本日首次 tick，或盘中重启后 Engine 内存 bars 已被 _replay 清空
+            need_prime = (prog.get("intraday_date") != date) or (not e.bars)
+            day_acts = {}
+            if need_prime:
+                _prime_prev_day_for_intraday(e, date, syms, cfg)
+                day_acts = _day_actions_for(syms, date, cfg)
+            # 除权日 action 只挂到当天第一根分钟 bar 上（每标的只挂一次）
+            acted = set(prog.get("intraday_actioned") or []) if prog.get("intraday_date") == date else set()
+            day_first_ts = {}
+            for s in syms:
+                b = mmap.get(s) or []
+                b = [x for x in b if str(x.get("ts", "")).startswith(date)]
+                if b:
+                    day_first_ts[s] = b[0].get("ts")
+            fills0 = int(prog.get("intraday_fills") or 0) if prog.get("intraday_date") == date else 0
+            fed_ts = 0
+            fills_tick = 0
+            for ts in sorted(by_ts.keys()):
+                items = by_ts[ts]
+                bars = []
+                for s, mb in sorted(items, key=lambda kv: kv[0]):
+                    act = None
+                    if day_acts.get(s) and ts == day_first_ts.get(s) and s not in acted:
+                        act = day_acts[s]
+                        acted.add(s)
+                    bars.append(_minutes_to_engine_bars(s, mb, date,
+                                                         ts == day_first_ts.get(s),
+                                                         act, prev_close=None))
+                if not bars:
+                    continue
+                try:
+                    r = e.feed_bars(bars)
+                except Exception as exc:  # noqa: BLE001
+                    res["errors"].append({"engine": key, "ts": ts,
+                                          "error": f"{type(exc).__name__}: {exc}"[:200]})
+                    break
+                fills_tick += int(r.get("fills") or 0)
+                fed_ts += 1
+                prog["intraday_date"] = date
+                prog["intraday_last_ts"] = ts
+                prog["intraday_fills"] = fills0 + fills_tick
+                prog["intraday_done_date"] = date if ts[11:19] >= "15:00:00" else None
+                if prog["intraday_done_date"] is None:
+                    prog.pop("intraday_done_date", None)
+                prog.pop("intraday_partial_close", None)
+                prog.pop("intraday_partial_close_date", None)
+                prog["intraday_syms"] = syms
+                prog["intraday_actioned"] = sorted(acted)
+                set_prog(e, prog)
+            res["engines"][key] = {"fed_ts": fed_ts, "fills": fills_tick,
+                                   "last_ts": prog.get("intraday_last_ts"),
+                                   "done": prog.get("intraday_done_date") == date}
+            res["bars_fed"] += fed_ts
+            res["fills"] += fills_tick
+        res["total_fills_today"] = sum(int((get_prog(e).get("intraday_fills") or 0))
+                                       for e, _, _ in engs.values()
+                                       if get_prog(e).get("intraday_date") == date)
+        if write_status:
+            write_intraday_status(date=date, phase="idle",
+                                  last_bar_ts=max([v.get("last_ts") or "" for v in res["engines"].values()] or [""]) or None,
+                                  bars_fed=res["bars_fed"], fills_tick=res["fills"],
+                                  fills_today=res["total_fills_today"],
+                                  engines=len(res["engines"]), errors=res["errors"][:5],
+                                  fetch=fmeta)
+        return res

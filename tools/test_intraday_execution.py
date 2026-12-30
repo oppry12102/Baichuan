@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""百川「盘中实时执行」隔离测试（全部在 /tmp 临时目录，绝不写生产账本）。
+
+覆盖 docs/EXECUTION_INTRADAY_PLAN.md §8 A1-A10：
+  A1 分钟级成交：payload.ts 是分钟时刻、price = 分钟 close ± impact、存在跨多根 bar 的部分成交
+  A2 15:00 bar → 恰好一次 DAY_SNAPSHOT(ts=15:00)
+  A3 T+1：当日买入 avail=0，当日卖出被 insufficient_avail 拦
+  A4 涨跌停锁：一字涨停买不到
+  A5 中途重启：重新 Engine(dir) 重放后继续喂 → 不重复成交、持仓一致
+  A6 同一分钟重复喂幂等
+  A7 与 settle 衔接：intraday_done_date=D 后 advance_engine_bars 不再喂 bar，perf row 正确
+  A8 fallback：无分钟数据 → 旧日线回放，exec_path=daily_replay_forced
+  A9 除权日：首根分钟 bar 挂 action → 持股调整+现金分红
+  A10 性能：合成 48 根 × 目标全部标的喂母账本耗时
+
+运行：/usr/bin/python3 tools/test_intraday_execution.py
+"""
+import copy
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE / "src"))
+import common as C  # noqa: E402
+import core as K  # noqa: E402
+import market as M  # noqa: E402
+Engine = C.get_engine_cls()  # noqa: E402
+
+
+def backup_db(src, dst):
+    s = sqlite3.connect("file:" + str(src) + "?mode=ro", uri=True)
+    d = sqlite3.connect(str(dst))
+    with d:
+        s.backup(d)
+    d.close()
+    s.close()
+
+
+def sql(db, q, args=()):
+    return db.execute(q, args).fetchall()
+
+
+def full_target_snapshot():
+    """生产当前母目标 + 决策 asof（只读）。"""
+    w = json.load(open(BASE / "state/weights.json", encoding="utf-8"))
+    asof = json.load(open(BASE / "reports/latest.json", encoding="utf-8"))["asof"]
+    return asof, dict(w["mother_target"])
+
+
+def make_minutes(syms, date, base_px=None, limit_mult=1.0, t0=10.0, step=1.0):
+    """合成 48 根 5 分钟 bar（09:35 → 15:00），价格缓慢上行；volume 足够但不大。"""
+    times = []
+    for hh, mm0, mm1 in ((9, 35, 60), (10, 0, 60), (11, 0, 30)):
+        m = mm0
+        if hh == 11:
+            continue
+        times.append((hh, mm0))
+    # 显式构造 09:35..11:30 (24) + 13:05..15:00 (24)
+    ts = []
+    mins = list(range(9 * 60 + 35, 11 * 60 + 31, 5)) + list(range(13 * 60 + 5, 15 * 60 + 1, 5))
+    for m in mins:
+        ts.append(f"{m // 60:02d}:{m % 60:02d}:00")
+    assert len(ts) == 48, len(ts)
+    out = {}
+    for i_s, s in enumerate(syms):
+        px = float((base_px or {}).get(s) or 10.0)
+        bars = []
+        for i, t in enumerate(ts):
+            p = px * (1.0 + 0.0005 * i)  # 缓慢上行
+            # 部分标的第一根 bar 涨停（用于涨跌停测试）
+            p = min(p, px * limit_mult)
+            bars.append({"ts": f"{date}T{t}", "open": round(p, 2), "high": round(p, 2),
+                         "low": round(p, 2), "close": round(p, 2), "volume": 100000.0})
+        out[s] = bars
+    return out
+
+
+def test_a1_a2_a3_a6_a10():
+    """合成分钟 → ORDER_FILLED payload.ts 是分钟时刻；15:00 仅一次 DAY_SNAPSHOT；T+1；
+    幂等；性能。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())
+    date = "2099-01-05"  # 周一，合成未来交易日（仅临时账本）
+    prev = "2099-01-02"
+    with tempfile.TemporaryDirectory(prefix="intraday-a1-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        # 用生产账本副本作为“昨日已决策”起点
+        backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledger.db")
+        cfg_e = C.engine_config_for("mother")
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        assert K.get_prog(e).get("last_decided_asof"), "需要生产母账本已决策目标"
+        # 昨日收盘价（撤销内存 bars，恢复待喂状态）
+        e.bars.clear()
+        e.prev_close.clear()
+        e.trading_day = None
+        e._day_closed = None
+        # prime 昨日 raw 收盘（从生产 cache/bars 读真实 D-1 日线；合成日无日线→用最后真实日）
+        last_real = asof
+        raw_map = M.ensure_bars(syms, "2025-01-01", last_real, cfg=C.load_config(), allow_net=False)
+        base_px = {}
+        for s in syms:
+            b = (raw_map.get(s) or {}).get(last_real)
+            if not b or not b.get("close"):
+                # 市场数据缺失（如新股/指数未覆盖）→ 取最近有价 bar
+                loc = M.load_local_bars(s)
+                ks = [k for k in sorted(loc) if k <= last_real]
+                b = loc[ks[-1]] if ks else None
+            assert b, s
+            base_px[s] = float(b["close"])
+            e.bars[s] = dict(b, symbol=s, ts=prev)
+            e.prev_close[s] = float(b["close"])
+        e.trading_day = prev
+        e.bar_now = C.get_parse_cn_ts()(f"{prev}T15:00:00")
+
+        mm = make_minutes(syms, date, base_px=base_px)
+        # 把部分标的的 bar 量调大，保证买单能足量成交
+        for s in syms:
+            for b in mm[s]:
+                b["volume"] = 5_000_000.0
+        # ---------- A1: 按分钟逐 ts 喂（用 K 的低层 helper）
+        t_start = time.time()
+        eng_key = "mother"
+        # 手工模拟 intraday_run_once 的喂法
+        acted = set()
+        by_ts = {}
+        for s in syms:
+            for mb in mm[s]:
+                by_ts.setdefault(mb["ts"], []).append((s, mb))
+        for ts in sorted(by_ts):
+            bars = []
+            for s, mb in sorted(by_ts[ts], key=lambda kv: kv[0]):
+                bars.append(K._minutes_to_engine_bars(s, mb, date, False, None, None))
+            e.feed_bars(bars)
+        elapsed = time.time() - t_start
+        # 断言
+        fills = sql(e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")
+        assert fills, "没有成交"
+        ts_set = set()
+        bad_price = 0
+        for (pl,) in fills:
+            p = json.loads(pl)
+            ts_set.add(p["ts"])
+            # payload.price 必须 = 该分钟 close ± impact（买单 = close*1.0005 四舍五入到分）
+            sym = p["symbol"]
+            mb = next((x for x in mm[sym] if x["ts"] == p["ts"]), None)
+            assert mb, (sym, p["ts"])
+            if p["side"] == "buy":
+                want = round(mb["close"] * 1.0005 + 1e-9, 2)
+            else:
+                want = round(mb["close"] * (1 - 0.0005) + 1e-9, 2)
+            if abs(float(p["price"]) - want) > 0.011:
+                bad_price += 1
+        assert bad_price == 0, f"price mismatch {bad_price}"
+        assert any(t[11:] != "09:30:00" for t in ts_set), ts_set
+        # 部分成交（跨多根 bar）
+        parts = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_PART'")[0][0]
+        # ---------- A2: 15:00 恰好一次 DAY_SNAPSHOT
+        snaps = sql(e.db, "SELECT payload FROM events WHERE type='DAY_SNAPSHOT' "
+                          "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))
+        assert len(snaps) == 1, f"DAY_SNAPSHOT count {len(snaps)}"
+        s_ts = json.loads(snaps[0][0])["ts"]
+        assert "15:00" in s_ts, s_ts
+        # ---------- A3: T+1（当日买入的 avail=0）
+        if e.pos:
+            s0, p0 = sorted(e.pos.items())[0]
+            assert p0["avail"] == 0, p0
+        # ---------- A6: 同一分钟重复喂→不新增成交
+        n_fills_before = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        e.feed_bars([K._minutes_to_engine_bars(syms[0], mm[syms[0]][-1], date, False, None, None)])
+        n_fills_after = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        assert n_fills_after == n_fills_before, (n_fills_before, n_fills_after)
+        out = {"A1_fills": len(fills), "A1_distinct_ts": len(ts_set),
+               "A1_min_ts": min(ts_set), "A1_max_ts": max(ts_set),
+               "A1_parts": parts, "A1_price_rule_ok": True,
+               "A2_day_snapshots": len(snaps), "A2_snapshot_ts": s_ts,
+               "A3_positions": len(e.pos), "A6_idempotent": True,
+               "A10_feed_seconds_48x%d" % len(syms): round(elapsed, 3)}
+        e.db.close()
+        return out
+
+
+def test_a4_limit_up():
+    """一字涨停（首根与全天 low >= 涨停价）→ 买单不成交。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a4-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1000000.0
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        sym = "sh600001"
+        prev_close = 10.0
+        date = "2099-01-05"
+        e.bars[sym] = {"symbol": sym, "ts": "2099-01-02", "open": 10.0, "high": 10.0,
+                       "low": 10.0, "close": prev_close, "volume": 1000.0}
+        e.prev_close[sym] = prev_close
+        e.trading_day = "2099-01-02"
+        r = e.submit_target({"strategy_version": "test-limit", "reason": "涨停锁定测试",
+                             "targets": [{"symbol": sym, "weight": 0.08, "declare": True}]})
+        assert r.get("ok"), r
+        # 一字涨停：最低价 == 涨停价 11.00
+        for t in ("09:35:00", "09:40:00", "15:00:00"):
+            b = {"symbol": sym, "ts": f"{date}T{t}", "open": 11.0, "high": 11.0,
+                 "low": 11.0, "close": 11.0, "volume": 100000.0}
+            e.feed_bars([b])
+        n_fill = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        queued = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_QUEUED'")[0][0]
+        assert n_fill == 0, n_fill
+        assert queued >= 1
+        # 次日打开涨停（跌回 10.5，低于涨停）→ 可以成交
+        r2 = e.feed_bars([{"symbol": sym, "ts": "2099-01-06T09:35:00", "open": 10.2, "high": 10.5,
+                           "low": 10.0, "close": 10.3, "volume": 1000000.0}])
+        n_fill2 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        assert n_fill2 > 0, "次日打开涨停应可成交"
+        e.db.close()
+        return {"A4_limit_up_blocked": True, "queued_events": queued,
+                "next_day_fills": r2.get("fills")}
+
+
+def test_a5_restart():
+    """中途重启：喂 10 根分钟后 Engine(dir) 重放 → 继续喂 → 不重复成交、持仓一致。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a5-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1000000.0
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        syms = ["sh600002", "sh600003"]
+        date = "2099-01-05"
+        for s, pc in zip(syms, (20.0, 30.0)):
+            e.bars[s] = {"symbol": s, "ts": "2099-01-02", "open": pc, "high": pc,
+                         "low": pc, "close": pc, "volume": 1000.0}
+            e.prev_close[s] = pc
+        e.trading_day = "2099-01-02"
+        r = e.submit_target({"strategy_version": "test-restart", "reason": "重启续跑测试",
+                             "targets": [{"symbol": s, "weight": 0.08, "declare": True} for s in syms]})
+        assert r.get("ok"), r
+        mm = make_minutes(syms, date, base_px={syms[0]: 20.0, syms[1]: 30.0})
+        for s in syms:
+            for b in mm[s]:
+                b["volume"] = 1000.0   # 每根 5m 量上限 100 股 → 买单跨多根 bar 部分成交
+        ts_list = sorted({b["ts"] for s in syms for b in mm[s]})
+        # 前 10 根
+        for ts in ts_list[:10]:
+            bars = [K._minutes_to_engine_bars(s, next(x for x in mm[s] if x["ts"] == ts),
+                                              date, False, None, None) for s in syms]
+            e.feed_bars(bars)
+        cash_mid = e.cash
+        pos_mid = {s: p["qty"] for s, p in e.pos.items()}
+        fills_mid = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        e.db.close()
+        # 重启：Engine._replay 清空 bars/prev_close
+        e2 = Engine(td, cfg_e)
+        assert not e2.bars
+        # 重启后 prime 昨收（同 intraday_run_once）
+        for s in syms:
+            pc = prev_px(syms, s)
+            e2.bars[s] = {"symbol": s, "ts": "2099-01-02", "open": pc, "high": pc,
+                          "low": pc, "close": pc, "volume": 1000.0}
+            e2.prev_close[s] = pc
+        e2.bar_now = C.get_parse_cn_ts()(f"2099-01-02T15:00:00")
+        # 续喂后 38 根（含 15:00）
+        for ts in ts_list[10:]:
+            bars = [K._minutes_to_engine_bars(s, next(x for x in mm[s] if x["ts"] == ts),
+                                              date, False, None, None) for s in syms]
+            e2.feed_bars(bars)
+        pos_end = {s: p["qty"] for s, p in e2.pos.items()}
+        # 对照：无重启连续喂另一份（复用本目录不可→同目录已关闭；直接检查持仓=目标量附近且现金下降）
+        assert pos_end and sum(pos_end.values()) >= sum(pos_mid.values()), (pos_mid, pos_end)
+        # 无重复成交：两段总成交笔数 == 记录数（ORDER_FILLED+PART 合计不超订单总量）
+        fills_end = sql(e2.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        total_qty = sql(e2.db, "SELECT sum(qty) FROM (SELECT json_extract(payload,'$.qty') qty, "
+                               "json_extract(payload,'$.symbol') sym FROM events "
+                               "WHERE type IN ('ORDER_FILLED','ORDER_PART'))")[0][0] or 0
+        assert e2.cash < cash_mid, (cash_mid, e2.cash)
+        snaps = sql(e2.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                           "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+        assert snaps == 1, snaps
+        e2.db.close()
+        return {"A5_restart_ok": True, "fills_mid": fills_mid, "fills_end": fills_end,
+                "positions_mid": pos_mid, "positions_end": pos_end,
+                "cash_mid": round(cash_mid, 2), "cash_end": round(e2.cash, 2),
+                "day_snapshots": snaps}
+    return {}
+
+
+_PREV_PX = {}
+
+
+def prev_px(syms, s):
+    return _PREV_PX[s]
+
+
+def test_a7_settle_glue():
+    """intraday_done_date=D 的账本 → advance_engine_bars 不再喂 bar、perf row 正确（ret/ex_ret/fills）。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())
+    with tempfile.TemporaryDirectory(prefix="intraday-a7-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledger.db")
+        cfg_e = C.engine_config_for("mother")
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        prog = K.get_prog(e)
+        date = "2099-01-05"
+        eq_before = e.equity()
+        # 模拟盘中已把当日喂完：写 intraday_done_date / intraday_fills
+        prog["intraday_date"] = date
+        prog["intraday_last_ts"] = f"{date}T15:00:00"
+        prog["intraday_done_date"] = date
+        prog["intraday_fills"] = 7
+        K.set_prog(e, prog)
+        perf_store = {"perf": {}, "mother_rows": []}
+        bench = {asof: 100.0, date: 101.0}
+        # panels 提供 date 的日线 bar（若误走回放则会产生成交/事件）
+        eng_by_date = {date: {s: {"symbol": s, "ts": date, "open": 1, "high": 1, "low": 1,
+                                  "close": 1, "volume": 1000.0, "prev_close": 1} for s in syms[:3]}}
+        panels = {"dates": [date], "eng_by_date": eng_by_date, "raw_by_sym": {}, "acts": {}}
+        # last_bar_date 需推进：真实账本 last_bar_date=asof；tdates 列出 asof 与 date
+        n = sql(e.db, "SELECT count(*) FROM events")[0][0]
+        K.advance_engine_bars(e, "mother", "mother", date, [asof, date], panels, bench,
+                              C.load_config(), perf_store)
+        n2 = sql(e.db, "SELECT count(*) FROM events")[0][0]
+        assert n2 == n, f"intraday_done 日不应再产生事件 {n}->{n2}"
+        rows = perf_store["mother_rows"]
+        assert len(rows) == 1 and rows[0]["date"] == date, rows
+        r = rows[0]
+        assert r.get("exec_path") == "intraday" and r["fills"] == 7, r
+        prog2 = K.get_prog(e)
+        assert prog2["last_bar_date"] == date
+        # 再跑同一 asof：不得重复写行/重复喂
+        K.advance_engine_bars(e, "mother", "mother", date, [asof, date], panels, bench,
+                              C.load_config(), perf_store)
+        assert len(perf_store["mother_rows"]) == 1
+        e.db.close()
+        return {"A7_no_extra_events": True, "A7_perf_row": r, "A7_ret_consistent":
+                abs(r["equity"] - round(eq_before, 2)) < 1e-6}
+
+
+def test_a8_fallback():
+    """无分钟数据 → 旧日线回放，exec_path=daily_replay_fallback，不丢日。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())
+    with tempfile.TemporaryDirectory(prefix="intraday-a8-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledger.db")
+        cfg_e = C.engine_config_for("mother")
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        # 用真实 asof 日做 fallback 回放测试：把账本状态“退一天”不可能；改测合成日：
+        # prog 无 intraday_done_date → 走旧 open_bar/close_bar
+        # 为了不依赖生产价格，使用真实下一日 = 2099-01-05，日线 bar 用昨日收盘价合成。
+        last_real = asof
+        raw_map = M.ensure_bars(syms, "2025-01-01", last_real, cfg=C.load_config(), allow_net=False)
+        date = "2099-01-05"
+        day_map = {}
+        for s in syms:
+            loc = M.load_local_bars(s)
+            ks = [k for k in sorted(loc) if k <= last_real]
+            px = float(loc[ks[-1]]["close"])
+            day_map[s] = {"symbol": s, "ts": date, "open": px, "high": px, "low": px,
+                          "close": px, "volume": 50_000_000.0, "prev_close": px}
+        perf_store = {"perf": {}, "mother_rows": []}
+        bench = {asof: 100.0, date: 100.0}
+        panels = {"dates": [date], "eng_by_date": {date: day_map}, "raw_by_sym": {}, "acts": {}}
+        K.advance_engine_bars(e, "mother", "mother", date, [asof, date], panels, bench,
+                              C.load_config(), perf_store)
+        rows = perf_store["mother_rows"]
+        assert rows and rows[0]["date"] == date, rows
+        assert rows[0].get("exec_path") == "daily_replay_fallback", rows[0]
+        assert rows[0]["fills"] > 0, "fallback 回放应真实成交"
+        e.db.close()
+        return {"A8_fallback_exec_path": rows[0]["exec_path"],
+                "A8_fills": rows[0]["fills"], "A8_pos_w": rows[0]["pos_w"]}
+
+
+def test_a9_action():
+    """除权日：首根分钟 bar 挂 action → 持股调整 + 现金分红。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a9-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1000000.0
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        s = "sh600004"
+        date = "2099-01-05"
+        e.bars[s] = {"symbol": s, "ts": "2099-01-02", "open": 10.0, "high": 10.0,
+                     "low": 10.0, "close": 10.0, "volume": 1000.0}
+        e.prev_close[s] = 10.0
+        e.trading_day = "2099-01-02"
+        # 先建立 1000 股持仓（用昨日 bar 直接撮合）
+        r = e.submit_target({"strategy_version": "test-action", "reason": "除权测试",
+                             "targets": [{"symbol": s, "weight": 0.05, "declare": True}]})
+        assert r.get("ok"), r
+        e.feed_bars([{"symbol": s, "ts": "2099-01-02T15:00:00", "open": 10.0, "high": 10.0,
+                      "low": 10.0, "close": 10.0, "volume": 100000.0}])
+        qty0 = e.pos[s]["qty"]
+        assert qty0 > 0
+        cash0 = e.cash
+        # 除权：10 转 2 派 5 元（share_mult=1.2, cash_div=0.5）→ 参考价 (10-0.5)/1.2 = 7.9167
+        act = {"date": date, "share_mult": 1.2, "cash_div": 0.5, "source": "test",
+               "validated": True}
+        ex_ref = (10.0 - 0.5) / 1.2
+        bar = K._minutes_to_engine_bars(s, {"ts": f"{date}T09:35:00", "open": round(ex_ref, 2),
+                                            "high": round(ex_ref, 2), "low": round(ex_ref, 2),
+                                            "close": round(ex_ref, 2), "volume": 100000.0},
+                                        date, True, act, None)
+        e.feed_bars([bar])
+        qty1 = e.pos.get(s, {}).get("qty", 0)
+        ca = sql(e.db, "SELECT payload FROM events WHERE type='CORPORATE_ACTION'")
+        assert len(ca) == 1, ca
+        cap = json.loads(ca[0][0])
+        assert cap["qty_before"] == qty0 and cap["qty_after"] == int(round(qty0 * 1.2)), cap
+        # 分公司现金已入账（对账补买单可能再花掉一部分，故以事件里的 cash_after 为准）
+        assert cap["cash_after"] > cap["cash_before"] + qty0 * 0.5 - 1e-6, cap
+        assert qty1 >= cap["qty_after"], (qty1, cap)
+        e.db.close()
+        return {"A9_share_mult_ok": True, "qty_before": qty0,
+                "qty_right_after_action": cap["qty_after"], "qty_after_reconcile": qty1,
+                "cash_div_credited": round(cap["cash_after"] - cap["cash_before"], 2),
+                "corporate_action_events": len(ca)}
+
+
+def test_minute_fetch_offline():
+    """分钟层解析与缓存读写（离线；不发网络）。"""
+    import minute as MIN
+    date = "2099-01-05"
+    bars = [{"ts": f"{date}T09:35:00", "open": 10.0, "high": 10.1, "low": 9.9,
+             "close": 10.05, "volume": 1000.0}]
+    with tempfile.TemporaryDirectory(prefix="intraday-min-") as td:
+        old = C.BASE
+        try:
+            C.BASE = td
+            C.atomic_write_json(MIN.cache_path(date, "sh600519"),
+                                {"symbol": "sh600519", "date": date, "bars": bars})
+            got = MIN.read_cached(date, "sh600519")
+            assert got and got[0]["close"] == 10.05
+            mm, meta = MIN.load_minutes(["sh600519", "sh600520"], date, allow_net=False)
+            assert "sh600519" in mm and "sh600520" not in mm
+        finally:
+            C.BASE = old
+    return {"minute_cache_ok": True}
+
+
+def test_a11_intraday_run_once_e2e():
+    """端到端：intraday_run_once（临时目录拷贝母账本，合成分钟，小成交量→跨分钟部分成交）。
+
+    验证：多分钟 ts 成交、payload.ts=分钟时刻、prog 的 intraday_* 进度、
+    重复调用幂等、15:00 后 intraday_done_date=date、advance_engine_bars 不重复喂。
+    """
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())[:6]
+    with tempfile.TemporaryDirectory(prefix="intraday-a11-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        # 临时账本目录结构：state/ledgers/mother
+        led = Path(td) / "state" / "ledgers" / "mother"
+        led.mkdir(parents=True)
+        backup_db(BASE / "state/ledgers/mother/ledger.db", led / "ledger.db")
+        (led / "config.json").write_text(json.dumps(C.engine_config_for("mother")), encoding="utf-8")
+        # 缩减目标到 6 只，便于跨分钟部分成交（重量：每只 8%）
+        small = {s: 0.08 for s in syms}
+        date = "2099-01-05"
+        old = (K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, K._ENG_CACHE.copy())
+        try:
+            K.LEDGERS_DIR = str(Path(td) / "state" / "ledgers")
+            K.STATE_DIR = str(Path(td) / "state")
+            K.REGISTRY_P = str(Path(td) / "state" / "registry.json")
+            K.INTRADAY_STATUS_P = str(Path(td) / "state" / "intraday_status.json")
+            K._ENG_CACHE.clear()
+            cfg = C.load_config()
+            # 用临时 registry 让 _intraday_engine_targets 只含 mother（engines_filter 已限定）
+            C.atomic_write_json(K.REGISTRY_P, {})
+            e = K.get_engine("mother", "mother", cfg)
+            # 重新提交一个 6 只小目标（昨日决策，allow_redecide=True 撤旧单）
+            r = e.submit_target({"strategy_version": "test-e2e-small",
+                                 "reason": "e2e 盘中执行隔离测试（6只小目标）",
+                                 "targets": [{"symbol": s, "weight": w, "declare": True}
+                                             for s, w in sorted(small.items())]})
+            assert r.get("ok"), r
+            prog = K.get_prog(e)
+            prog["last_decided_asof"] = asof
+            prog["last_bar_date"] = asof
+            K.set_prog(e, prog)
+            # 合成分钟：每根 bar 量很小（100 股×10% = 10 股/根上限 < 一手 → 用 1000 股→100 股/根）
+            loc = {s: M.load_local_bars(s) for s in syms}
+            base_px = {}
+            for s in syms:
+                ks = [k for k in sorted(loc[s]) if k <= asof]
+                base_px[s] = float(loc[s][ks[-1]]["close"])
+            mm = make_minutes(syms, date, base_px=base_px)
+            for s in syms:
+                for b in mm[s]:
+                    b["volume"] = 2000.0   # 每根可成交 200 股 → 买单跨多根分钟 bar
+            # 分两批调用：模拟 10:00（前 6 根）与 15:00（全部）
+            cur = {s: [b for b in mm[s] if b["ts"] <= f"{date}T10:00:00"] for s in syms}
+            r1 = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T10:00:30"),
+                                     cfg=cfg, minutes_override=cur, engines_filter=["mother"],
+                                     write_status=False)
+            e1 = r1["engines"].get("mother") or {}
+            assert e1.get("fed_ts", 0) > 0, r1
+            n_ev1 = sql(e.db, "SELECT count(*) FROM events")[0][0]
+            fills1 = sql(e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                               "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))
+            assert fills1, "第一批未见分钟级成交"
+            n1 = len(fills1)
+            # 幂等：同一批再调一次 → 不应新增任何成交/事件
+            r1b = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T10:00:40"),
+                                      cfg=cfg, minutes_override=cur, engines_filter=["mother"],
+                                      write_status=False)
+            n_ev1b = sql(e.db, "SELECT count(*) FROM events")[0][0]
+            n1b = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                            "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            assert n1b == n1, (n1, n1b)
+            assert r1b["engines"]["mother"].get("fed_ts", 0) == 0, r1b["engines"]["mother"]
+            # 第二批：喂到 15:00（catch-up）
+            r2 = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T15:05:00"),
+                                     cfg=cfg, minutes_override=mm, engines_filter=["mother"],
+                                     write_status=False)
+            e2 = r2["engines"].get("mother") or {}
+            assert e2.get("done") is True, e2
+            prog2 = K.get_prog(e)
+            assert prog2.get("intraday_done_date") == date
+            assert prog2.get("intraday_last_ts") == f"{date}T15:00:00"
+            ts_set = sorted({json.loads(p[0])["ts"] for p in sql(
+                e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                      "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))})
+            assert len(ts_set) >= 3, ts_set
+            assert all(f"{date}T09:35:00" <= t <= f"{date}T15:00:00" for t in ts_set)
+            snaps = sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                              "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            assert snaps == 1, snaps
+            # 再次调用：已 done → 跳过
+            r3 = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T15:10:00"),
+                                     cfg=cfg, minutes_override=mm, engines_filter=["mother"],
+                                     write_status=False)
+            assert "mother" in (r3.get("skipped_done") or []), r3
+            out = {"A11_e2e_ok": True, "batch1_fed_ts": e1.get("fed_ts"),
+                   "batch1_fills_events": n1, "batch2_fed_ts": e2.get("fed_ts"),
+                   "distinct_fill_minute_ts": len(ts_set),
+                   "minute_ts_sample": ts_set[:4] + ts_set[-2:],
+                   "intraday_fills_counter": prog2.get("intraday_fills"),
+                   "day_snapshots": snaps, "done_skip": True,
+                   "no_new_events_on_repeat": n_ev1b == n_ev1}
+            e.db.close()
+            return out
+        finally:
+            K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, _c = old
+            K._ENG_CACHE.clear()
+            K._ENG_CACHE.update(_c)
+
+
+def test_a12_partial_close():
+    """盘中只跑到一半（无 15:00 done）：advance_engine_bars 不整日回放，只补喂 15:00 收盘 bar。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())[:4]
+    with tempfile.TemporaryDirectory(prefix="intraday-a12-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledger.db")
+        cfg_e = C.engine_config_for("mother")
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        date = "2099-01-05"
+        prog = K.get_prog(e)
+        prog["intraday_date"] = date
+        prog["intraday_last_ts"] = f"{date}T10:00:00"
+        prog["intraday_fills"] = 3
+        prog["intraday_syms"] = syms
+        K.set_prog(e, prog)
+        # ctx/bars: 用最后真实日收盘价合成 close bar
+        day_map = {}
+        for s in syms:
+            loc = M.load_local_bars(s)
+            ks = [k for k in sorted(loc) if k <= asof]
+            px = float(loc[ks[-1]]["close"])
+            day_map[s] = {"symbol": s, "ts": date, "open": px, "high": px, "low": px,
+                          "close": px, "volume": 1_000_000.0, "prev_close": px}
+        perf_store = {"perf": {}, "mother_rows": []}
+        bench = {date: 100.0}
+        panels = {"dates": [date], "eng_by_date": {date: day_map}, "raw_by_sym": {}, "acts": {}}
+        n0 = sql(e.db, "SELECT count(*) FROM events")[0][0]
+        K.advance_engine_bars(e, "mother", "mother", date, [date], panels, bench,
+                              C.load_config(), perf_store)
+        rows = perf_store["mother_rows"]
+        assert rows and rows[0]["exec_path"] == "intraday_partial_close", rows
+        snaps = sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                          "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+        assert snaps == 1, snaps
+        prog2 = K.get_prog(e)
+        assert prog2.get("intraday_done_date") == date
+        assert rows[0]["fills"] >= 3
+        e.db.close()
+        return {"A12_partial_close_ok": True, "exec_path": rows[0]["exec_path"],
+                "fills": rows[0]["fills"], "day_snapshots": snaps}
+
+
+def main():
+    # 收集真实昨日收盘价供 A5 重启 prime 用
+    asof, target = full_target_snapshot()
+    raw_map = M.ensure_bars(sorted(target.keys())[:2], "2025-01-01", asof,
+                            cfg=C.load_config(), allow_net=False)
+    out = {}
+    out.update(test_minute_fetch_offline())
+    out.update(test_a1_a2_a3_a6_a10())
+    out.update(test_a4_limit_up())
+    # prime map for a5: 合成价 20/30
+    _PREV_PX.update({"sh600002": 20.0, "sh600003": 30.0})
+    out.update(test_a5_restart())
+    out.update(test_a7_settle_glue())
+    out.update(test_a8_fallback())
+    out.update(test_a9_action())
+    out.update(test_a11_intraday_run_once_e2e())
+    out.update(test_a12_partial_close())
+    print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
+                     ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -93,6 +93,10 @@ def scheduler_loop():
                     if st.get("last_settled_asof") != asof:
                         do_settle_async(asof=asof, force=False, allow_redecide=False,
                                         notify=True, reason="eod_auto", wait=False)
+                    elif K.in_trading_window():
+                        # 交易日 09:00-15:30 盘中执行窗口：不做指纹重决策、不做挂单自愈，
+                        # 由 intraday_loop 逐分钟喂 bar 撮合；15:30 后 settle 自动吸收当天信号变更。
+                        pass
                     else:
                         try:
                             healed = K.heal_missing_open_orders(cfg)
@@ -110,6 +114,58 @@ def scheduler_loop():
         except Exception as e:
             K.write_status(scheduler_error=f"{type(e).__name__}: {e}")
         time.sleep(poll)
+
+
+def _bar_slot(now, minutes):
+    """当前已完成的最新分钟 bar 槽位 ts（YYYY-MM-DDTHH:MM:00）；09:35 前为 None。"""
+    hms = K._bar_slot_hms(now.strftime("%H:%M:%S"), minutes)
+    return f"{now.strftime('%Y-%m-%d')}T{hms}" if hms else None
+
+
+def intraday_loop():
+    """盘中实时执行循环：交易日 09:30-15:30 每个新分钟 bar 槽位拉一次分钟行情喂各账本 Engine。
+
+    mode != intraday 时空转（一键回滚到 daily_replay）。与 settle 用 K.EXEC_LOCK 互斥。
+    同一槽位只拉网一次（槽位内用 poll_seconds 轮询等待，失败则下个 tick 重试直到成功）。
+    15:00 分钟 bar 喂入后 Engine 自动 _on_day_close 写 DAY_SNAPSHOT；15:30 settle 只补 perf。
+    """
+    done_slot = {"date": None, "ts": None}
+    while True:
+        sleep_s = 20
+        try:
+            cfg = C.load_config()
+            ex = K._intraday_cfg(cfg)
+            sleep_s = max(5, ex["poll_seconds"])
+            now = C.now_bj()
+            slot = _bar_slot(now, ex["bar_minutes"])
+            if (ex["mode"] == "intraday" and K.intraday_now() and slot
+                    and not RUN_STATE["busy"]):
+                if done_slot["ts"] == slot:
+                    pass  # 本槽位已处理（分钟 bar 每 5 分钟才新增一根）
+                else:
+                    r = K.intraday_run_once(cfg=cfg, allow_net=True, now=now)
+                    errs = r.get("errors") or []
+                    if errs:
+                        K.write_status(intraday_error=str(errs[0])[:200])
+                    else:
+                        K.write_status(intraday_error=None)
+                    n_eng = len(r.get("engines") or {})
+                    all_done = (not r.get("skipped") and n_eng > 0
+                                and len(r.get("skipped_done") or []) >= n_eng and not errs)
+                    # 只有「确实喂入了 bar」「全部账本已在 15:00 完成」「节假日无指数分钟」
+                    # 才记槽位；供应端还没吐出某根分钟 bar 时 bars_fed=0，下一 tick 重试
+                    if (r.get("bars_fed", 0) > 0 or all_done
+                            or r.get("skipped") == "no_index_minutes"):
+                        done_slot = {"date": slot[:10], "ts": slot}
+                    # 15:05 后不再等 15:00 槽位（15:30 settle 会兜底补 perf row）
+                    if slot[11:19] >= "15:00:00" and now.strftime("%H:%M:%S") >= "15:05:00":
+                        done_slot = {"date": slot[:10], "ts": slot}
+        except Exception as e:
+            try:
+                K.write_intraday_status(phase="error", error=f"{type(e).__name__}: {e}"[:200])
+            except Exception:
+                pass
+        time.sleep(sleep_s)
 
 
 WEB_PATHS = ("/", "/index.html", "/api/board", "/api/weights", "/api/perf", "/api/registry",
@@ -370,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
             st = C.read_json(os.path.join(K.STATE_DIR, "status.json"), {}) or {}
             st["run_async_busy"] = RUN_STATE["busy"]
             st["last_async_result"] = RUN_STATE["last_result"]
+            st["intraday"] = C.read_json(K.INTRADAY_STATUS_P, {}) or {}
+            st["execution_mode"] = K._intraday_cfg(C.load_config())["mode"]
             self._json({"ok": True, "status": st, "asof": st.get("last_settled_asof")})
             return
         if u.path in WEB_PATHS or u.path == "/status":
@@ -461,6 +519,12 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         wait = (q.get("wait") or [""])[0] in ("1", "true", "yes") or bool(body.get("wait"))
         if u.path == "/run_now":
+            cfg_now = C.load_config()
+            if (K._intraday_cfg(cfg_now)["mode"] == "intraday" and K.in_trading_window()
+                    and not body.get("force_intraday_override")):
+                self._json({"ok": False, "busy": True,
+                            "error": "盘中实时执行中（09:00-15:30），收盘 15:30 后自动结算吸收信号变化"}, 409)
+                return
             r = do_settle_async(asof=body.get("asof"),
                                 force=body.get("force", True),
                                 allow_redecide=body.get("allow_redecide", True),
@@ -523,10 +587,12 @@ def main():
     def _boot_heal():
         time.sleep(3)
         try:
-            K.heal_missing_open_orders(C.load_config())
+            if not K.in_trading_window():
+                K.heal_missing_open_orders(C.load_config())
         except Exception:
             pass
     threading.Thread(target=_boot_heal, daemon=True).start()
+    threading.Thread(target=intraday_loop, daemon=True).start()
     while True:
         time.sleep(3600)
 

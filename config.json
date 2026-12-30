@@ -65,5 +65,14 @@
   "control": {
     "bind": "127.0.0.1",
     "port": 9535
+  },
+  "execution": {
+    "mode": "intraday",
+    "bar_minutes": 5,
+    "poll_seconds": 20,
+    "fetch_workers": 4,
+    "fetch_timeout_s": 10,
+    "fetch_retries": 2,
+    "source": "sina"
   }
 }

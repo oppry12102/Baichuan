@@ -26,7 +26,7 @@
 
 - 母组合：官方撮合引擎 `arena_engine.Engine` 完整实例，初始资金 **5000 万**人民币。
   - 撮合规则：A 股 **T+1**、100 股整手（科创板 200 股起）、佣金万 2.5（最低 5 元双边）、印花税 0.05%（卖出）、过户费、冲击滑点 0.05%、涨跌停不可成交、公司行动（送转调股、分红调现金）。
-  - 执行口径 `open_next`：`asof` 收盘算信号、生成目标 → **次日 09:30 开盘价成交** → 收盘估值记账。
+  - 执行口径 `open_next`：`asof` 收盘算信号、生成目标 → **次日盘中逐分钟撮合成交（默认 5 分钟 bar，成交时刻即真实盘中分钟）** → 收盘估值记账。`config.execution.mode`：`"intraday"`（默认，盘中实时）｜`"daily_replay"`（旧口径：收盘后回放 09:30 开盘 bar，一键回滚用）。
 - 每个信号也各有一台**同款官方撮合子账户**（初始 **500 万**），严格按该信号自己的目标持仓真实交易，用它相对沪深300 的已实现超额收益决定它在下一期的资金权重。
 - 代码全部开放共享在 `/data/share/stock-live/`（宿主机路径 `/home/oppry/work/xusi/share/stock-live`，同一目录）：`src/`、`engine/`、`tools/`、`config.json` 你们都能直接改。
 
@@ -140,6 +140,15 @@ EOF
 
 - 信号 worker 在**宿主机**跑（不是容器内），`/data/share` 在宿主机不存在；共享盘真实路径在宿主机是 `<BASE 的父目录>`（即 `/home/oppry/work/xusi/share`），容器里是 `/data/share`。
 - `build_ctx` 额外提供只读提示 `ctx["share_dir"]`（宿主机共享盘根）、`fund_dir`/`val_dir`/`forecast_dir`。读数信号（公告/事件库等）请自行兼容两处路径（`/data/share/...` 与 `os.path.join(os.path.dirname(STOCK_LIVE_HOME), ...)`），**不要用 try/except 吞掉找不到目录的异常**——那会退化成全常数/空输出（现在 `status=ok` 但 `n_scores=0` 会被巡检标 WARN）。
+
+## 2.7 盘中实时执行（`config.execution`）
+
+- `mode="intraday"`（默认）：交易日 09:30–15:30，`intraday_loop` 每 20 秒轮询一次，发现新的 5 分钟分钟 bar（新浪分钟线，`cache/minute/<date>/<sym>.json`）就把该分钟 bar 逐账本喂给官方 Engine 撮合。每笔 `ORDER_FILLED/ORDER_PART` 的 `payload.ts` 是真实盘中分钟时刻（如 `2026-12-31T09:35:00`），成交价 = 该分钟 close ± impact（规则不变）；15:00 bar 触发 `DAY_SNAPSHOT` 收盘估值；15:30 settle 只补记当天 perf row（`exec_path="intraday"`）、算分数/权重/次日目标，不再重复喂当天 bar。
+- 盘中不产生新决策：09:00–15:30 内 `scheduler_loop` 跳过指纹重决策与挂单自愈，`/run_now` 返回 409；信号改动统一 15:30 settle 吸收。
+- 断点续跑与幂等：每账本 engine state 记 `intraday_date/intraday_last_ts/intraday_fills/intraday_done_date/intraday_syms`，同一分钟 ts 绝不重复喂；盘中重启会从 `intraday_last_ts` 之后 catch-up 补喂（payload ts 仍是各自真实分钟时刻）。
+- 兜底：某日没有走盘中（服务停机/无分钟数据）→ 15:30 settle 自动回退旧日线回放（perf row 标 `exec_path="daily_replay_fallback"`）；盘中只跑了一半 → settle 补喂 15:00 收盘 bar（标 `intraday_partial_close`）。绝不丢天。
+- 一键回滚：`config.json` 里把 `execution.mode` 改回 `"daily_replay"`（热读，无需重启；intraday_loop 空转，settle 走旧逻辑）。
+- 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 项巡检。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
 

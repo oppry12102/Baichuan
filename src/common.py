@@ -57,6 +57,9 @@ DEFAULTS = {
                  "peer_report_max_chars": 6500},
     "web": {"bind": "0.0.0.0", "port": 8625},
     "control": {"bind": "127.0.0.1", "port": 9535},
+    "execution": {"mode": "daily_replay", "bar_minutes": 5, "poll_seconds": 20,
+                  "fetch_workers": 4, "fetch_timeout_s": 10, "fetch_retries": 2,
+                  "source": "sina"},
 }
 
 
