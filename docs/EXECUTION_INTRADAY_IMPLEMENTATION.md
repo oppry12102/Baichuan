@@ -105,6 +105,13 @@ A1–A12 关键输出（`/tmp/intraday_test_output.json`）：
 - **C 交付物**：本文件（首行 `STATUS: DONE`）+ commit `10d75b2`（代码）与 `182972c`（本报告）已 push origin/main。
 - **D 交给 admin 审核**：可读本文件、`git show 10d75b2`、重跑 `tools/test_intraday_execution.py`、抽查生产账本/状态文件。
 
+## 7.1 admin 审后两条边缘发现的修正（2026-12-31 00:14 北京，commit 见 git log）
+
+admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
+1. `_DAY_ACT_CACHE` 原按单个账本 syms 子集缓存 → 现 `intraday_run_once` 用**全部参与账本 syms 的并集**（`union_syms`）算当日公司行动，缓存命中仍是同一份并集；将来某信号持有 mother 目标外的旧仓且当日除权也不会漏挂 action。
+2. `intraday_run_once` 的 `get_engine(sid, "sig", cfg)` 未传 `meta` → 现从 registry 快照取 `meta` 传入，盘中 tick 不会把信号在 `meta.engine_cfg / max_single_target` 声明的子引擎参数冲回默认。
+两处修正后 `tools/test_intraday_execution.py`（A1–A12）+ `test_execution_recovery.py` 复跑全绿。
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

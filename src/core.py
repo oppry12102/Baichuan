@@ -1255,11 +1255,13 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
         targets_map = _intraday_engine_targets(cfg)
         if engines_filter is not None:
             targets_map = {k: v for k, v in targets_map.items() if k in engines_filter}
+        registry_snap = C.read_json(REGISTRY_P, {}) or {}
         engs = {}
         need_syms = set()
         for key, (kind, sid) in targets_map.items():
+            meta = (registry_snap.get(sid) or {}).get("meta") if kind == "sig" else None
             try:
-                e = get_engine(sid, kind, cfg)
+                e = get_engine(sid, kind, cfg, meta=meta)
             except Exception as exc:  # noqa: BLE001
                 continue
             prog = get_prog(e)
@@ -1300,6 +1302,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 timeout=ex["fetch_timeout_s"], retries=ex["fetch_retries"],
                 source=ex["source"], need_min_ts=need_min_ts)
 
+        union_syms = sorted(need_syms)
         # 3) 每个账本按分钟 ts 顺序喂 (ts > intraday_last_ts 且 <= 当前已完成最新分钟)
         cur_hms = now.strftime("%H:%M:%S")
         if date < now.strftime("%Y-%m-%d"):
@@ -1331,7 +1334,9 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
             day_acts = {}
             if need_prime:
                 _prime_prev_day_for_intraday(e, date, syms, cfg)
-                day_acts = _day_actions_for(syms, date, cfg)
+                # 当日公司行动按「全部账本 syms 并集」算一次（进程内按日期缓存），
+                # 不用单个账本的子集——否则某信号持有 mother 目标外的旧仓且当日除权会漏挂
+                day_acts = _day_actions_for(union_syms, date, cfg)
             # 除权日 action 只挂到当天第一根分钟 bar 上（每标的只挂一次）
             acted = set(prog.get("intraday_actioned") or []) if prog.get("intraday_date") == date else set()
             day_first_ts = {}
