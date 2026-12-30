@@ -732,5 +732,227 @@ window.addEventListener('hashchange',()=>{ const t=(location.hash||'#overview').
 loadAll();
 setInterval(loadAll, 30000);
 </script>
+<script>
+/* baichuan-editorial-v3 (inlined, from design/baichuan-editorial-v3.js) */
+/* 百川信号池 · 编辑感交易台 v3 —— 画布曲线修补（画屏 8762 · 2026-12-31）
+ *
+ * 用法（两种任选，同源、无外链、零依赖）：
+ *   A. 外链：index.html 的 body 结束标签前加一行 script 标签，src 指向本文件（注意不要写裸的结束标签字面量——
+ *      注释里也不能有，否则内联成 <script> 时会把脚本截断）。
+ *   B. 内联：把本文件整段放进页面末尾的一个 script 标签里（本文件已保证不含结束标签字面量）。
+ * 不改 HTML / CSS / 接口：只覆盖全局 drawLines（原 index.html 尾部是函数声明，就是 window 属性），
+ * 另加自己的 resize / dpr 重绘与画布文字口径。
+ *
+ * 为什么需要（详见 README-v3.md，都是真 Chromium 量出来的）：
+ *  1) page_check 的尺子只量 DOM 文本 —— canvas 里 11px 的刻度字它看不见（全量巡检 problems=0 但图里是 11px）。
+ *  2) 画布不重绘：1440 → 390 之后 canvas 位图仍是 780 宽、CSS 摊到 324 宽，刻度被压到 ≈4.6px（糊成一团）。
+ *  3) 单点/等权时 5 个刻度全印成同一个字面量（资金权重分布是 5 个「100%」）。
+ *  4) 沪深300 线 #94a3b8 对卡片 2.54:1（非文字要 ≥3:1），PALETTE 里 4 个线色也 ≤4.1:1。
+ *  5) 曲线颜色/网格写死，主题 CSS 变量改了它不跟。
+ */
+(function () {
+  'use strict';
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  var FONT_STACK = '-apple-system,"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif';
+  var FONT = '12px ' + FONT_STACK;          // 画布刻度 11px → 12px，与全站最小字号一致
+  var TICKS = 4;
+
+  // 弱对比线色 → 同色相可读替代（对 --card #FFFEFB ≥ 4.5:1）。只替换表里这几个，别的原样。
+  var SAFE_LINE = {'#94a3b8': '#64748b', '#ea580c': '#c2410c', '#16a34a': '#15803d',
+                   '#0284c7': '#0369a1', '#d97706': '#a16207'};
+  function safeLine(c) { var k = String(c || '').toLowerCase(); return SAFE_LINE[k] || c; }
+  function cssVar(name, fb) {
+    try { var v = getComputedStyle(document.documentElement).getPropertyValue(name).trim(); return v || fb; }
+    catch (e) { return fb; }
+  }
+  var axisColor = function () { return cssVar('--dim', '#5C6863'); };
+  var gridColor = function () { return cssVar('--bd', '#E5E0D7'); };
+  var cardColor = function () { return cssVar('--card', '#FFFEFB'); };
+
+  function v3drawLines(cv, series, opts) {
+    opts = opts || {};
+    if (!cv || !cv.getContext) return;
+    var dpr = window.devicePixelRatio || 1;
+    // ⚠ 现网最大的一处真毛病：原 drawLines 每次把 cv.height 设成 H*dpr，而 canvas 的 height 属性
+    //   就是位图高 → 第二次重绘再把 560 当「设计高」→ 1120 → 2240…（dpr=2 的屏幕每次重绘翻倍）。
+    //   所以设计高只从 HTML 读一次，记在 __xb3H 上，之后永远用它。
+    var H = cv.__xb3H || (cv.__xb3H = parseInt(cv.getAttribute('height'), 10) || 260);
+    var W = cv.clientWidth || 800;                    // CSS 像素下的绘制宽度（隐藏页为 0 → 800 兜底）
+    var bw = Math.round(W * dpr), bh = Math.round(H * dpr);
+    if (cv.width !== bw) cv.width = bw;               // 位图跟 CSS 尺寸 × dpr 对齐：不重绘也不糊
+    if (cv.height !== bh) cv.height = bh;
+    cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);           // 每次重设，避免 scale 累乘
+    ctx.clearRect(0, 0, W, H);
+    var AX = axisColor(), GR = gridColor(), CARD = cardColor();
+    ctx.font = FONT;
+
+    var first = series && series[0];
+    if (!series || !series.length || !first || !first.pts || !first.pts.length) {
+      ctx.fillStyle = AX; ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+      ctx.fillText(opts.emptyText || '暂无数据', 20, 40); return;
+    }
+    var all = [];
+    series.forEach(function (s) { s.pts.forEach(function (p) { if (isFinite(p[1])) all.push(p[1]); }); });
+    if (!all.length) { ctx.fillStyle = AX; ctx.fillText(opts.emptyText || '暂无数据', 20, 40); return; }
+    var lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
+    if (opts.floor0) lo = Math.min(lo, 0);
+    var pad = (hi - lo) * 0.12 || 0.005; lo -= pad; hi += pad;
+
+    // 刻度字面量：yfmt 取整把不同刻度压成同一个串（等权时 5 个「100%」）时，退到 4 位小数
+    var raw = [], g;
+    for (g = 0; g <= TICKS; g++) raw.push(lo + (hi - lo) * g / TICKS);
+    var fmt = function (v) { return opts.yfmt ? String(opts.yfmt(v)) : v.toFixed(3); };
+    var labs = raw.map(fmt);
+    var uniq = {}; labs.forEach(function (s) { uniq[s] = 1; });
+    if (Object.keys(uniq).length < labs.length) {
+      // 取整把刻度压成同一个串：保留原单位，只是多给一位小数（百分比 → .2f，其余 → 4 位小数）
+      var pct = /%$/.test(labs[labs.length - 1] || '');
+      labs = raw.map(function (v) { return pct ? (v * 100).toFixed(2) + '%' : v.toFixed(4); });
+    }
+    var maxLW = 0;
+    ctx.font = FONT;
+    labs.forEach(function (s) { maxLW = Math.max(maxLW, ctx.measureText(s).width); });
+
+    var L = Math.max(52, Math.ceil(4 + maxLW + 10)), R = 16, T = 14, B = 28;
+    var n = Math.max.apply(null, series.map(function (s) { return s.pts.length; }));
+    var X = function (i) { return L + (n > 1 ? i * (W - L - R) / (n - 1) : (W - L - R) / 2); };
+    var Y = function (v) { return T + (hi - v) * (H - T - B) / (hi - lo); };
+
+    // 网格 + 纵轴刻度
+    ctx.strokeStyle = GR; ctx.fillStyle = AX; ctx.lineWidth = 1;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    for (g = 0; g <= TICKS; g++) {
+      var y = Y(raw[g]);
+      ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke();
+      ctx.fillText(labs[g], 4, y);
+    }
+
+    // 折线
+    series.forEach(function (s, si) {
+      var col = safeLine(s.color), pts = s.pts;
+      if (!pts || !pts.length) return;
+      if (pts.length < 2) {
+        ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X(0), Y(pts[0][1]), 3.5, 0, Math.PI * 2); ctx.fill(); return;
+      }
+      var dash = dashOf(s);                                  // 基准线用虚线：不靠颜色单独区分
+      ctx.save();
+      ctx.strokeStyle = col; ctx.lineWidth = s.width || 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      if (dash) ctx.setLineDash(dash);
+      ctx.beginPath();
+      pts.forEach(function (p, i) { var x = X(i), yy = Y(p[1]); i ? ctx.lineTo(x, yy) : ctx.moveTo(x, yy); });
+      ctx.stroke();
+      if (pts.length <= 8) {                                  // 点少时标出数据点（两点也能读出哪一天的值）
+        ctx.setLineDash([]);
+        var dx = (si - (series.length - 1) / 2) * 2;          // 起点三线同值时错开 1–2px，不互相压住
+        pts.forEach(function (p, i) {
+          var x = X(i), yy = Y(p[1]);
+          ctx.beginPath(); ctx.arc(x + dx * 0, yy, 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = CARD; ctx.fill(); ctx.lineWidth = 1.8; ctx.strokeStyle = col; ctx.stroke();
+        });
+      }
+      ctx.restore();
+    });
+
+    // 横轴日期：12px、不越界、点多时抽稀
+    if (opts.xlabels && opts.xlabels.length) {
+      var xs = opts.xlabels, m = xs.length;
+      ctx.fillStyle = AX; ctx.font = FONT; ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+      var maxLabs = Math.max(2, Math.floor((W - L - R) / 56));
+      var step = m > maxLabs ? Math.ceil(m / maxLabs) : 1;
+      for (var i = 0; i < m; i++) {
+        var lb = xs[i];
+        if ((lb === '' || lb == null) && i === 0 && m > 1) lb = '起点';   // '起点'.slice(5) === ''
+        if (lb === '' || lb == null) continue;
+        if (step > 1 && i !== 0 && i !== m - 1 && i % step !== 0) continue;
+        lb = String(lb);
+        var cx = X(i), tw = ctx.measureText(lb).width;
+        var tx = Math.max(2, Math.min(W - 2 - tw, i === 0 ? cx - tw / 2 : (i === m - 1 ? cx - tw / 2 : cx - tw / 2)));
+        ctx.fillText(lb, tx, H - 8);
+      }
+    }
+    cv.setAttribute('data-v3', '1');
+  }
+
+  window.drawLines = v3drawLines;              // 覆盖页面里的全局函数声明
+
+  // 图例色块与画布线同色：原 legend 用 series.color（沪深300 #94a3b8 对卡片 2.54:1，太浅）
+  function dashOf(s) {
+    return s.dash || (/沪深|基准|bench/i.test(String(s.label || '')) ? [6, 4] : null);
+  }
+  window.legend = function (el, series) {
+    if (!el) return;
+    el.innerHTML = (series || []).filter(function (s) { return s.label; }).map(function (s) {
+      var col = safeLine(s.color);      // 图例色块与图里那条线同色，且对卡片底 ≥4.5:1
+      return '<span><i style="background:' + col + '"></i>' + (typeof esc === 'function' ? esc(s.label) : s.label) + '</span>';
+    }).join('');
+  };
+
+  // 标题里的数字别写死：现网 index.html 的 <h3>资金权重分布（31 信号）</h3> 与 slice(0,31) 是常量，
+  // 信号涨到 42 个后标题和图上点数都和实况不一致。这里只改显示文字（div 不改 slice）。
+  function fixWeightHeading() {
+    try {
+      if (typeof BOARD === 'undefined' || !BOARD) return;
+      var total = (BOARD.signals || []).length;
+      var withW = (BOARD.signals || []).filter(function (s) { return (s.w_capital || 0) > 0; }).length;
+      if (!total) return;
+      var hs = document.querySelectorAll('#page-overview .card h3');
+      for (var i = 0; i < hs.length; i++) {
+        if (/资金权重分布/.test(hs[i].textContent || '')) {
+          hs[i].textContent = '资金权重分布（画面取权重前 ' + Math.min(31, total) + ' · 共 ' + total + ' 信号，获配 ' + withW + '）';
+        }
+      }
+    } catch (e) {}
+  }
+  var _origTab = null;
+  try {
+    if (typeof renderTab === 'function') {           // 全局函数声明：直接包一层
+      _origTab = renderTab;
+      window.renderTab = function (t, keep) {
+        var r = _origTab.apply(this, arguments);
+        if (t === 'overview') fixWeightHeading();
+        return r;
+      };
+    }
+  } catch (e) {}
+  window.__baichuanV3 = {version: 'v3-1', FONT: FONT};
+
+  // 尺寸变化（窗口缩放 / 手机旋转 / 侧栏折叠）→ 按当前 tab 重绘；dpr 变化也走 resize
+  var timer = null, lastSig = '';
+  function sig() {
+    var out = [];
+    ['cv-main', 'cv-w', 'cv-flow', 'cv-perf'].forEach(function (id) {
+      var el = document.getElementById(id);
+      out.push(el ? (el.clientWidth || 0) : 0);
+    });
+    return out.join('x') + '@' + (window.devicePixelRatio || 1);
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      var s = sig(); if (s === lastSig) return; lastSig = s;   // 尺寸/dpr 真变了才重绘，不做无谓重画
+      try {
+        var cur = (location.hash || '#overview').slice(1) || 'overview';
+        if (typeof renderTab === 'function') renderTab(cur, true);
+      } catch (e) { /* 数据还没到就等下一轮 */ }
+    }, 140);
+  }
+  lastSig = sig();
+  window.addEventListener('resize', schedule);
+  window.addEventListener('orientationchange', schedule);
+  try {
+    if (typeof ResizeObserver === 'function') {
+      var ro = new ResizeObserver(schedule);
+      ['cv-main', 'cv-w', 'cv-flow', 'cv-perf'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) ro.observe(el);
+      });
+    }
+  } catch (e) {}
+})();
+
+</script>
 </body>
 </html>
