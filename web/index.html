@@ -314,13 +314,16 @@ nav button{flex:0 0 auto;white-space:nowrap}
 const TOK = new URLSearchParams(location.search).get('token') || '';
 const $ = id => document.getElementById(id);
 const api = (p) => fetch(p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOK)).then(r => { if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); });
+// 股票名称显示：名称为主、代号小字附注（投资人视角，mail#3071）
+const nmName = s => (s && NM[s]) ? NM[s] : '';
+const symCell = s => { const n=nmName(s); return n ? '<span>'+esc(n)+'</span> <span class="mut" style="font-size:11px;font-family:monospace">'+esc(s)+'</span>' : '<span style="font-family:monospace">'+esc(s)+'</span>'; };
 const esc = s => String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtPct = (x,d=2) => (x==null?'-':(x>=0?'+':'')+(x*100).toFixed(d)+'%');
 const fmtNum = (x,d=2) => (x==null?'-':Number(x).toFixed(d));
 const cls = x => x==null?'':(x>=0?'up':'dn');
 const PALETTE = ['#2563eb','#b45309','#15803d','#dc2626','#7c3aed','#0f766e','#ea580c','#db2777','#16a34a','#0284c7','#9333ea','#d97706'];
 
-let BOARD=null, WEIGHTS=null, PERF=null, REG=null, STATUS=null, CUR='overview';
+let BOARD=null, WEIGHTS=null, PERF=null, REG=null, STATUS=null, CUR='overview', NM={};
 let perfSel = [];
 
 // ---------- 工具 ----------
@@ -425,7 +428,7 @@ function renderOverview(){
     : '当前持仓 '+m.n_positions+' 只 · 仓位 '+((m.pos_w||0)*100).toFixed(1)+'% · 挂单 '+m.pending_orders;
   // 前十大目标
   $('top-tg').innerHTML = (m.top_targets||[]).slice(0,10).map(t=>
-    '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #e4e9f2;font-size:13px"><span style="font-family:monospace">'+esc(t.symbol)+'</span><span style="display:flex;align-items:center;gap:8px"><span class="bar-bg" style="width:90px"><span class="bar-fg" style="display:block;width:'+Math.min(100,t.w/0.015*100)+'%"></span></span><b>'+ (t.w*100).toFixed(2) +'%</b></span></div>').join('') || '<div class="empty">尚无目标</div>';
+    '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #e4e9f2;font-size:13px">'+symCell(t.symbol)+'<span style="display:flex;align-items:center;gap:8px"><span class="bar-bg" style="width:90px"><span class="bar-fg" style="display:block;width:'+Math.min(100,t.w/0.015*100)+'%"></span></span><b>'+ (t.w*100).toFixed(2) +'%</b></span></div>').join('') || '<div class="empty">尚无目标</div>';
   // 权重分布条
   const sigs=(b.signals||[]).slice(0,31);
   const maxw=Math.max(...sigs.map(s=>s.w_capital||0),0.01);
@@ -480,7 +483,7 @@ async function openSignal(sid){
     (meta.migrated_from?'<div class="note" style="margin-top:6px">迁移自：'+esc(meta.migrated_from)+'</div>':'')+
     (meta.universe_rule?'<div class="note">宇宙规则：'+esc(meta.universe_rule)+'</div>':'')+'</div>'+
     '<div class="card" style="margin:10px 0"><h3>子账户净值（'+perf.length+' 日）</h3>'+sparkline(navs,320,44,'#2563eb')+'<span class="note" style="margin-left:10px">前向 '+s.n_fwd_days+' 日 · 累计 '+(s.cum_ret_pct==null?'-':s.cum_ret_pct.toFixed(2)+'%')+'</span></div>'+
-    '<div class="card" style="margin:10px 0"><h3>当期目标（前 10）</h3><div class="note">'+((s.top_holdings||[]).slice(0,10).map(h=>'<span class="pill">'+esc(h.symbol)+' '+(h.w*100).toFixed(1)+'%</span>').join('')||'无')+'</div></div>'+
+    '<div class="card" style="margin:10px 0"><h3>当期目标（前 10）</h3><div class="note">'+((s.top_holdings||[]).slice(0,10).map(h=>'<span class="pill">'+symCell(h.symbol)+' '+(h.w*100).toFixed(1)+'%</span>').join('')||'无')+'</div></div>'+
     (s.leak_suspect?'<div class="card" style="margin:10px 0;border-color:var(--gold)"><h3 style="color:var(--gold)">未来函数嫌疑</h3><div class="note">'+esc(s.leak_detail||'')+'</div></div>':'')+
     '<div class="card" style="margin:10px 0"><h3>信号源码（signals/'+esc(sid)+'/signal.py）</h3><pre>'+esc(detail.source||'（无源码或加载失败）')+'</pre></div>';
   $('modal-bg').style.display='block';
@@ -551,7 +554,7 @@ async function renderMother(){
   const w=WEIGHTS||{};
   const tg=Object.entries(w.mother_target||{}).sort((a,b)=>b[1]-a[1]);
   $('mother-target').innerHTML='<table><thead><tr><th class="l">#</th><th class="l">标的</th><th>目标权重</th><th class="l">权重条</th></tr></thead><tbody>'+
-    tg.map((t,i)=>'<tr><td class="l">'+(i+1)+'</td><td class="l" style="font-family:monospace">'+esc(t[0])+'</td><td>'+(t[1]*100).toFixed(2)+'%</td><td class="l"><div class="bar-bg" style="width:120px"><div class="bar-fg" style="display:block;width:'+Math.min(100,t[1]/(tg[0]?tg[0][1]:1)*100)+'%"></div></div></td></tr>').join('')+
+    tg.map((t,i)=>'<tr><td class="l">'+(i+1)+'</td><td class="l">'+symCell(t[0])+'</td><td>'+(t[1]*100).toFixed(2)+'%</td><td class="l"><div class="bar-bg" style="width:120px"><div class="bar-fg" style="display:block;width:'+Math.min(100,t[1]/(tg[0]?tg[0][1]:1)*100)+'%"></div></div></td></tr>').join('')+
     '</tbody></table><div class="note" style="padding:8px">共 '+tg.length+' 只 · 权重和 '+tg.reduce((a,t)=>a+t[1],0).toFixed(3)+'</div>';
   try{
     const led=await api('/api/ledger?sid=mother&limit=30');
@@ -559,10 +562,10 @@ async function renderMother(){
       '现金 <b>'+Math.round(led.cash||0).toLocaleString()+'</b> · 持仓 <b>'+(led.n_positions||0)+'</b> 只'+
       ((led.orders&&led.orders.length)?'<br>挂单 '+led.orders.length+' 笔':'')+
       ((led.positions&&led.positions.length)?'<div class="scroll" style="max-height:300px;margin-top:8px"><table><thead><tr><th class="l">标的</th><th>数量</th><th>现价</th><th>市值</th></tr></thead><tbody>'+
-        led.positions.map(p=>'<tr><td class="l" style="font-family:monospace">'+esc(p.symbol)+'</td><td>'+p.qty+'</td><td>'+fmtNum(p.price)+'</td><td>'+Math.round(p.value).toLocaleString()+'</td></tr>').join('')+'</tbody></table></div>':'<div class="empty">尚无持仓（等待开盘首笔成交）</div>');
+        led.positions.map(p=>'<tr><td class="l">'+symCell(p.symbol)+'</td><td>'+p.qty+'</td><td>'+fmtNum(p.price)+'</td><td>'+Math.round(p.value).toLocaleString()+'</td></tr>').join('')+'</tbody></table></div>':'<div class="empty">尚无持仓（等待开盘首笔成交）</div>');
     const fills=led.fills||[];
     $('mother-fills').innerHTML = fills.length ? '<table><thead><tr><th class="l">时间</th><th class="l">标的</th><th class="l">方向</th><th>价格</th><th>数量</th><th>费用</th><th class="l">ref</th></tr></thead><tbody>'+
-      fills.map(f=>'<tr><td class="l">'+esc(f.ts)+'</td><td class="l" style="font-family:monospace">'+esc(f.symbol||'-')+'</td><td class="l '+(f.side==='buy'?'up':'dn')+'">'+esc(f.side||'-')+'</td><td>'+fmtNum(f.price)+'</td><td>'+f.qty+'</td><td>'+fmtNum(f.fee)+'</td><td class="l" style="font-size:11px;color:var(--mut)">'+esc(f.ref||'')+'</td></tr>').join('')+'</tbody></table>'
+      fills.map(f=>'<tr><td class="l">'+esc(f.ts)+'</td><td class="l">'+symCell(f.symbol||'-')+'</td><td class="l '+(f.side==='buy'?'up':'dn')+'">'+esc(f.side||'-')+'</td><td>'+fmtNum(f.price)+'</td><td>'+f.qty+'</td><td>'+fmtNum(f.fee)+'</td><td class="l" style="font-size:11px;color:var(--mut)">'+esc(f.ref||'')+'</td></tr>').join('')+'</tbody></table>'
       : '<div class="empty">尚无成交（首个建仓成交预计下一交易日 09:30 开盘）</div>';
   }catch(e){ $('mother-pos').innerHTML='<span class="mut">账本读取失败：'+esc(e.message)+'</span>'; }
 }
@@ -656,6 +659,7 @@ async function loadAll(){
   try{
     BOARD = await api('/api/board');
     try{ WEIGHTS = await api('/api/weights'); }catch(e){ WEIGHTS={}; }
+    try{ NM = await api('/api/names'); }catch(e){ NM={}; }
     try{ PERF = await api('/api/perf'); }catch(e){ PERF={}; }
     try{ STATUS = (await api('/status')).status||{}; }catch(e){ STATUS={}; }
     const b=BOARD;
