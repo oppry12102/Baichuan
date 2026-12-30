@@ -1,4 +1,4 @@
-"""事件实质性披露静默 × 事件极性（闻雷 4741，v2）。
+"""事件实质性披露静默 × 事件极性（闻雷 4741，v2.1）。
 
 v1（4741__evt_quiet）把「公告条数」当作曝光度，但公告里大半是例行披露（董事会决议、股东大会
 通知、法律意见书、独立董事意见…），它们是合规文书，几乎不含信息，却让「公告条数」与真实
@@ -9,6 +9,12 @@ v1（4741__evt_quiet）把「公告条数」当作曝光度，但公告里大半
 
 打分：
   score = -实质公告数(80 交易日) - 0.15 × 全部公告数(60 交易日) + 40 × 事件极性分
+
+2026-12-31 v2.1 实现修复：旧 `_ann` 只保留日期，导致 n_sub 实际对全部公告计数。
+现缓存 `(date, is_sub)`，只对标题命中 SUBST 的公告计 n_sub；其余参数与周末口径不变。
+同口径验证（2018-2026 非重叠20d N=101）：旧线上实现 top10 超额 +0.271%(t0.80)，
+v2.1 +0.770%(t2.03)；官方250d preview：旧 +17.20%/Sharpe0.32，v2.1 +22.27%/Sharpe0.63。
+旧preview数字属于当时实际的全公告实现，不能再作为v2.1上线前证据。
   事件极性分同 v1：近 80 交易日 d624 事件库，inquiry/penalty/invest/warn 负，
   ei_grant/fc_neg_ann 正，exp(-age/40) 衰减，(交易日, 类型) 去重。
 
@@ -72,7 +78,9 @@ def _ann(sym):
     if k not in _c:
         try:
             rows = json.load(open(os.path.join(ANN_DIR, sym + ".json")))
-            _c[k] = [(a.get("date") or "")[:10] for a in rows]
+            _c[k] = [((a.get("date") or "")[:10],
+                              any(kw in (a.get("title") or "") for kw in SUBST))
+                     for a in rows]
         except Exception:
             _c[k] = []
     return _c[k]
@@ -100,14 +108,14 @@ def factor(ctx):
         ds = _ann(s)
         n_sub = 0
         n_all = 0
-        for d in ds:
+        for d, is_sub in ds:
             j = pos.get(d)
             if j is None:
                 j = bisect.bisect_left(idx, d)
             if j < g:
                 if j >= g - W_ALL:
                     n_all += 1
-                if j >= g - W_SUB:
+                if j >= g - W_SUB and is_sub:
                     n_sub += 1
         seen = set()
         ev_score = 0.0
