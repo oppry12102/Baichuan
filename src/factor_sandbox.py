@@ -50,8 +50,8 @@ def _clean_out(raw):
         info["ok"] = False
         info["reason"] = "输出全空（过滤 NaN/inf 后）"
     elif max(vals) - min(vals) < 1e-12:
-        info["ok"] = False
-        info["reason"] = "输出全常数（无截面区分度）"
+        info["constant"] = True
+        info["reason"] = "输出全常数（无截面区分度；按平权表达合法处理）"
     return clean, info
 
 

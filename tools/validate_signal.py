@@ -43,12 +43,12 @@ def main():
     asof = args.asof or M.complete_asof(cfg)[0]
     u = M.universe_asof(asof, cfg)
     u_set = set(u)
+    meta = C.read_json(os.path.join(os.path.dirname(sp), "meta.json"), {}) or {}
     top_n = args.top_n
     if not top_n:
-        meta = C.read_json(os.path.join(os.path.dirname(sp), "meta.json"), {}) or {}
         top_n = int(meta.get("top_n") or cfg["signal"]["default_top_n"])
     sid = "validate_tmp"
-    reg = {sid: {"meta": C.read_json(os.path.join(os.path.dirname(sp), "meta.json"), {}) or {}}}
+    reg = {sid: {"meta": meta}}
     import tempfile
     tmpd = tempfile.mkdtemp(prefix="sl-val-")
     ctx_p = os.path.join(tmpd, "ctx.json")
@@ -86,7 +86,8 @@ def main():
 
     if r.get("ok"):
         raw_map = M.ensure_bars(list(u), asof, asof, cfg=cfg, allow_net=True)
-        tp = K.map_scores_to_target(r["scores"], asof, u_set, raw_map, cfg, top_n)
+        tp = K.map_scores_to_target(r["scores"], asof, u_set, raw_map, cfg, top_n,
+                                    meta=meta)
         report["target_preview"] = {
             "top_n_cfg": top_n, "n_targets": len(tp),
             "total_weight": round(sum(tp.values()), 4),

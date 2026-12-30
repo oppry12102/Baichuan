@@ -135,6 +135,15 @@ def check():
     add("signals_error", OK if not err else FAIL, f"{len(err)}: {err[:8]}")
     add("signals_leak", OK if not leak else WARN, f"{len(leak)}: {leak[:8]}")
     add("signals_empty_day", OK if not empty else WARN, f"{len(empty)}: {empty[:8]}")
+    # 静默失效：status=ok 但 n_scores=0 且不是合法空信号日（如路径写错被吞异常→全常数）
+    silent_zero = [k for k, v in reg.items() if v.get("present", True)
+                   and v.get("last_status") == "ok" and not v.get("n_scores")
+                   and not v.get("empty_signal_day")]
+    empty_target = [k for k, v in reg.items() if v.get("present", True)
+                    and v.get("last_status") == "ok" and not (v.get("target_portfolio") or {})
+                    and not v.get("empty_signal_day") and not v.get("constant_signal_day")]
+    add("signals_silent_zero", OK if not (silent_zero or empty_target) else WARN,
+        f"ok但n_scores=0且非合法空日 {silent_zero[:6]}；目标为空且未声明空/常数 {empty_target[:6]}")
     add("signals_absent", OK if not absent else WARN, f"{len(absent)} (已下架但在 registry 留档): {absent[:8]}")
 
     # F. weights
@@ -187,7 +196,10 @@ def check():
                          for t in d.get("targets", [])]
                 canonical = json.dumps(sorted(items, key=lambda t: t["symbol"]),
                                        sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                parsed.append((datetime.fromisoformat(ts), hashlib.sha256(canonical.encode()).hexdigest()))
+                t = datetime.fromisoformat(ts)
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=C.BJ)
+                parsed.append((t, hashlib.sha256(canonical.encode()).hexdigest()))
             except Exception:
                 pass
         churn = 0

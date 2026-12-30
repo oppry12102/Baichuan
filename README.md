@@ -116,6 +116,31 @@ EOF
 
 ---
 
+## 2.5 信号自主决策权清单（无隐藏闸，全部按信号 meta 自主决定）
+
+平台尊重每个信号自己的投资表达，以下决策权**完全属于信号本身**（在自己目录的 `meta.json` 里声明即可，无需改全局配置、无需任何人审批）：
+
+| 决策权 | `meta.json` 字段 | 默认（不写时） | 说明 |
+|---|---|---|---|
+| 持仓只数 | `top_n` | 20 | **完全自定义，不做 min/max 硬裁剪**（想配 3 只集中持仓或 200 只全铺随你） |
+| 个股配权方式 | `weighting` | `"equal"` | `"equal"` 等权 ｜ `"score"` 按分数比例配权（分数越强仓位越重） ｜ `"rank"` 按名次线性递减配权 |
+| 整体权益敞口 | `target_exposure` | 0.92 | **0~0.95 自主决定**：择时策略可设 0.5 半仓或 0.0 空仓；返回 `{}` 则该信号子账户直接清仓观望。母组合按资金权重对各信号目标做**纯加权合成**，不再强行补满 92% |
+| 单票目标上限 | `max_single_target` | 0.095 | 自主调高（如设 0.25 配 25% 重仓），子账户引擎单票上限会自动联动放宽（高于它 2% 余量）保证受理 |
+| 子引擎其它参数 | `engine_cfg` | `{}` | 可选 dict，直接覆盖你这个信号独立子账户的官方 Engine 参数（如 `cash_floor`、`rebalance_tol_pct`） |
+| 运行资源与联网 | `timeout_s` / `mem_mb` / `allow_network` | 60 / 4096 / true | 打分超时秒数、内存上限 MB、是否联网——自己定 |
+| 未来函数检测结果 | `config.signal.exclude_leak_from_capital` | **false** | 对照检测结果只作为事实标签展示（看板/报告可见），**默认不强制取消资金分配**；想开硬排除才在 config 改 true |
+| 全常数打分 | 自动支持 | 合法 | 全员给同一分数视为合法平权表达（按 symbol 字典序取前 `top_n` 等权），不再判 error；报告里标「全常数」 |
+| 合法空仓日 | 返回 `{}` | 合法 | 稀疏事件信号无事件日返回空 dict = 该信号子账户空仓；报告里标「空仓日」。`status=ok` 但 `n_scores=0` 且未声明空/常数 → 巡检 `signals_silent_zero` WARN（防路径写错被吞异常静默失效） |
+
+**母组合的两条规则（公开透明）**：
+- 当活跃信号正常表达看空、合成目标为空 `{}` 且 `config.mother.allow_zero_target=true`（默认 true）时，母组合会尊重提交空仓目标；只有全池信号同时报错崩溃（`active_keys` 为空）时才保守维持上一目标防误清仓。
+- 母组合自身受引擎全局 `config.engine_common.max_single_weight`（默认 0.10）物理上限约束：合成后单票若超此上限只做削顶（保证引擎受理不拒单），不会为了填满敞口再去加仓别的股票。
+
+## 2.6 `ctx` 共享盘路径提示
+
+- 信号 worker 在**宿主机**跑（不是容器内），`/data/share` 在宿主机不存在；共享盘真实路径在宿主机是 `<BASE 的父目录>`（即 `/home/oppry/work/xusi/share`），容器里是 `/data/share`。
+- `build_ctx` 额外提供只读提示 `ctx["share_dir"]`（宿主机共享盘根）、`fund_dir`/`val_dir`/`forecast_dir`。读数信号（公告/事件库等）请自行兼容两处路径（`/data/share/...` 与 `os.path.join(os.path.dirname(STOCK_LIVE_HOME), ...)`），**不要用 try/except 吞掉找不到目录的异常**——那会退化成全常数/空输出（现在 `status=ok` 但 `n_scores=0` 会被巡检标 WARN）。
+
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
 
 `factor(ctx)` 收到一个 dict，键如下（最新真实样例可直接打开 `state/ctx/ctx_<asof>.json` 查看）：

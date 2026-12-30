@@ -52,13 +52,27 @@ def write_status(**kw):
     C.atomic_write_json(STATUS_P, cur)
 
 
-def get_engine(key, kind, cfg):
-    """key: 'mother' 或 sid。按 key 缓存打开中的 Engine（单进程单写者）。"""
+def get_engine(key, kind, cfg, meta=None):
+    """key: 'mother' 或 sid。按 key 缓存打开中的 Engine（单进程单写者）。
+
+    信号子账户支持 meta["engine_cfg"] 自定义覆盖其独立子引擎参数（如 max_single_weight），
+    且若 meta["max_single_target"] 高于引擎单票上限，自动把子引擎上限放宽到其上方 2% 余量。
+    """
     ck = f"{kind}:{key}"
     e = _ENG_CACHE.get(ck)
     d = os.path.join(LEDGERS_DIR, "mother" if kind == "mother" else f"sig_{key}")
     os.makedirs(d, exist_ok=True)
+    if kind == "sig" and meta is None:
+        # 任何调用点（自愈/重决策/进度查询）都不能因没传 meta 把该信号在自己的
+        # meta.json 里声明的子引擎参数（max_single_target/engine_cfg）冲回全局默认。
+        meta = load_meta(os.path.join(C.BASE, "signals", key))
     ecfg = C.engine_config_for(kind, cfg)
+    if kind == "sig" and meta:
+        if isinstance(meta.get("engine_cfg"), dict):
+            ecfg.update(meta["engine_cfg"])
+        mst = meta.get("max_single_target")
+        if mst is not None and float(mst) > float(ecfg.get("max_single_weight", 0.1)):
+            ecfg["max_single_weight"] = round(float(mst) * 1.02, 6)
     if e is not None:
         # 热更风控参数（保留 cash_initial 不变以免现金基准漂移）
         init_c = float(e.cfg.get("cash_initial", ecfg["cash_initial"]))
@@ -149,24 +163,82 @@ def load_meta(sdir):
     return C.read_json(os.path.join(sdir, "meta.json"), {}) or {}
 
 
-def map_scores_to_target(scores, asof, u_set, raw_by_sym, cfg, top_n):
+def map_scores_to_target(scores, asof, u_set, raw_by_sym, cfg, top_n, meta=None):
+    """按信号自身 meta 把分数映射成目标持仓（默认行为与旧版等权完全一致）。
+
+    meta 自主可调字段（全部可选，不填则用 config.json 默认值）：
+      weighting: "equal"（默认等权）| "score"（按正部平移后分数比例配权）| "rank"（名次线性递减配权）
+      target_exposure: 该信号自己的目标权益敞口（默认 config.signal.target_exposure=0.92，可设 0~0.95）
+      max_single_target: 该信号自己的单票目标软顶（默认 config.signal.max_single_target=0.095）
+    """
+    meta = meta or {}
     scfg = cfg["signal"]
-    exp = float(scfg["target_exposure"])
-    cap1 = float(scfg["max_single_target"])
+    exp = float(meta.get("target_exposure", scfg["target_exposure"]))
+    exp = max(0.0, min(0.95, exp))   # 物理现金底线约束（引擎 cash_floor 默认 5%）
+    cap1 = float(meta.get("max_single_target", scfg["max_single_target"]))
+    cap1 = max(0.0, min(exp if exp > 0 else cap1, cap1)) if exp > 0 else cap1
+    mode = str(meta.get("weighting") or "equal").lower()
+
     cands = []
     for s, v in (scores or {}).items():
         s = str(s).lower()
         if s not in u_set:
             continue
         if asof not in raw_by_sym.get(s, {}):
-            continue     # 当日无行情（停牌）不入当日目标
-        cands.append((s, v))
+            continue
+        cands.append((s, float(v)))
     cands.sort(key=lambda kv: (-kv[1], kv[0]))
-    picked = [s for s, _ in cands[:max(1, int(top_n))]]
-    if not picked:
+    top_n = max(1, int(top_n or 1))
+    picked = cands[:top_n]
+    if not picked or exp <= 0:
         return {}
-    w = min(exp / len(picked), cap1)
-    return {s: round(w, 8) for s in picked}
+
+    n = len(picked)
+    raw_w = {}
+    if mode == "score":
+        vals = [v for _, v in picked]
+        vmin = min(vals)
+        shifted = {s: max(0.0, v - min(vmin, 0.0)) for s, v in picked}
+        tot = sum(shifted.values())
+        if tot <= 1e-12:
+            raw_w = {s: exp / n for s, _ in picked}
+        else:
+            raw_w = {s: exp * (sv / tot) for s, sv in shifted.items()}
+    elif mode == "rank":
+        # 第 1 名 2n 权重单位，第 n 名 2 权重单位，和 = n*(n+1)
+        for idx, (s, _) in enumerate(picked):
+            raw_w[s] = exp * (2.0 * (n - idx)) / (n * (n + 1))
+    else:
+        w = min(exp / n, cap1) if cap1 > 0 else exp / n
+        raw_w = {s: w for s, _ in picked}
+
+    # 单票软顶削顶：超出部分分给未触顶标的（不把总敞口强拉超过信号自己声明的 exp）
+    out = {}
+    rem = exp
+    active = list(raw_w.keys())
+    weights = dict(raw_w)
+    for _ in range(12):
+        capped = [s for s in active if cap1 > 0 and weights[s] > cap1 + 1e-12]
+        if not capped:
+            break
+        for s in capped:
+            weights[s] = cap1
+        active = [s for s in active if s not in capped]
+        if not active:
+            break
+        assigned = sum(weights.values())
+        need = max(0.0, exp - assigned)
+        # 对尚未触顶者按原比例补足剩余敞口
+        cur_sum = sum(weights[s] for s in active)
+        if cur_sum <= 0:
+            break
+        for s in active:
+            weights[s] += need * (weights[s] / cur_sum)
+    for s, w in weights.items():
+        wc = min(w, cap1) if cap1 > 0 else w
+        if wc > 1e-7:
+            out[s] = round(wc, 8)
+    return out
 
 
 def _run_worker_process(argv, cwd, timeout):
@@ -424,8 +496,8 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
             sha = C.sha256_file(sp)
             ent = registry.get(sid) or {}
             meta = load_meta(os.path.dirname(sp))
-            top_n = int(meta.get("top_n") or cfg["signal"]["default_top_n"])
-            top_n = max(int(cfg["signal"]["min_top_n"]), min(int(cfg["signal"]["max_top_n"]), top_n))
+            # top_n 完全由信号 meta 自主决定（未填才用全局默认，不做上下限硬裁剪）
+            top_n = max(1, int(meta.get("top_n") or cfg["signal"]["default_top_n"]))
             ent.update({"sid": sid, "path": sp, "sha256": sha, "meta": meta,
                         "author": meta.get("author") or (sid.split("__")[0] if "__" in sid else ""),
                         "top_n": top_n, "horizon_days": int(meta.get("horizon_days") or 5)})
@@ -491,15 +563,20 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
             if r.get("ok"):
                 ent["last_status"] = "ok"
                 ent["last_error"] = None
-                tp = map_scores_to_target(r.get("scores") or {}, asof, u_set, raw_by_sym, cfg, ent["top_n"])
+                tp = map_scores_to_target(r.get("scores") or {}, asof, u_set, raw_by_sym, cfg, ent["top_n"], meta=ent.get("meta"))
                 ent["target_portfolio"] = tp
                 ent["target_asof"] = asof
                 ent["n_scores"] = r.get("n_out")
                 ent["empty_signal_day"] = bool(r.get("empty"))
+                ent["constant_signal_day"] = bool(r.get("constant"))
             else:
                 ent["last_status"] = "error"
                 ent["last_error"] = r.get("reason") or "unknown"
-            if (ent.get("last_status") == "ok" and not ent.get("leak_suspect")
+                ent["empty_signal_day"] = False
+                ent["constant_signal_day"] = False
+            excl_leak = bool(cfg["signal"].get("exclude_leak_from_capital", False))
+            if (ent.get("last_status") == "ok"
+                    and not (excl_leak and ent.get("leak_suspect"))
                     and ent.get("target_asof") == asof):
                 active_keys.append(sid)
         # 顺带移除已不在 signals/ 的旧目录键对 active 的影响
@@ -509,7 +586,7 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         write_status(running=True, phase="signal_ledgers", n_signals=len(signals_map))
         prev_perf = {k: list(v) for k, v in perf_store["perf"].items()}
         for sid in signals_map:
-            e = get_engine(sid, "sig", cfg)
+            e = get_engine(sid, "sig", cfg, meta=registry[sid].get("meta"))
             advance_engine_bars(e, sid, "sig", asof, tdates, panels, bench_close, cfg, perf_store)
 
         # 新加入信号未提交目标前不算首日；给「已有目标但还没结算过」的信号补提交
@@ -520,7 +597,7 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
                 continue
             tp = ent.get("target_portfolio") or {}
             # 新信号首次必提交；代码变更/手动重决策时即使空仓目标也要提交以清掉旧仓
-            e = get_engine(sid, "sig", cfg)
+            e = get_engine(sid, "sig", cfg, meta=ent.get("meta"))
             prog_now = get_prog(e)
             if prog_now.get("last_decided_asof") == asof and not allow_redecide:
                 continue
@@ -551,9 +628,11 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
                 all_w_display[k] = min(float(fs_cfg.get("max_single", 0.15)), float(fs_cfg.get("alpha", 0.15)) / nlk)
 
         tp_map = {k: registry[k]["target_portfolio"] for k in active_keys}
-        w_mother = A.synthesize_mother_target(
-            w_new, tp_map, float(cfg["signal"]["target_exposure"]),
-            float(cfg["signal"]["max_single_target"]))
+        w_mother = A.synthesize_mother_target(w_new, tp_map)
+        # 母引擎单票硬上限削顶保护（只削顶不补敞口，避免超上限被引擎整单拒收）
+        em_tmp = get_engine("mother", "mother", cfg)
+        mcap = float(em_tmp.cfg.get("max_single_weight", 0.1))
+        w_mother = {s: min(round(w, 8), mcap) for s, w in w_mother.items() if min(w, mcap) > 1e-6}
 
         # 6) 母组合引擎：推进至 asof 收盘并提交母组合目标
         write_status(running=True, phase="mother_ledger")
@@ -561,8 +640,12 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         advance_engine_bars(em, "mother", "mother", asof, tdates, panels, bench_close, cfg, perf_store)
         # 确保母组合目标对应的行情 bar 已 prime（已在 advance_engine_bars 喂过 asof close，直接提交）
         targets_m = [{"symbol": s, "weight": w, "declare": True} for s, w in sorted(w_mother.items()) if w > 0]
-        m_sub = submit_signal_targets(em, "mother", asof, w_mother, allow_redecide=allow_redecide) \
-            if targets_m else (False, "empty_mother_target")
+        allow_zero = bool(cfg.get("mother", {}).get("allow_zero_target", True))
+        # 仅当全体信号都异常（active_keys 为空）时保守维持旧仓；信号正常看空空仓则尊重并提交清仓目标
+        if targets_m or (allow_zero and active_keys):
+            m_sub = submit_signal_targets(em, "mother", asof, w_mother, allow_redecide=allow_redecide)
+        else:
+            m_sub = (False, "empty_active_pool_keep_previous_target")
 
         # 持久化账本统计
         C.atomic_write_json(PERF_P, perf_store["perf"])
@@ -682,6 +765,9 @@ def build_board(asof, cfg, registry, perf_store, w_new, all_w_display, w_detail,
             "thesis": (ent.get("meta") or {}).get("thesis") or "",
             "present": ent.get("present", True),
             "status": ent.get("last_status") or "pending", "error": ent.get("last_error"),
+            "n_scores": ent.get("n_scores"),
+            "empty_signal_day": bool(ent.get("empty_signal_day")),
+            "constant_signal_day": bool(ent.get("constant_signal_day")),
             "elapsed": ent.get("last_elapsed"), "leak_suspect": bool(ent.get("leak_suspect")),
             "leak_detail": ent.get("leak_detail"), "top_n": ent.get("top_n"),
             "horizon_days": ent.get("horizon_days"),
@@ -743,7 +829,11 @@ def render_markdown(board):
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for s in board["signals"][:40]:
-        st = s["status"] + ("·LEAK剔除" if s["leak_suspect"] else "")
+        st = s["status"] + ("·空仓日" if s.get("empty_signal_day") else "") \
+            + ("·全常数" if s.get("constant_signal_day") else "") \
+            + ("·LEAK剔除" if s["leak_suspect"] else "") \
+            + ("·0分" if (s.get("status") == "ok" and not s.get("n_scores")
+                          and not s.get("empty_signal_day")) else "")
         hold = ", ".join(h["symbol"] for h in s["top_holdings"][:5])
         bps = f"{s['mean_ex_bps']:.1f}" if s["mean_ex_bps"] is not None else "-"
         rz = f"{s['r_z']:.2f}" if s["r_z"] is not None else "-"
@@ -797,7 +887,9 @@ def push_reports_to_agents(board, md, cfg, agents_override=None):
     m = board["mother"]
     top_lines = []
     for s in board["signals"][:12]:
-        top_lines.append(f"  - {s['sid']}: 权重{s['w_capital']*100:.2f}% 前向{s['n_fwd_days']}日均超额{s['mean_ex_bps']}bp 状态{s['status']}")
+        tag = s["status"] + ("·空仓日" if s.get("empty_signal_day") else "") \
+            + ("·全常数" if s.get("constant_signal_day") else "")
+        top_lines.append(f"  - {s['sid']}: 权重{s['w_capital']*100:.2f}% 前向{s['n_fwd_days']}日均超额{s['mean_ex_bps']}bp 状态{tag}")
     text = (
         f"【百川信号池 {board['asof']} 收盘归因（平台自动直投）】\n"
         f"母组合净值 {m['nav']:.4f}（{m['ret_pct']:+.2f}%），沪深300 {m['bench_nav']:.4f}（{m['bench_ret_pct']:+.2f}%），"

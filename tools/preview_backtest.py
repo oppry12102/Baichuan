@@ -49,7 +49,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("signal")
     ap.add_argument("--days", type=int, default=120, help="回测交易日数（默认 120，含预热自动多拉历史 bars）")
-    ap.add_argument("--top-n", type=int, default=20)
+    ap.add_argument("--top-n", type=int, default=0, help="默认用信号目录 meta.json 的 top_n 或 20")
     ap.add_argument("--end", default="", help="回测截止交易日 YYYY-MM-DD，默认最近完整交易日")
     ap.add_argument("--cash", type=float, default=1000000.0)
     args = ap.parse_args()
@@ -59,6 +59,8 @@ def main():
         print(json.dumps({"ok": False, "error": "signal.py 不存在"}))
         sys.exit(2)
     cfg = C.load_config()
+    pmeta = C.read_json(os.path.join(os.path.dirname(sp), "meta.json"), {}) or {}
+    top_n = args.top_n or int(pmeta.get("top_n") or cfg["signal"]["default_top_n"])
     asof, _ = M.complete_asof(cfg)
     end = args.end or asof
     M.ensure_bars(["sh000300"], cfg["data"]["history_start"], end, cfg=cfg, allow_net=True)
@@ -138,7 +140,7 @@ def main():
                 sc = run_signal_direct(sp, ctx)
             except Exception:
                 sc = {}
-            tp = K.map_scores_to_target(sc, d, u_set, raw_map, cfg, args.top_n)
+            tp = K.map_scores_to_target(sc, d, u_set, raw_map, cfg, top_n, meta=pmeta)
             if tp:
                 e.submit_target({"strategy_version": f"pv-{d}",
                                  "reason": f"preview {d}",
@@ -173,7 +175,7 @@ def main():
         ndays = len(curve)
         print(json.dumps({
             "signal": sp, "window": f"{sim_start}..{end_actual}", "trading_days": ndays,
-            "top_n": args.top_n, "universe_n": len(u),
+            "top_n": top_n, "universe_n": len(u),
             "final_nav": round(nav_end, 4), "total_ret_pct": round((nav_end - 1) * 100, 2),
             "bench_hs300_ret_pct": round((b_end - 1) * 100, 2),
             "excess_ret_pct_simple": round((nav_end - b_end) * 100, 2),

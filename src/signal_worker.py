@@ -48,7 +48,8 @@ def clean_out(raw):
         # 稀疏事件信号在无事件日合法返回空 dict（代表该信号子组合空仓）
         return {}, "empty"
     if max(vals) - min(vals) < 1e-12:
-        return {}, "constant"
+        # 全常数是合法表达（全员平权、无截面区分）：保留分数，由上层按名字顺序取 top_n 等权
+        return clean, "constant"
     return clean, ""
 
 
@@ -135,11 +136,13 @@ def run_child(job, ctx_base, fctx_base, out_path, mem_mb):
             res.update({"ok": True, "empty": True, "scores": {}, "n_out": 0, "elapsed": round(dt, 4)})
             clean = {}
             err = ""
+        elif err == "constant":
+            # 全常数也是合法表达（如择时信号认为全员平权无区分），正常打分入池不判错误
+            res.update({"ok": True, "constant": True, "scores": clean, "n_out": len(clean), "elapsed": round(dt, 4)})
+            err = ""
         else:
             res.update({"ok": not err, "scores": clean, "n_out": len(clean), "elapsed": round(dt, 4)})
-            if err == "constant":
-                res["reason"] = "输出全常数（无截面区分度）"
-            elif err:
+            if err:
                 res["reason"] = err
         # 未来函数检查（在同一子进程内立即对比）
         if clean and job.get("leak_check") and fctx_base is not None:
@@ -151,8 +154,8 @@ def run_child(job, ctx_base, fctx_base, out_path, mem_mb):
                 raw_f = mod.factor(fctx)
                 signal.alarm(0)
                 cf, ferr = clean_out(raw_f)
-                if ferr == "empty":
-                    cf = {}
+                if ferr in ("empty", "constant"):
+                    cf = {} if ferr == "empty" else cf
                     ferr = ""
                 if ferr:
                     res["leak_suspect"] = True

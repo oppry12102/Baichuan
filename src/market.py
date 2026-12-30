@@ -466,6 +466,9 @@ def build_ctx(asof, universe=None, lookback=None, extra_future=0, cfg=None, allo
         "fund_dir": os.path.join(C.BASE, "cache", "fund"),
         "val_dir": os.path.join(C.BASE, "cache", "val"),
         "forecast_dir": os.path.join(C.BASE, "cache", "forecast"),
+        # 宿主机共享盘根（信号 worker 在宿主机跑；容器路径 /data/share 不存在）。
+        # 仅作只读数据定位提示，信号仍应自行兼容两处路径。
+        "share_dir": os.path.dirname(C.BASE.rstrip("/")),
         "arena_data_url": cfg["data"]["arena_data_url"],
         "horizon_days": horizon_days,
         "params": {},

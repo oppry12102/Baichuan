@@ -110,43 +110,24 @@ def compute_capital_weights(w_prev, ex_rets_by_key, active_keys, fs_cfg=None, le
     return w_final, detail
 
 
-def synthesize_mother_target(w_active, target_portfolios, exposure, max_single_target):
-    """W_target = sum_i w_i * 信号i 目标持仓（已各自按 target_exposure 配好）。
+def synthesize_mother_target(w_active, target_portfolios, exposure=None, max_single_target=None):
+    """母组合目标 = 各信号目标组合的纯资金加权平均：W_target = sum_i (w_i / sum(w)) * tp_i。
 
-    防御：若母组合 Σw 下组合敞口不足（例如部分信号资金未完全投出），将目标个股权重
-    按比例放大至 target_exposure（单票不超 max_single_target），确保权益敞口始终达标、
-    不出现「全池 95% 纯现金装死」。单票软顶不够时，富余部分按剩余空间比例二次分配（最多 5 轮）。
+    自主决策原则：不再强行把敞口放大到固定 target_exposure——各信号在自己 meta 里决定的
+    target_exposure / 持仓数量 / 空仓选择都如实体现在合成敞口中（默认各信号满配 0.92 时，合成即 0.92）。
+    单票上限削顶保护放在 core 提交前按引擎实际 max_single_weight 执行，避免引擎整单拒收。
     """
     agg = {}
-    wsum = sum(max(0.0, float(v)) for v in w_active.values())
+    wsum = sum(max(0.0, float(v)) for v in (w_active or {}).values())
     if wsum <= 0:
         return {}
     for k, w in w_active.items():
         tp = target_portfolios.get(k) or {}
         wn = max(0.0, float(w)) / wsum
         for s, sw in tp.items():
-            if sw and sw > 0:
+            if sw and float(sw) > 0:
                 agg[s] = agg.get(s, 0.0) + wn * float(sw)
-    if not agg or target_exposure_zero(exposure):
-        return agg
-    # 放大/分配至目标敞口（不超过单票上限）
-    out = {s: max(0.0, v) for s, v in agg.items() if v > 0}
-    for _ in range(8):
-        cur = sum(out.values())
-        if cur >= exposure - 1e-6:
-            break
-        room = {s: max(0.0, max_single_target - v) for s, v in out.items()}
-        tot_room = sum(room.values())
-        if tot_room <= 1e-12:
-            break
-        add_total = min(exposure - cur, sum(room.values()))
-        for s in out:
-            out[s] += add_total * (room[s] / tot_room)
-        # 超软顶的削回软顶（避免浮点微超）
-        for s in list(out):
-            if out[s] > max_single_target:
-                out[s] = max_single_target
-    return {s: round(v, 8) for s, v in out.items() if v > 1e-5}
+    return {s: round(v, 8) for s, v in agg.items() if v > 1e-6}
 
 
 def target_exposure_zero(x):

@@ -12,7 +12,8 @@
     "max_single_target": 0.095,
     "timeout_s": 60,
     "mem_mb": 4096,
-    "allow_network": true
+    "allow_network": true,
+    "exclude_leak_from_capital": false
   },
   "fixed_share": {
     "alpha": 0.15,
@@ -38,7 +39,8 @@
   },
   "mother": {
     "cash_initial": 50000000.0,
-    "rebalance_mode": "daily_target"
+    "rebalance_mode": "daily_target",
+    "allow_zero_target": true
   },
   "signal_account": {
     "cash_initial": 5000000.0
