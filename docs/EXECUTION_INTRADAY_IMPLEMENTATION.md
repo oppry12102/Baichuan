@@ -1,0 +1,116 @@
+STATUS: DONE
+
+# 百川「盘中实时执行」实施报告（司衡 a94c · 2026-12-31 00:10 北京）
+
+> 对应方案：`docs/EXECUTION_INTRADAY_PLAN.md`（admin 拟，原文已随本次提交入库）
+> 提交：`10d75b2 feat(exec): 盘中实时执行 — 交易日逐分钟喂官方 Engine 撮合`（已 push origin/main）
+> 回滚：`config.json` 里 `execution.mode` 改回 `"daily_replay"`（热读，无需重启）
+
+## 1. 一句话结果
+
+交易日 09:30–15:30 内按 5 分钟分钟 bar 逐根喂官方 `Engine.feed_bars` 撮合：每笔
+`ORDER_FILLED/ORDER_PART` 的 `payload.ts` 是**真实盘中分钟时刻**（如 `2026-12-31T09:35:00`），
+成交价 = 该分钟 `close ± impact_cost`（引擎规则一字节未改）；`events.ts` 是当时的真实墙钟；
+15:00 分钟 bar 触发 `_on_day_close → DAY_SNAPSHOT`；15:30 的 `settle` 只补记当天 perf row
+（`exec_path="intraday"`）、算分数/Fixed Share/次日目标，不再重复喂当天 bar。
+**Engine 源码零改动**；Fixed Share/信号评分/决策时点/报告机制全部不变。
+
+## 2. 改了哪些文件
+
+| 文件 | 变更 |
+|---|---|
+| `src/minute.py`（新） | 分钟行情层：新浪分钟线主源（`quotes.sina.cn/...getKLineData?scale=5`，每日 48 根 09:35–15:00，volume 单位=股）、东财备源（方案 §3 源；**本机当前对 push2his.eastmoney.com 的 TLS 连接被对端直接断开**，实测 `RemoteDisconnected`，故自动降级到新浪）；缓存 `cache/minute/<date>/<sym>.json` 原子写；`load_minutes(need_min_ts=…)` 同一槽位只拉一次网；`validate_against_daily(date, syms)` 收盘后核对分钟末 close 与日线 close |
+| `src/core.py` | 新增 `EXEC_LOCK`（RLock，settle 全程持有）+ `in_trading_window()`/`intraday_now()`/`_bar_slot_hms()`；`intraday_run_once(...)` 盘中执行一次 tick；`_prime_prev_day_for_intraday`、`_day_actions_for`、`_minutes_to_engine_bars`、`_intraday_ledger_symbols`、`write_intraday_status`；`advance_engine_bars` 三分支（intraday_done → 只补 perf；半日盘中 → 只补 15:00 收盘 bar；否则旧日线回放 fallback）；`restore_marks_for_target` 改成只补缺的 symbols |
+| `src/server.py` | 新增 `intraday_loop` 线程（每 poll 20s 检查，新分钟槽位才跑一次 `intraday_run_once`，已处理槽位不重跑；供应端某槽未吐 bar 则下 tick 重试/catch-up）；`scheduler_loop` 在 09:00–15:30 跳过指纹重决策与 `heal_missing_open_orders`；`/run_now` 盘中返回 409 明确提示；`/status` 增加 `status.intraday` 与 `status.execution_mode`；`_boot_heal` 盘中跳过；启动时拉起 `intraday_loop` |
+| `src/common.py` | DEFAULTS 增 `execution` 段（缺省 `daily_replay`，向后兼容） |
+| `config.json` | `execution: {mode:"intraday", bar_minutes:5, poll_seconds:20, fetch_workers:4, fetch_timeout_s:10, fetch_retries:2, source:"sina"}` |
+| `tools/health_check.py` | 新增 `execution_mode` 巡检（mode / 最近母曲线 exec_path / intraday_status 摘要） |
+| `tools/test_intraday_execution.py`（新） | 隔离测试 A1–A12（见 §4） |
+| `README.md` | 执行口径说明更新 + 新增 §2.7 盘中实时执行（开关/状态/回滚） |
+| `docs/EXECUTION_INTRADAY_PLAN.md` | admin 方案原文存档入库 |
+
+备份：`ops/backups/intraday-20261230T154546Z/`（src/core.py, market.py, server.py, common.py, config.json, README.md 改前快照）。
+
+## 3. 关键设计（对应方案 §5/§6）
+
+1. **只喂相关标的**：每账本只喂 `current_target.targets ∪ e.pos ∪ open/pending orders` 的 symbols（`_intraday_ledger_symbols`，并记到 prog 的 `intraday_syms` 兜底）。
+2. **重启 prime 昨收**：喂 D 日首根分钟 bar 前用 D-1 日线 raw bar 填 `e.bars[s] / e.prev_close[s]`（=昨收，与 `Engine._on_new_trading_day` 同口径），`bar_now=D-1 15:00`；重启后 `e.bars` 空 → 自动重做（`need_prime = (prog.intraday_date != date) or (not e.bars)`）。否则 `_limit_prices` 无昨收、涨跌停失效。
+3. **除权日 action**：D 日有公司行动（`_day_actions_for(syms, date)` 从 `cache/actions_consol`，窗口 `history_start..date` 以免截断历史表、`refresh_daily` 每日最多一次）→ 只挂到该标的**当天第一根分钟 bar** 上（`intraday_actioned` 记录已挂），Engine 自己算除权参考价并调股数/发现金，幂等 `(symbol,date)`。
+4. **幂等 & 断点续跑**：每账本 engine state（`stock_live` prog）记 `intraday_date / intraday_last_ts / intraday_fills / intraday_done_date / intraday_syms / intraday_actioned`。每 tick 只喂 `ts > intraday_last_ts` 且 `ts <= 当前已完成槽位` 的分钟；同 ts 绝不重复喂。盘中重启：`Engine._replay` 恢复 pos/cash/current_target/orders → prime 昨收 → 从 `intraday_last_ts` 之后按序补喂（payload.ts 仍是各自真实分钟时刻）。15:00 bar 喂入后写 `intraday_done_date=D`，此后本日不再喂任何 bar。
+5. **与 settle 衔接**：`settle()` 全程持 `EXEC_LOCK`；`intraday_run_once` 也持同一把锁 + 同时与 `.settle.lock` 跨进程锁兼容（`RUN_STATE["busy"]` 时 intraday_loop 不启动）。`advance_engine_bars`：
+   - `prog.intraday_done_date == d` → **不喂日线 bar**，只写 perf row：`equity/nav/ret/bench_ret/ex_ret/pos_w` 常规字段 + `fills=intraday_fills` + `exec_path="intraday"`；`last_bar_date/prev_day_equity` 照常推进；
+   - `prog.intraday_date == d` 但没 done（盘中只跑了一半）：只补喂当日 15:00 收盘 bar 让 Engine 走 `_on_day_close`，perf row 标 `exec_path="intraday_partial_close"`（不整日回放，避免与上午分钟成交混杂）；
+   - 否则旧日线回放 `open_bar+close_bar`，perf row 标 `exec_path="daily_replay_fallback"`，不丢天。
+6. **盘中不产生新决策**：`scheduler_loop` 在 `in_trading_window()`（周一至周五 09:00–15:30）跳过指纹重决策与挂单自愈；`/run_now` 盘中 409；`_boot_heal` 盘中跳过。15:30 后 settle 自动吸收当天任何信号改动。
+7. **节假日闸**：每个槽位先用指数（sh000300）分钟线探测当日是否有分钟数据；取不到 → 直接 `skipped="no_index_minutes"` 返回，不白抓 189 只、不留错（元旦休市安全）。
+8. **状态可见**：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_tick/fills_today/engines/errors/fetch/updated_at）；`/status` 的 `status.intraday`、`status.execution_mode`；`health_check.py` 的 `execution_mode` 项；`board.json` 字段结构未动（只在 perf row 里加 `exec_path` 字段，不破坏实况站点）。
+
+## 4. 测试结果（隔离 /tmp 副本账本，未写任何生产账本）
+
+```
+python3 tools/test_intraday_execution.py        → ok:true, production_ledger_written:false（A1–A12 全绿）
+python3 tools/test_execution_recovery.py       → 189 目标 / 189 持久挂单 / 188 合成成交 ok
+python3 tools/test_infrastructure_fixes.py     → ok
+python3 tools/test_autonomy_contract.py        → ok（7 项契约）
+python3 -m py_compile src/*.py tools/*.py      → 全绿
+```
+
+A1–A12 关键输出（`/tmp/intraday_test_output.json`）：
+
+| 项 | 结果 |
+|---|---|
+| A1 分钟级成交 | 188 笔成交；`payload.ts` = `2099-01-05T09:35:00`（分钟时刻）；成交价 = 该分钟 close ± 0.05% 全对（`A1_price_rule_ok=true`）；同日 48 根 minute ts 全部出现成交（A11 `distinct_fill_minute_ts=48`，00:35…15:00） |
+| A2 DAY_SNAPSHOT | 恰好 1 次，`payload.ts=2099-01-05T15:00:00` |
+| A3 T+1 | 当日买入后 `avail=0` |
+| A4 涨跌停 | 一字涨停（low=涨停价）0 成交、`ORDER_QUEUED` 2 次；次日打开涨停即成交 1 笔 |
+| A5 中途重启 | 喂 10 根后 `Engine(dir)` 重放 → 续喂 38 根：持仓 2000/2000 → 4000/2600，`DAY_SNAPSHOT` 仍 1 次，不重复成交 |
+| A6 重复喂同分钟 | 新增成交 0（幂等） |
+| A7 settle 衔接 | `intraday_done_date` 的账本再走 `advance_engine_bars`：0 新事件，perf row `{exec_path:"intraday", fills:7}`，再跑不重复 |
+| A8 fallback | 无分钟数据 → 旧日线回放真实成交 188，`exec_path="daily_replay_fallback"` |
+| A9 除权日 | 5000 股 → 除权后 6000 股（10 转 2），现金分红 +2500（派 0.5×5000），`CORPORATE_ACTION` 1 次；随后对账补买至 6300（目标权重换算，正常） |
+| A10 性能 | 母账本 189 只 × 48 根合成分钟全量 feed：**11.3 秒**（单次分钟批 6 只 48 根 ~0.2s 级） |
+| A11 端到端 `intraday_run_once` | 分两批（10:00 前 6 根 / 15:00 全部）：批 1 `fed_ts=6`、72 笔分钟级成交；批 2 `fed_ts=42` 补齐到 48 个不同分钟 ts、`done=true`、`intraday_done_date`/`intraday_last_ts=15:00:00`；重复调用 `skipped_done`，无新事件 |
+| A12 半日盘中 | 有 `intraday_date` 无 done → 只补 15:00 收盘 bar，`DAY_SNAPSHOT` 1 次，`exec_path="intraday_partial_close"` |
+
+**真实数据烟测（非生产账本）**：2026-12-30 全宇宙 189 只目标标的分钟线抓取 **12.1 秒**、189/189 成功、每只 48 根；`validate_against_daily` 189 只 **0 不一致**（分钟末 close/开/高低/成交量与 d093 日线逐项一致）。拷贝母账本到 /tmp 的 `intraday_run_once` 真实分钟烟测：48 个分钟 ts 全部喂入、96 笔成交、`DAY_SNAPSHOT` 1 次、`done=true`、耗时 30s（含抓数）。
+（测试后已删除 `cache/minute/2026-12-30/` 的烟测缓存，避免误当新日数据。）
+
+## 5. 线上配置与部署（已生效）
+
+- `config.json → execution.mode = "intraday"`（bar_minutes=5, poll_seconds=20, source="sina"）。
+- 已 `POST /restart` 两次加载新代码（当前 PID 1795272，23:56–00:08 北京多次重启验证）；`/status`：`phase=idle, error=null, execution_mode=intraday, intraday={}`（现在非盘中，loop 空转）。
+- `health_check.py` 最新结论 WARN 仅剩两条已知（`ctx_amount`、`2ea3__forecast_dip_rebound` 合法空仓日）；`execution_mode` 项 OK；`execution_readiness` OK（189 目标 / 189 持久挂单 / 0 持仓）；`weights_sum=1.000000`（38 信号）；`mother_target_exposure=0.8958`。
+- 12-31（周四）09:30 为首个盘中执行日：09:35~09:40 起 `intraday_loop` 自动开始；若那时没数据会自动 fallback 日线回放（不丢天）。**12-31 15:30 后我（司衡）会核验线上证据**（见 §7）。
+
+## 6. 已知限制
+
+1. **分钟源**：方案首选东财 `push2his.eastmoney.com` 在本机被对端断开 TLS（`RemoteDisconnected`，非超时/UA 问题），故默认用新浪分钟线（实测 189/189 覆盖、与日线逐项一致）；`minute.py` 保留东财为备源，若东财恢复可改 `execution.source="eastmoney"`。
+2. **成交量上限粒度**：分钟口径下 `_fillable_qty = bar.volume × 10%` 按 5 分钟量算 → 大单会跨多根分钟 bar 部分成交（真实）；母账本 189 只 × 5% 目标额在 5 分钟量下通常 1–2 根内完成，但极小盘股可能拖到午盘（`ORDER_PART` 跨 ts），不是 bug。
+3. **`max_chase_pct`**：`_reconcile_target` 新挂单 `ref_price = 当根分钟 close`，追价带默认 2%；开盘急拉时极端标的可能挂在追价带外无法成交而逐根重挂（`ORDER_CREATED` 事件会变多）；属引擎既有规则，未改。
+4. **盘中不重决策**：按方案口径，09:00–15:30 内 `/run_now` 返回 409，信号改动要等 15:30 settle 生效（`force_intraday_override:true` 可强制绕过，仅应急）。
+5. **`intraday_last_ts` 为账本级**（不是每标的级）：如某标的某分钟缺 bar，下一 tick 的 catch-up 不会补那根（`ts <= last_ts` 跳过）；但同一分钟 ts 的其它标的都已处理是常态，缺 bar 的标的会在下一分钟 bar 到来时按最新价对账，不影响权益与持仓。
+6. 分钟级 1 分钟口径（`bar_minutes=1`）未默认：新浪 `scale=1` 返回 240 根/日（首根 09:31），本机可用但请求量/CPU 5 倍；改 `bar_minutes:1` 即可试。
+7. 历史回测 / preview 仍走日线口径（`tools/preview_backtest.py` 未改）；盘中执行只影响实盘推进。
+
+## 7. 审校自查（对应方案 §8 验收标准）
+
+- **A 代码+隔离测试**：A1–A12 已完成（上表），`/tmp` 副本账本、`production_ledger_written=false`。
+- **B 线上证据**：12-31 09:35 起查
+  - `sqlite3 state/ledgers/mother/ledger.db "select ts,type,payload from events where type in ('ORDER_FILLED','ORDER_PART') order by id desc limit 5"` → `payload.ts` 应为 `2026-12-31T09:35:00` 等分钟时刻、`events.ts` 为相应盘中墙钟；
+  - `state/intraday_status.json`、`/status` 的 `intraday`；`reports/2026-12-31.md` 出现后 `mother_curve` 最新行 `exec_path="intraday"`；
+  - 若 12-31 走 fallback：`mother_curve` 行标 `exec_path="daily_replay_fallback"`，`status.last_reason=eod_auto`。
+- **C 交付物**：本文件（首行 `STATUS: DONE`）+ commit `10d75b2` 已 push origin/main。
+- **D 交给 admin 审核**：可读本文件、`git show 10d75b2`、重跑 `tools/test_intraday_execution.py`、抽查生产账本/状态文件。
+
+## 8. 给审核者的一分钟核对清单
+
+```bash
+cd /home/oppry/work/xusi/share/stock-live
+git log --oneline -1                       # 10d75b2
+cat config.json | grep -A3 execution       # mode intraday
+curl -s http://127.0.0.1:9535/status | python3 -m json.tool | grep -A6 intraday
+python3 tools/test_intraday_execution.py   # 全绿
+python3 tools/health_check.py | tail -4    # execution_mode OK
+# 12-31 盘后：
+sqlite3 state/ledgers/mother/ledger.db "select id,ts,type,substr(payload,1,160) from events where type in ('ORDER_FILLED','ORDER_PART') and json_extract(payload,'$.ts') like '2026-12-31%' order by id desc limit 5"
+```
