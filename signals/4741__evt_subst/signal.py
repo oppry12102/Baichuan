@@ -1,0 +1,134 @@
+"""事件实质性披露静默 × 事件极性（闻雷 4741，v2）。
+
+v1（4741__evt_quiet）把「公告条数」当作曝光度，但公告里大半是例行披露（董事会决议、股东大会
+通知、法律意见书、独立董事意见…），它们是合规文书，几乎不含信息，却让「公告条数」与真实
+信息量脱钩。v2 把公告按标题切成两类：
+  - 实质性公告（SUBST：增减持、回购、股权激励、可转债/定增/募集资金、问询/处罚/立案、
+    中标/合同、重组收购、质押/解禁、诉讼仲裁、业绩预告/快报、分红、异常波动 …）
+  - 其余（例行/程序性）
+
+打分：
+  score = -实质公告数(80 交易日) - 0.15 × 全部公告数(60 交易日) + 40 × 事件极性分
+  事件极性分同 v1：近 80 交易日 d624 事件库，inquiry/penalty/invest/warn 负，
+  ei_grant/fc_neg_ann 正，exp(-age/40) 衰减，(交易日, 类型) 去重。
+
+研究证据（2018-2026，universe 内，后复权，超额 vs 沪深300）：
+  - 非重叠 20 日决策点（N=101）：IC +3.46%（t=2.05）；top15 20 日超额 +0.78%（t=2.51），
+    逐年只有 2019/2023 微负；
+  - 步长 5 日（N=402，重叠样本）：IC +4.15%（t=5.02），top15 +0.67%（t=4.52）；
+  - 分半：2018-2022 IC +1.6%、2023-2026 IC +5.4%，同向；
+  - 与「全公告静默」相关 ~0.75（同源但更纯）；与市值相关 ~-0.05（非小盘幻觉）。
+  - 参数敏感性：W=40/60/80/120 都 IC≈3.0~3.4%；a=0/0.1/0.15/0.25 IC 单调不敏感。
+
+点时纪律：公告/事件只用 date < asof；窗口按指数交易日历换算。
+数据：/data/share/d624/ann/<sym>.json（标题+日期）、/data/share/d624/ev/<sym>.json（事件）。
+"""
+import bisect
+import json
+import os
+
+SUBST = (
+    "增持", "减持", "回购", "股权激励", "激励计划", "授予", "可转债",
+    "向特定对象", "向不特定", "定增", "募集资金", "问询", "处罚", "立案",
+    "警示函", "监管", "中标", "合同", "框架协议", "重大资产", "重组",
+    "收购", "出售", "对外投资", "设立", "质押", "解除限售", "上市流通",
+    "诉讼", "仲裁", "异常波动", "ST", "退市", "业绩快报", "业绩预告",
+    "利润分配", "权益分派", "分红", "资本公积", "转增", "更名", "复牌",
+    "停牌", "破产", "重整", "违规", "担保", "关联交易", "会计政策",
+    "更正", "补充", "澄清",
+)
+
+def _resolve(kind):
+    """共享盘在容器内挂 /data/share、在宿主机为 <share>；两处都试（引擎跑在宿主机）。"""
+    cands = []
+    e = os.environ.get("D624_%s_DIR" % kind.upper())
+    if e:
+        cands.append(e)
+    slh = os.environ.get("STOCK_LIVE_HOME") or ""
+    if slh:
+        cands.append(os.path.join(os.path.dirname(slh.rstrip("/")), "d624", kind))
+    cands += ["/data/share/d624/" + kind, "/home/oppry/work/xusi/share/d624/" + kind]
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return cands[0]
+
+ANN_DIR = _resolve("ann")
+EV_DIR = _resolve("ev")
+INDEX_SYM = "sh000300"
+W_SUB = 80        # 实质公告窗口
+W_ALL = 60        # 全部公告窗口（弱权重去同分）
+A_ALL = 0.15      # 全公告弱权重
+W_EV = 80
+EV_DECAY = 40.0
+K_EV = 40.0
+POLARITY = {"ei_grant": 1.3, "fc_neg_ann": 1.0, "inquiry": -1.0,
+            "penalty": -1.6, "invest": -1.0, "warn": -0.5}
+
+_c = {}
+
+def _ann(sym):
+    k = ("a", sym)
+    if k not in _c:
+        try:
+            rows = json.load(open(os.path.join(ANN_DIR, sym + ".json")))
+            _c[k] = [(a.get("date") or "")[:10] for a in rows]
+        except Exception:
+            _c[k] = []
+    return _c[k]
+
+def _events(sym):
+    k = ("e", sym)
+    if k not in _c:
+        try:
+            rows = json.load(open(os.path.join(EV_DIR, sym + ".json")))
+            _c[k] = rows.get("ev") or []
+        except Exception:
+            _c[k] = []
+    return _c[k]
+
+def factor(ctx):
+    asof = (ctx.get("asof") or "")[:10]
+    idx = [b["ts"][:10] for b in (ctx.get("bars") or {}).get(INDEX_SYM, [])
+           if (b.get("ts") or "")[:10] <= asof]
+    if len(idx) < max(W_SUB, W_ALL, W_EV) + 2 or idx[-1] != asof:
+        return {}
+    pos = {d: i for i, d in enumerate(idx)}
+    g = pos[asof]
+    out = {}
+    for s in (ctx.get("universe") or []):
+        ds = _ann(s)
+        n_sub = 0
+        n_all = 0
+        for d in ds:
+            j = pos.get(d)
+            if j is None:
+                j = bisect.bisect_left(idx, d)
+            if j < g:
+                if j >= g - W_ALL:
+                    n_all += 1
+                if j >= g - W_SUB:
+                    n_sub += 1
+        seen = set()
+        ev_score = 0.0
+        for e in _events(s):
+            d = e[0]
+            t = e[1]
+            if d >= asof:
+                continue
+            w = POLARITY.get(t)
+            if not w:
+                continue
+            j = pos.get(d)
+            if j is None:
+                j = bisect.bisect_left(idx, d)
+            age = g - j
+            if not (0 <= age < W_EV):
+                continue
+            key = (j, t)
+            if key in seen:
+                continue
+            seen.add(key)
+            ev_score += w * (2.718281828459045 ** (-age / EV_DECAY))
+        out[s] = -float(n_sub) - A_ALL * float(n_all) + K_EV * ev_score
+    return out
