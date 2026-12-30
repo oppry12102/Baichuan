@@ -609,11 +609,14 @@ async function renderMother(){
 }
 
 // ---------- 简报 ----------
+function reportNames(md){
+  return md.replace(/\b((?:sh|sz)\d{6})\b/g, m => (NM[m] ? NM[m]+'('+m+')' : m));
+}
 async function renderReport(){
   try{
     const r=await api('/api/report');
     $('rep-asof').textContent='asof '+(r.asof||'latest');
-    $('report-md').innerHTML=md2html(r.markdown||'');
+    $('report-md').innerHTML=md2html(reportNames(r.markdown||''));
   }catch(e){ $('report-md').innerHTML='<span class="mut">加载失败：'+esc(e.message)+'</span>'; }
 }
 function md2html(md){
