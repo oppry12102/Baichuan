@@ -61,6 +61,29 @@ def main():
         assert scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") == before_orders + created1
         assert scalar(e.db, "select count(*) from targets") == before_targets
 
+        # A changed target on the same decision date must replace old orders,
+        # never take the non-redecide early-return with stale open orders.
+        changed = dict(target)
+        first_sym = sorted(changed)[0]
+        changed[first_sym] = round(changed[first_sym] * 0.95, 8)
+        ok_change, info_change = K.submit_signal_targets(e, "mother", asof, changed, allow_redecide=False)
+        assert ok_change, info_change
+        current_ids = {o.get("target_id") for o in e.orders.values()
+                       if o.get("state") in ("open", "pending")}
+        assert len(current_ids) == 1, current_ids
+        assert e.current_target["target_id"] in current_ids
+        assert scalar(e.db, "select count(*) from targets") == before_targets + 1
+        # Restore the original target before the cold-restart idempotency check.
+        ok_restore, info_restore = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        assert ok_restore, info_restore
+        # Changed-target calls are expected to append two genuine decision targets.
+        before_targets += 2
+        before_accepted += 2
+        before_orders = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'")
+        created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
+        n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
+        assert n1 > 0
+
         # A second cold restart must retain exactly those orders and no duplicate target.
         e.db.close()
         e = Engine(td, cfg)

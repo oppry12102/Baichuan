@@ -326,11 +326,14 @@ def submit_signal_targets(e, sid, asof, tp, allow_redecide=False):
                     e._persist_projection()
                 open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
                 return True, f"already_decided:reconciled:open={open_n}"
-        open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
-        if open_n > 0:
-            return True, "already_decided"
-        # A different target after an interrupted redecide: cancel first because
-        # Engine._diff_orders does not subtract old pending quantities.
+            # Interrupted redecide with a different target: even if old open
+            # orders survived, they belong to the old fingerprint and must be
+            # canceled before submit (_diff_orders does not subtract pending).
+            cancel_open_orders(e)
+        else:
+            open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
+            if open_n > 0:
+                return True, "already_decided"
     if prog.get("last_decided_asof") == asof and allow_redecide:
         current = e.current_target or {}
         if str(current.get("target_id", "")).startswith("tgt-") and \

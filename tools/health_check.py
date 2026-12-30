@@ -177,24 +177,37 @@ def check():
         add("execution_readiness", level,
             f"target={target_n} positions={pos_n} persistent_open_orders={len(open_orders)}")
         recent_targets = con.execute("SELECT ts,payload FROM targets ORDER BY id DESC LIMIT 12").fetchall()
-        fps = []
+        import hashlib
+        parsed = []
         for ts, payload in recent_targets:
             try:
                 d = json.loads(payload)
-                fp = json.dumps(sorted((t.get("symbol"), round(float(t.get("weight")), 6))
-                                       for t in d.get("targets", [])), ensure_ascii=False)
-                fps.append((ts, fp))
+                items = [{"symbol": t.get("symbol"),
+                          "weight": round(float(t.get("weight")), 6)}
+                         for t in d.get("targets", [])]
+                canonical = json.dumps(sorted(items, key=lambda t: t["symbol"]),
+                                       sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                parsed.append((datetime.fromisoformat(ts), hashlib.sha256(canonical.encode()).hexdigest()))
             except Exception:
                 pass
         churn = 0
-        if fps:
-            for ts, fp in fps:
-                if fp == fps[0][1]:
+        rapid = False
+        if parsed:
+            newest_fp = parsed[0][1]
+            for ts, fp in parsed:
+                if fp == newest_fp:
                     churn += 1
                 else:
                     break
-        add("target_churn", WARN if churn >= 4 else OK,
-            f"latest_identical_target_consecutive={churn} (new submit path must be idempotent)")
+            # Ignore pre-repair audit rows. Alarm only when the newest target is
+            # still within two scheduler periods AND four identical targets were
+            # created in a burst. Both conditions are required.
+            newest_age = (C.now_bj() - parsed[0][0]).total_seconds()
+            rapid = churn >= 4 and 0 <= newest_age <= 100
+            if rapid and len(parsed) >= 4:
+                rapid = (parsed[0][0] - parsed[3][0]).total_seconds() < 150
+        add("target_churn", WARN if rapid else OK,
+            f"latest_identical_target_consecutive={churn} rapid_recent={rapid}")
         con.close()
     except Exception as e:
         add("execution_readiness", FAIL, f"read mother projection failed: {type(e).__name__}: {e}")
