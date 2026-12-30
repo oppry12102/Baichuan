@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "liqmom 截面信号展示：12-1 动量 + Amihud 非流动性 + E/P 等权秩复合（2361）",
+  "author": "2361",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/2361__liqmom_signal/v1"
+}

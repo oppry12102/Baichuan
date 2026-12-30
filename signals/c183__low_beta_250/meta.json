@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "250 日低 beta 异象：对杠杆约束下高 beta 高估的修正",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__low_beta_250/v1"
+}

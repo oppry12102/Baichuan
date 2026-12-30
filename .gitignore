@@ -1,0 +1,31 @@
+# Baichuan (百川信号池) repository ignore rules
+# Engineering runtime data, ledgers, caches, credentials and local logs stay local.
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+
+# secrets / credentials / internal tokens (configure locally, never commit)
+config_tokens.json
+web_token.txt
+agents.json
+*.key
+
+# runtime caches & ledgers & state
+cache/
+state/
+data_plane/cache/
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+
+# ops runtime scratch, logs, backups and dynamic notes
+ops/
+
+# local signal scratch state & drafts (official signals ARE tracked)
+signals/_drafts/
+signals/**/local_state/
+
+# temp review / handover files with local specifics

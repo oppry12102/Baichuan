@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "低波动异象：低波动股票风险调整收益高",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__low_vol_60/v1"
+}

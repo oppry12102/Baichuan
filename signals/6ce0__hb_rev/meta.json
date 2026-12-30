@@ -1,0 +1,10 @@
+{
+  "horizon_days": 20,
+  "thesis": "小市值/流动性溢价：20 日平均成交额代理（volume×close）越低分越高，负对数保序",
+  "author": "6ce0",
+  "created_at": "2026-12-28",
+  "source_strategy": "strategy-library/huibai-6ce0 HB-REV-v2.7（组合口径 +70.27% vs 基准 +37.62%，gate-v1.3.0 通过）",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "note": "bars 无 amount 字段，以 volume*close 为成交额代理；与策略差异见 factor.py 头注",
+  "migrated_from": "factor-lab/6ce0__hb_rev/v1"
+}

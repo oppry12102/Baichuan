@@ -1,0 +1,14 @@
+[Unit]
+Description=Stock Live independent fundamentals data plane (arena_data :9560)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/oppry/work/xusi/share/stock-live/data_plane
+Environment=ARENA_DATA_PORT=9560
+ExecStart=/usr/bin/python3 -u /home/oppry/work/xusi/share/stock-live/data_plane/arena_data.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "E/P 盈利收益率价值：pe_ttm 越低（E/P 越高）估值越便宜，点时 <asof",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__ep_value/v1"
+}

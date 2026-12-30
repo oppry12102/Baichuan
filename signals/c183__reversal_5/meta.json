@@ -1,0 +1,8 @@
+{
+  "horizon_days": 5,
+  "thesis": "5 日短期反转：A 股散户驱动下短期涨多回调",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__reversal_5/v1"
+}

@@ -1,0 +1,8 @@
+{
+  "author": "3f5d",
+  "horizon_days": 20,
+  "universe_rule": "ctx.universe 点时宇宙（库默认月度成分快照 top200），剔除指数本身，要求近90日上行/下行有效日各>=12",
+  "thesis": "Beta 非对称性：下行 beta − 上行 beta（负向选股，即偏好下行 beta 相对上行 beta 低的股票）。以沪深300为基准，近90日上行日 beta 与下行日 beta 之差的截面越小，股票防御性上涨弹性越强，未来20日超额收益越高。捕捉 beta 的方向结构而非绝对水平，与低 beta 水平因子低相关。离线 top200 非重叠 Rank IC（2018-2026，N=107）：ic=0.0385(t=2.23)，对现有核心基准正交增量 mm_core≈0.035(t=2.23)，截面最大相关约0.38，k=60~120 参数平台稳定。",
+  "created_at": "2026-12-28",
+  "migrated_from": "factor-lab/3f5d__beta_asym/v1"
+}

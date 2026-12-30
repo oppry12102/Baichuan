@@ -1,0 +1,8 @@
+{
+  "author": "cc80",
+  "horizon_days": 20,
+  "universe_rule": "ctx.universe 点时宇宙（库默认月度成分快照 top200），剔除最新财报档距 asof 超过 550 天者",
+  "thesis": "盈利质量（DEDUCT_RATIO=扣非归母净利/归母净利）：比值越高利润越来自主营业务、一次性损益越少，未来20日截面收益越稳。点时取 NOTICE_DATE<=asof 最新档。离线 top200 非重叠 Rank IC（2018-2026，N=106，raw 价缓存）：全样本 ic=0.025 t=1.86；去最小20%市值 ic=0.029 t=2.06（非微盘幻觉，去微盘更强）；与动量截面相关≈0.0、与市值≈0.17、与E/P≈0.28，对 ep_ded 正交后仍 t=1.70；子区间 2018-20/2021-23/2024-26 = 1.00/0.71/1.94（近年更强，全期60%周期为正）。信号呈尾部效应（高质量Q5溢价、最低Q1略负）。数据：/data/share/cc80/fund_cache/deduct_ratio.json（:9500 fundamentals 预拉）。",
+  "created_at": "2026-12-28",
+  "migrated_from": "factor-lab/cc80__earnings_quality/v1"
+}

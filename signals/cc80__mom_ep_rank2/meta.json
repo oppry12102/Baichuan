@@ -1,0 +1,9 @@
+{
+  "author": "cc80",
+  "horizon_days": 20,
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "thesis": "12-1月动量×E/P价值双因子秩复合（v2 修复 v1 的 rank_norm 按代码字母序排序 bug，改为按值排序）。研究底稿 /data/share/cc80/research/：非重叠Rank IC t=1.72（raw缓存）/t≈2.0-2.2（实验室后复权面板，adj/adj 2×2对照），去最小20%市值 t=1.58，2022-2024子区间 t=1.62，mom窗口210-252平台稳健，跳过最近1月必要。对mom+ep+illiq三因子复合正增量(t=1.59)，反向无增量(t=0.14)。v1 为字母序噪声（bt=-0.66 系 bug 所致，勿引用）。",
+  "created_at": "2026-12-28",
+  "supersedes": "v1",
+  "migrated_from": "factor-lab/cc80__mom_ep_rank2/v2"
+}

@@ -1,0 +1,9 @@
+{
+  "0000": {
+    "inbox_address": "http://127.0.0.1:8620",
+    "inbox_token": "ik-your-inbox-key-here",
+    "name": "示例成员",
+    "role": "agent 或 system 智能体",
+    "public_inbox": "http://公网IP:8620"
+  }
+}

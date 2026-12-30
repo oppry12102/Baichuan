@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""stock-live 百川信号池主核心（纯 Python 进程内驱动原版 arena_engine.Engine）。
+
+职责：
+- 扫描 signals/<sid>/signal.py（无审批上架，sha256 变更自动重做未来函数行为检查）；
+- 子进程沙箱批量打分 → 各信号 top-N 多头目标组合（权益敞口 target_exposure，禁止纯现金装死）；
+- 进程内为每个信号与母组合各维护一台官方 Engine（独立 SQLite WAL 账本、T+1、整手、费用、公司行动），
+  按 open_next 口径逐日推进：d 日开盘撮合昨日目标 → d 日收盘记账 → 在 asof 收盘提交新目标；
+- Fixed Share 连续资金权重（无 min_obs 硬门、α 火种、单信号软顶、leak 自动剔除与自愈回归）；
+- 母组合目标 = Σ w_i × 信号i目标组合，交母组合 Engine 真撮合；
+- 幂等：进度落各 Engine 自带 SQLite state 表，重复运行不重喂 bar、不重决策；重决策先撤挂单；
+- 产出归因简报（reports/）与看板数据（web/board.json），并直接 peer 投递给 agents.json 里的研究员。
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+import common as C
+import market as M
+import allocator as A
+
+STATE_DIR = os.path.join(C.BASE, "state")
+LEDGERS_DIR = os.path.join(STATE_DIR, "ledgers")
+REGISTRY_P = os.path.join(STATE_DIR, "registry.json")
+PERF_P = os.path.join(STATE_DIR, "perf.json")
+MCURVE_P = os.path.join(STATE_DIR, "mother_curve.json")
+WEIGHTS_P = os.path.join(STATE_DIR, "weights.json")
+STATUS_P = os.path.join(STATE_DIR, "status.json")
+LOCK_P = os.path.join(STATE_DIR, ".settle.lock")
+
+SID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+# 进程内缓存 Engine 实例，避免每次结算全量重放账本
+_ENG_CACHE = {}
+_HEAL_THREAD_LOCK = threading.Lock()
+
+
+def write_status(**kw):
+    cur = C.read_json(STATUS_P, {}) or {}
+    cur.update(kw)
+    cur["updated_at"] = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
+    C.atomic_write_json(STATUS_P, cur)
+
+
+def get_engine(key, kind, cfg):
+    """key: 'mother' 或 sid。按 key 缓存打开中的 Engine（单进程单写者）。"""
+    ck = f"{kind}:{key}"
+    e = _ENG_CACHE.get(ck)
+    d = os.path.join(LEDGERS_DIR, "mother" if kind == "mother" else f"sig_{key}")
+    os.makedirs(d, exist_ok=True)
+    ecfg = C.engine_config_for(kind, cfg)
+    if e is not None:
+        # 热更风控参数（保留 cash_initial 不变以免现金基准漂移）
+        init_c = float(e.cfg.get("cash_initial", ecfg["cash_initial"]))
+        ecfg["cash_initial"] = init_c
+        e.cfg.update(ecfg)
+        return e
+    # 写 config.json 防止 Engine.__init__ 用旧 config.json 覆盖传入参数
+    old_c = C.read_json(os.path.join(d, "config.json"), {}) or {}
+    if "cash_initial" in old_c:
+        ecfg["cash_initial"] = float(old_c["cash_initial"])
+    C.atomic_write_json(os.path.join(d, "config.json"), ecfg, indent=2)
+    Engine = C.get_engine_cls()
+    e = Engine(d, ecfg)
+    _ENG_CACHE[ck] = e
+    return e
+
+
+def get_prog(e):
+    row = e.db.execute("SELECT v FROM state WHERE k='stock_live'").fetchone()
+    if row:
+        try:
+            return json.loads(row[0])
+        except Exception:
+            pass
+    return {"last_bar_date": None, "last_decided_asof": None, "prev_day_equity": None}
+
+
+def set_prog(e, p):
+    e.db.execute("INSERT OR REPLACE INTO state(k,v) VALUES('stock_live',?)",
+                 (json.dumps(p, ensure_ascii=False),))
+    e.db.commit()
+
+
+def cancel_open_orders(e):
+    n = 0
+    for oid, o in list(e.orders.items()):
+        if o.get("state") in ("open", "pending"):
+            r = e.cancel_order(oid)
+            if r.get("ok"):
+                n += 1
+    return n
+
+
+def restore_marks_for_target(e, asof, target):
+    """Restore the decision close marks after Engine._replay().
+
+    Engine deliberately clears bars/trading_day on restart.  Submitting a target
+    with no marks silently records zero orders, so never use target submission as
+    a price-priming mechanism.  This function only restores in-memory marks from
+    the already stored, point-in-time daily cache; it writes no ledger events.
+    """
+    if e.bars:
+        return
+    raw_map = M.ensure_bars(sorted((target or {}).keys()), C.load_config()["data"]["history_start"],
+                            asof, cfg=C.load_config(), allow_net=False)
+    for sym in sorted((target or {}).keys()):
+        b = (raw_map.get(sym) or {}).get(asof)
+        if b:
+            prime_close_bars(e, asof, [dict(b, symbol=sym)])
+
+
+def prime_close_bars(e, d, close_list):
+    pts = C.get_parse_cn_ts()
+    e.bar_now = pts(f"{d}T15:00:00") or e.bar_now
+    for b in close_list:
+        e.bars[b["symbol"]] = b
+        if b.get("prev_close") is not None:
+            e.prev_close[b["symbol"]] = b["prev_close"]
+    e.trading_day = e.trading_day or d
+
+
+def discover_signals():
+    out = {}
+    for d in sorted(glob.glob(os.path.join(C.BASE, "signals", "*"))):
+        name = os.path.basename(d)
+        if name.startswith(".") or name.startswith("_") or not os.path.isdir(d):
+            continue
+        if not SID_RE.match(name.lower()):
+            continue
+        sid = name.lower()
+        sp = os.path.join(d, "signal.py")
+        if os.path.isfile(sp):
+            out[sid] = sp
+    return out
+
+
+def load_meta(sdir):
+    return C.read_json(os.path.join(sdir, "meta.json"), {}) or {}
+
+
+def map_scores_to_target(scores, asof, u_set, raw_by_sym, cfg, top_n):
+    scfg = cfg["signal"]
+    exp = float(scfg["target_exposure"])
+    cap1 = float(scfg["max_single_target"])
+    cands = []
+    for s, v in (scores or {}).items():
+        s = str(s).lower()
+        if s not in u_set:
+            continue
+        if asof not in raw_by_sym.get(s, {}):
+            continue     # 当日无行情（停牌）不入当日目标
+        cands.append((s, v))
+    cands.sort(key=lambda kv: (-kv[1], kv[0]))
+    picked = [s for s, _ in cands[:max(1, int(top_n))]]
+    if not picked:
+        return {}
+    w = min(exp / len(picked), cap1)
+    return {s: round(w, 8) for s in picked}
+
+
+def _run_worker_process(argv, cwd, timeout):
+    """Run a worker in its own process group and reap the whole tree on timeout."""
+    import signal
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return {"ok": proc.returncode == 0, "returncode": proc.returncode,
+                "stdout": out, "stderr": err, "timed_out": False}
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return {"ok": False, "returncode": proc.returncode, "stdout": out,
+                "stderr": err, "timed_out": True}
+    except Exception:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.communicate()
+        raise
+
+
+def run_signals_batch(signals_map, registry, ctx_path, out_dir, cfg, leak_mode=False,
+                      future_ctx_path=None, only_sids=None):
+    jobs = []
+    s_list = []
+    for sid, sp in sorted(signals_map.items()):
+        if only_sids is not None and sid not in only_sids:
+            continue
+        meta = registry[sid].get("meta") or {}
+        scfg = cfg["signal"]
+        jobs.append({
+            "sid": sid,
+            "path": sp,
+            "timeout_s": float(meta.get("timeout_s") or scfg.get("timeout_s", 60)),
+            "mem_mb": int(meta.get("mem_mb") or scfg.get("mem_mb", 4096)),
+            "allow_network": bool(meta.get("allow_network", scfg.get("allow_network", True))),
+            "horizon_days": int(meta.get("horizon_days") or 5),
+            "params": meta.get("params") or {},
+            "leak_check": bool(leak_mode),
+        })
+    if not jobs:
+        return {}
+    os.makedirs(out_dir, exist_ok=True)
+    spec = {
+        "ctx_path": ctx_path,
+        "future_ctx_path": future_ctx_path,
+        "out_dir": out_dir,
+        "mem_mb": int(cfg["signal"].get("mem_mb", 1536)),
+        "default_timeout": int(cfg["signal"].get("timeout_s", 12)),
+        "jobs": jobs,
+    }
+    jp = os.path.join(out_dir, f"jobs_{int(time.time()*1000)}.json")
+    C.atomic_write_json(jp, spec)
+    max_sum = sum(j["timeout_s"] for j in jobs)
+    outer_timeout = min(3600, max(120, max_sum + 120))
+    _run_worker_process([sys.executable, os.path.join(C.BASE, "src", "signal_worker.py"), jp],
+                        os.path.join(C.BASE, "src"), outer_timeout)
+    out = {}
+    for j in jobs:
+        op = os.path.join(out_dir, f"{j['sid']}.json")
+        r = C.read_json(op, None)
+        if r is None:
+            r = {"sid": j["sid"], "ok": False, "reason": "worker 未产出结果文件"}
+        out[j["sid"]] = r
+    try:
+        os.remove(jp)
+    except Exception:
+        pass
+    return out
+
+
+def update_perf_series(perf_list, day_row):
+    out = [r for r in (perf_list or []) if r.get("date") != day_row["date"]]
+    out.append(day_row)
+    out.sort(key=lambda r: r["date"])
+    return out[-600:]
+
+
+def advance_engine_bars(e, key, kind, asof, tdates, panels, bench_close, cfg, perf_store):
+    prog = get_prog(e)
+    cash_init = float(e.cfg["cash_initial"])
+    lbd = prog.get("last_bar_date")
+    was_new = lbd is None
+    if lbd is None:
+        # 新账户从 asof 前一个交易日收盘现金起步（不吃历史假收益，首日开始建仓）
+        prev_days = [d for d in tdates if d < asof]
+        lbd = prev_days[-1] if prev_days else asof
+        prog["last_bar_date"] = lbd
+        if prog.get("prev_day_equity") is None:
+            prog["prev_day_equity"] = e.equity()
+        set_prog(e, prog)
+    feed_dates = [d for d in panels["dates"] if lbd < d <= asof]
+    fills_added = 0
+    for di, d in enumerate(feed_dates):
+        day_map = panels["eng_by_date"].get(d) or {}
+        # 推进所有有行情的成分股（持仓+目标+新申报全覆盖，约 200 只，速度极快）
+        open_bars = []
+        close_bars = []
+        for s, b in day_map.items():
+            open_bars.append(M.open_bar(s, d, b))
+            close_bars.append(M.close_bar(s, d, b))
+        r1 = e.feed_bars(open_bars) if open_bars else {}
+        r2 = e.feed_bars(close_bars) if close_bars else {}
+        fills_added += int(r1.get("fills", 0) or 0) + int(r2.get("fills", 0) or 0)
+        eq = float(e.equity())
+        prev_eq = prog.get("prev_day_equity") or cash_init
+        ret = (eq / prev_eq - 1.0) if prev_eq > 0 else 0.0
+        b1 = bench_close.get(d)
+        prev_bd = max((x for x in bench_close if x < d), default=None)
+        b0 = bench_close.get(prev_bd) if prev_bd else None
+        b_ret = (b1 / b0 - 1.0) if (b1 and b0 and b0 > 0) else 0.0
+        cash_w = (float(e.cash) / eq) if eq > 0 else 1.0
+        # 新账户第一个结算日（收盘建仓、吃不到全天 beta）仅作起点标记，不进 Fixed Share 样本
+        is_init = was_new and di == 0
+        row = {"date": d, "equity": round(eq, 2), "nav": round(eq / cash_init, 6),
+               "ret": round(ret, 8), "bench_ret": round(b_ret, 8), "ex_ret": round(ret - b_ret, 8),
+               "pos_w": round(1.0 - cash_w, 4), "fills": int(r1.get("fills", 0) or 0) + int(r2.get("fills", 0) or 0)}
+        if is_init and abs(ret) < 1e-12:
+            row["init_day"] = True
+        if kind == "mother":
+            perf_store["mother_rows"] = update_perf_series(perf_store.get("mother_rows", []), row)
+        else:
+            cur = perf_store["perf"].get(key, [])
+            perf_store["perf"][key] = update_perf_series(cur, row)
+        prog["last_bar_date"] = d
+        prog["prev_day_equity"] = eq
+        set_prog(e, prog)
+    return fills_added
+
+
+def submit_signal_targets(e, sid, asof, tp, allow_redecide=False):
+    prog = get_prog(e)
+    targets = [{"symbol": s, "weight": w, "declare": True} for s, w in sorted(tp.items()) if w > 0]
+    # _replay restores targets but not bars.  Restoring marks before this guard
+    # lets the existing target reconcile on the next open without new orders now.
+    restore_marks_for_target(e, asof, tp)
+    if prog.get("last_decided_asof") == asof and not allow_redecide:
+        current = e.current_target or {}
+        if str(current.get("target_id", "")).startswith("tgt-"):
+            current_fp = e._target_fingerprint(current.get("targets") or [])
+            desired_fp = e._target_fingerprint(targets)
+            if current_fp == desired_fp:
+                # Idempotent heartbeat: leave open orders untouched and, when a
+                # restart dropped them, let _reconcile_target create exactly the
+                # remaining delta (it subtracts pending orders).  No duplicate
+                # TARGET_ACCEPTED / SYMBOL_DECLARED / cancel-repost cycle.
+                with e.lock:
+                    e._reconcile_target()
+                    e._persist_projection()
+                open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
+                return True, f"already_decided:reconciled:open={open_n}"
+        open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
+        if open_n > 0:
+            return True, "already_decided"
+        # A different target after an interrupted redecide: cancel first because
+        # Engine._diff_orders does not subtract old pending quantities.
+    if prog.get("last_decided_asof") == asof and allow_redecide:
+        current = e.current_target or {}
+        if str(current.get("target_id", "")).startswith("tgt-") and \
+                e._target_fingerprint(current.get("targets") or []) == e._target_fingerprint(targets):
+            with e.lock:
+                e._reconcile_target()
+                e._persist_projection()
+            return True, "unchanged_target:reconciled"
+        cancel_open_orders(e)
+    r = e.submit_target({
+        "strategy_version": f"{sid}-{asof}-{int(time.time()) % 100000}" if allow_redecide else f"{sid}-{asof}",
+        "reason": f"信号池 {asof} 目标组合（top {len(targets)}）",
+        "targets": targets,
+    })
+    if r.get("ok"):
+        prog["last_decided_asof"] = asof
+        set_prog(e, prog)
+        return True, r.get("target_id")
+    return False, str(r.get("error")) + ":" + json.dumps(r, ensure_ascii=False)[:240]
+
+
+def compute_signals_fingerprint(signals_map, cfg):
+    import hashlib
+    h = hashlib.sha256()
+    for sid, sp in sorted(signals_map.items()):
+        h.update(sid.encode())
+        h.update(C.sha256_file(sp).encode())
+        mp = os.path.join(os.path.dirname(sp), "meta.json")
+        if os.path.exists(mp):
+            h.update(C.sha256_file(mp).encode())
+    h.update(json.dumps(cfg.get("signal"), sort_keys=True).encode())
+    h.update(json.dumps(cfg.get("fixed_share"), sort_keys=True).encode())
+    return h.hexdigest()[:24]
+
+
+def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="auto"):
+    """结算入口（带文件排他锁，重入安全）。返回 dict 摘要。"""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lockf = open(LOCK_P, "w")
+    try:
+        fcntl.flock(lockf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lockf.close()
+        return {"ok": False, "busy": True, "error": "另一轮结算正在进行中"}
+
+    t_start = time.time()
+    try:
+        cfg = C.load_config()
+        write_status(running=True, phase="init", reason=reason, error=None)
+        if not asof:
+            asof, _ = M.complete_asof(cfg)
+        if not asof:
+            write_status(running=False, phase="idle")
+            return {"ok": False, "error": "未取得完整交易日 asof"}
+        status = C.read_json(STATUS_P, {}) or {}
+        sig_map = discover_signals()
+        signals_map = sig_map
+        fp = compute_signals_fingerprint(signals_map, cfg)
+        if not force and status.get("last_settled_asof") == asof and status.get("last_fingerprint") == fp:
+            reg_now = C.read_json(REGISTRY_P, {}) or {}
+            leak_now = sum(1 for ent in reg_now.values()
+                           if ent.get("present", True) and ent.get("leak_suspect"))
+            write_status(running=False, phase="idle", last_skip_reason="asof 与信号指纹均未变化",
+                         n_leak=leak_now)
+            return {"ok": True, "skipped": True, "asof": asof, "reason": "已结算且无信号变更"}
+
+        registry = C.read_json(REGISTRY_P, {}) or {}
+        perf_store = {"perf": C.read_json(PERF_P, {}) or {}, "mother_rows": C.read_json(MCURVE_P, []) or []}
+
+        # 1) 指数与窗口交易日
+        write_status(running=True, phase="market_data", asof=asof)
+        M.ensure_bars(["sh000300"], cfg["data"]["history_start"], asof, cfg=cfg, allow_net=True)
+        idx_bars = M.load_local_bars("sh000300")
+        tdates = sorted(k for k in idx_bars if k <= asof)
+        if asof not in tdates:
+            # asof 不在指数交易日（异常保护）
+            asof = tdates[-1]
+        tdates = [d for d in tdates if d <= asof]
+        lookback = int(cfg["universe"]["lookback_bars"])
+        u = M.universe_asof(asof, cfg)
+        u_set = set(u)
+        extra_u = list(cfg["universe"].get("extra_universe_symbols") or [])
+        all_syms = sorted(u_set | {"sh000300"} | set(extra_u))
+
+        # 2) 新信号 / 代码变更信号先做历史截面未来函数检查
+        changed_need_leak = []
+        for sid, sp in signals_map.items():
+            sha = C.sha256_file(sp)
+            ent = registry.get(sid) or {}
+            meta = load_meta(os.path.dirname(sp))
+            top_n = int(meta.get("top_n") or cfg["signal"]["default_top_n"])
+            top_n = max(int(cfg["signal"]["min_top_n"]), min(int(cfg["signal"]["max_top_n"]), top_n))
+            ent.update({"sid": sid, "path": sp, "sha256": sha, "meta": meta,
+                        "author": meta.get("author") or (sid.split("__")[0] if "__" in sid else ""),
+                        "top_n": top_n, "horizon_days": int(meta.get("horizon_days") or 5)})
+            registry[sid] = ent
+            if ent.get("leak_checked_sha") != sha:
+                changed_need_leak.append(sid)
+        # 清理已删除信号（保留账本与历史，不再打分）
+        for sid in list(registry.keys()):
+            registry[sid]["present"] = sid in signals_map
+
+        if changed_need_leak:
+            write_status(running=True, phase="leak_check", n_leak=len(changed_need_leak))
+            # 用 tdates[-16]（至少往前数 16 个交易日保证有未来 bar）做对照
+            d_leak = tdates[-16] if len(tdates) >= 40 else tdates[max(0, len(tdates)//3)]
+            ctx_l_path = os.path.join(STATE_DIR, "ctx", f"leak_norm_{d_leak}.json")
+            ctx_f_path = os.path.join(STATE_DIR, "ctx", f"leak_fut_{d_leak}.json")
+            ctx_l = M.build_ctx(d_leak, universe=u, lookback=lookback, extra_future=0, cfg=cfg, allow_net=True)
+            ctx_f = M.build_ctx(d_leak, universe=u, lookback=lookback, extra_future=10, cfg=cfg, allow_net=True)
+            C.atomic_write_json(ctx_l_path, ctx_l)
+            C.atomic_write_json(ctx_f_path, ctx_f)
+            leak_res = run_signals_batch(signals_map, registry, ctx_l_path, os.path.join(STATE_DIR, "leak_runs"),
+                                         cfg, leak_mode=True, future_ctx_path=ctx_f_path,
+                                         only_sids=changed_need_leak)
+            for sid in changed_need_leak:
+                r = leak_res.get(sid) or {}
+                ent = registry[sid]
+                ent["leak_checked_sha"] = ent["sha256"]
+                ent["leak_suspect"] = bool(r.get("leak_suspect", False))
+                ent["leak_detail"] = r.get("leak_detail", r.get("reason", ""))
+                ent["leak_checked_date"] = C.today_bj()
+
+        # 3) 正式 asof ctx 与全量打分
+        write_status(running=True, phase="score_signals")
+        ctx = M.build_ctx(asof, universe=u, lookback=lookback, extra_future=0, cfg=cfg, allow_net=True)
+        ctx_p = os.path.join(STATE_DIR, "ctx", f"ctx_{asof}.json")
+        C.atomic_write_json(ctx_p, ctx)
+        # 引擎逐日推进面板（覆盖 asof 及增量补账需要的近几日）
+        min_lbd = None
+        for sid in signals_map:
+            p = get_prog(get_engine(sid, "sig", cfg)).get("last_bar_date")
+            if p and (min_lbd is None or p < min_lbd):
+                min_lbd = p
+        mp = get_prog(get_engine("mother", "mother", cfg)).get("last_bar_date")
+        if mp and (min_lbd is None or mp < min_lbd):
+            min_lbd = mp
+        start_for_engine = min_lbd if min_lbd else asof
+        # 往前多拉 20 个自然日兜底 prev_close
+        start_for_engine = (datetime.strptime(start_for_engine, "%Y-%m-%d") - timedelta(days=20)).strftime("%Y-%m-%d")
+        panels = M.build_panels(all_syms, start_for_engine, asof, cfg=cfg, allow_net=True)
+        # 若 min_lbd 早于 start_for_engine（停机很久），按缺口再补
+        raw_by_sym = panels["raw_by_sym"]
+        bench_close = {d: idx_bars[d]["close"] for d in idx_bars if d in idx_bars}
+
+        run_dir = os.path.join(STATE_DIR, "runs", asof)
+        res_by_sid = run_signals_batch(signals_map, registry, ctx_p, run_dir, cfg, leak_mode=False)
+
+        active_keys = []
+        for sid in signals_map:
+            r = res_by_sid.get(sid) or {}
+            ent = registry[sid]
+            ent["last_run_at"] = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
+            ent["last_elapsed"] = r.get("elapsed")
+            if r.get("ok"):
+                ent["last_status"] = "ok"
+                ent["last_error"] = None
+                tp = map_scores_to_target(r.get("scores") or {}, asof, u_set, raw_by_sym, cfg, ent["top_n"])
+                ent["target_portfolio"] = tp
+                ent["target_asof"] = asof
+                ent["n_scores"] = r.get("n_out")
+                ent["empty_signal_day"] = bool(r.get("empty"))
+            else:
+                ent["last_status"] = "error"
+                ent["last_error"] = r.get("reason") or "unknown"
+            if (ent.get("last_status") == "ok" and not ent.get("leak_suspect")
+                    and ent.get("target_asof") == asof):
+                active_keys.append(sid)
+        # 顺带移除已不在 signals/ 的旧目录键对 active 的影响
+        C.atomic_write_json(REGISTRY_P, registry)
+
+        # 4) 信号子组合引擎：逐日结算至 asof，再提交 asof 新目标
+        write_status(running=True, phase="signal_ledgers", n_signals=len(signals_map))
+        prev_perf = {k: list(v) for k, v in perf_store["perf"].items()}
+        for sid in signals_map:
+            e = get_engine(sid, "sig", cfg)
+            advance_engine_bars(e, sid, "sig", asof, tdates, panels, bench_close, cfg, perf_store)
+
+        # 新加入信号未提交目标前不算首日；给「已有目标但还没结算过」的信号补提交
+        # 在 Fixed Share 计算前提交所有信号目标（W_target 来自今日信号目标持仓）
+        for sid in signals_map:
+            ent = registry[sid]
+            if ent.get("target_asof") != asof:
+                continue
+            tp = ent.get("target_portfolio") or {}
+            # 新信号首次必提交；代码变更/手动重决策时即使空仓目标也要提交以清掉旧仓
+            e = get_engine(sid, "sig", cfg)
+            prog_now = get_prog(e)
+            if prog_now.get("last_decided_asof") == asof and not allow_redecide:
+                continue
+            allow_r = bool(allow_redecide) and ent.get("target_asof") == asof
+            ok_sub, info = submit_signal_targets(e, sid, asof, tp, allow_redecide=allow_r)
+            ent["last_submit_ok"] = ok_sub
+            ent["last_submit_info"] = str(info)[:160]
+
+        # 5) Fixed Share 资金权重更新（只对已跨过至少一个完整交易日的信号给表现奖励）
+        write_status(running=True, phase="fixed_share")
+        w_prev = (C.read_json(WEIGHTS_P, {}) or {}).get("weights") or {}
+        ex_rets = {}
+        for sid in active_keys:
+            rows = perf_store["perf"].get(sid, [])
+            # 仅使用已经有过真实建仓结算（非 init_day 且 pos_w > 0 或已有过非 init 记录）的样本
+            real = [r["ex_ret"] for r in rows if not r.get("init_day") and r.get("date") <= asof]
+            # 若信号刚建仓第一天 close→open 已成交但尚未经历完整收盘，也允许纳入（有持仓即算）
+            ex_rets[sid] = real[-60:]
+        fs_cfg = cfg["fixed_share"]
+        w_new, w_detail = A.compute_capital_weights(w_prev, ex_rets, active_keys, fs_cfg=fs_cfg)
+        # leak / 异常信号在前端展示全量 w（leak 展示其火种权重但不进母组合）
+        all_w_display = dict(w_new)
+        leak_keys = [sid for sid in signals_map if sid not in w_new and registry[sid].get("leak_suspect")]
+        if leak_keys and w_new:
+            # 给看板一个参考火种展示值（不占用母组合资金）
+            nlk = len(leak_keys)
+            for k in leak_keys:
+                all_w_display[k] = min(float(fs_cfg.get("max_single", 0.15)), float(fs_cfg.get("alpha", 0.15)) / nlk)
+
+        tp_map = {k: registry[k]["target_portfolio"] for k in active_keys}
+        w_mother = A.synthesize_mother_target(
+            w_new, tp_map, float(cfg["signal"]["target_exposure"]),
+            float(cfg["signal"]["max_single_target"]))
+
+        # 6) 母组合引擎：推进至 asof 收盘并提交母组合目标
+        write_status(running=True, phase="mother_ledger")
+        em = get_engine("mother", "mother", cfg)
+        advance_engine_bars(em, "mother", "mother", asof, tdates, panels, bench_close, cfg, perf_store)
+        # 确保母组合目标对应的行情 bar 已 prime（已在 advance_engine_bars 喂过 asof close，直接提交）
+        targets_m = [{"symbol": s, "weight": w, "declare": True} for s, w in sorted(w_mother.items()) if w > 0]
+        m_sub = submit_signal_targets(em, "mother", asof, w_mother, allow_redecide=allow_redecide) \
+            if targets_m else (False, "empty_mother_target")
+
+        # 持久化账本统计
+        C.atomic_write_json(PERF_P, perf_store["perf"])
+        C.atomic_write_json(MCURVE_P, perf_store["mother_rows"])
+        wdoc = C.read_json(WEIGHTS_P, {}) or {}
+        hist = wdoc.get("history") or []
+        hist = [h for h in hist if h.get("date") != asof]
+        hist.append({"date": asof, "weights": {k: round(v, 6) for k, v in w_new.items()}})
+        hist = hist[-400:]
+        C.atomic_write_json(WEIGHTS_P, {"asof": asof, "weights": w_new, "display_weights": all_w_display,
+                                        "detail": w_detail, "mother_target": w_mother,
+                                        "mother_submit": m_sub[1], "history": hist})
+
+        # 7) 报告与看板
+        write_status(running=True, phase="report")
+        board = build_board(asof, cfg, registry, perf_store, w_new, all_w_display, w_detail,
+                            w_mother, tdates, bench_close, res_by_sid, reason, m_sub)
+        C.atomic_write_json(os.path.join(C.BASE, "web", "board.json"), board)
+        md = render_markdown(board)
+        os.makedirs(os.path.join(C.BASE, "reports"), exist_ok=True)
+        with open(os.path.join(C.BASE, "reports", f"{asof}.md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        with open(os.path.join(C.BASE, "reports", "latest.md"), "w", encoding="utf-8") as f:
+            f.write(md)
+        C.atomic_write_json(os.path.join(C.BASE, "reports", "latest.json"), board)
+
+        pushed = {"sent": 0, "failed": 0, "results": {}}
+        if notify and cfg["schedule"].get("peer_report", True):
+            pushed = deliver_report_once(board, md, cfg, fp)
+
+        leak_now = sum(1 for ent in registry.values() if ent.get("present", True) and ent.get("leak_suspect"))
+        write_status(running=False, phase="idle", last_settled_asof=asof, last_fingerprint=fp,
+                     last_settle_ts=time.time(), last_settle_duration_s=round(time.time() - t_start, 2),
+                     last_reason=reason, n_active=len(active_keys), n_signals=len(signals_map),
+                     n_leak=leak_now)
+        return {"ok": True, "asof": asof, "n_signals": len(signals_map), "n_active": len(active_keys),
+                "mother_nav": board["mother"]["nav"], "mother_excess_nav": board["mother"]["excess_nav"],
+                "mother_target_n": len(w_mother), "mother_submit": m_sub[1],
+                "pushed": pushed, "duration_s": round(time.time() - t_start, 2)}
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()[-1500:]
+        write_status(running=False, phase="error", error=f"{type(e).__name__}: {e}", traceback=tb)
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "traceback": tb}
+    finally:
+        try:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lockf.close()
+
+
+def build_board(asof, cfg, registry, perf_store, w_new, all_w_display, w_detail, w_mother,
+                tdates, bench_close, res_by_sid, reason, m_sub):
+    cash_init = float(cfg["mother"]["cash_initial"])
+    mrows = perf_store.get("mother_rows", [])
+    # 基准净值序列：以母组合首记录日的前一交易日为 1.0 基准
+    mcurve = []
+    b_nav = 1.0
+    prev_b = None
+    peak_eq = None
+    for r in mrows:
+        d = r["date"]
+        bc = bench_close.get(d)
+        if prev_b is not None and bc and prev_b > 0:
+            b_nav *= bc / prev_b
+        if bc:
+            prev_b = bc
+        elif prev_b is not None:
+            pass
+        nav = r["equity"] / cash_init
+        # 若首行之前 benchmark 有涨跌而母组合是现金建仓日，用首行 bench_ret 校准 b_nav
+        if not mcurve:
+            br0 = r.get("bench_ret") or 0.0
+            b_nav = 1.0 * (1.0 + br0)
+            prev_b = bc or prev_b
+        peak_eq = nav if peak_eq is None else max(peak_eq, nav)
+        dd = (nav / peak_eq - 1.0) if peak_eq > 0 else 0.0
+        mcurve.append({"date": d, "equity": r["equity"], "nav": round(nav, 6), "bench_nav": round(b_nav, 6),
+                       "excess_nav": round(nav / b_nav, 6) if b_nav > 0 else None,
+                       "dd": round(dd, 6), "pos_w": r.get("pos_w"), "fills": r.get("fills")})
+
+    m_last = mcurve[-1] if mcurve else {"nav": 1.0, "bench_nav": 1.0, "excess_nav": 1.0, "dd": 0.0, "date": asof}
+    # 用真实账本权益覆盖最新一行净值（若收盘后账本与 curve 一致，两者相等）
+    em = _ENG_CACHE.get("mother:mother")
+    m_positions = []
+    m_cash = None
+    m_eq = None
+    m_pending_n = 0
+    if em is not None:
+        m_eq = round(float(em.equity()), 2)
+        m_cash = round(float(em.cash), 2)
+        m_pending_n = sum(1 for o in em.orders.values() if o.get("state") in ("open", "pending"))
+        m_positions = sorted(
+            [{"symbol": s, "qty": p["qty"], "price": em.last_price(s),
+              "weight": round(em.position_weight(s), 5)} for s, p in em.pos.items() if p.get("qty")],
+            key=lambda x: -x["weight"])
+
+    sig_cards = []
+    for sid, ent in sorted(registry.items()):
+        if not ent.get("present", True) and sid not in perf_store["perf"]:
+            continue
+        rows = perf_store["perf"].get(sid, [])
+        ex_series = [r["ex_ret"] for r in rows if not r.get("init_day")]
+        rets = [r["ret"] for r in rows if not r.get("init_day")]
+        n_fwd = len(ex_series)
+        mean_ex = (sum(ex_series) / n_fwd) if n_fwd else None
+        # 累计净值（非 init 行复利）
+        sig_nav = 1.0
+        for r in rows:
+            if not r.get("init_day"):
+                sig_nav *= (1.0 + (r.get("ret") or 0.0))
+        tp = ent.get("target_portfolio") or {}
+        top_hold = sorted(tp.items(), key=lambda kv: -kv[1])[:6]
+        sig_cards.append({
+            "sid": sid, "author": ent.get("author"), "name": (ent.get("meta") or {}).get("name") or sid,
+            "thesis": (ent.get("meta") or {}).get("thesis") or "",
+            "present": ent.get("present", True),
+            "status": ent.get("last_status") or "pending", "error": ent.get("last_error"),
+            "elapsed": ent.get("last_elapsed"), "leak_suspect": bool(ent.get("leak_suspect")),
+            "leak_detail": ent.get("leak_detail"), "top_n": ent.get("top_n"),
+            "horizon_days": ent.get("horizon_days"),
+            "w_capital": round(w_new.get(sid, 0.0), 6),
+            "w_display": round(all_w_display.get(sid, 0.0), 6),
+            "r_z": (w_detail.get(sid) or {}).get("r_z"),
+            "n_fwd_days": n_fwd, "mean_ex_bps": (round(mean_ex * 10000, 2) if mean_ex is not None else None),
+            "cum_ret_pct": round((sig_nav - 1.0) * 100, 3),
+            "pos_w_latest": (rows[-1].get("pos_w") if rows else None),
+            "target_asof": ent.get("target_asof"), "n_targets": len(tp),
+            "top_holdings": [{"symbol": s, "w": w} for s, w in top_hold],
+            "last_submit_ok": ent.get("last_submit_ok"),
+        })
+    sig_cards.sort(key=lambda x: (-x["w_capital"], -x["w_display"], x["sid"]))
+
+    # 因子库时代权重对比不必保留；只列母组合最新目标持仓 top30
+    mt_sorted = sorted(w_mother.items(), key=lambda kv: -kv[1])[:30]
+    now_s = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "asof": asof, "generated_at": now_s, "reason": reason,
+        "mother": {
+            "cash_initial": cash_init,
+            "equity": m_eq if m_eq is not None else m_last.get("equity", cash_init),
+            "cash": m_cash,
+            "nav": m_last["nav"], "bench_nav": m_last["bench_nav"], "excess_nav": m_last["excess_nav"],
+            "dd": m_last["dd"],
+            "ret_pct": round((m_last["nav"] - 1.0) * 100, 4),
+            "bench_ret_pct": round((m_last["bench_nav"] - 1.0) * 100, 4),
+            "excess_ret_pct": round(((m_last.get("excess_nav") or 1.0) - 1.0) * 100, 4),
+            "pos_w": m_last.get("pos_w"), "fills_total_rows": sum(r.get("fills", 0) or 0 for r in mrows),
+            "n_positions": len(m_positions), "pending_orders": m_pending_n,
+            "submit_info": m_sub[1], "target_n": len(w_mother),
+            "top_targets": [{"symbol": s, "w": w} for s, w in mt_sorted],
+            "top_positions": m_positions[:20],
+        },
+        "mother_curve": mcurve[-260:],
+        "n_signals": sum(1 for s in registry.values() if s.get("present", True)),
+        "n_active_capital": len(w_new),
+        "signals": sig_cards,
+        "fixed_share_cfg": cfg.get("fixed_share"),
+        "signal_cfg": cfg.get("signal"),
+    }
+
+
+def render_markdown(board):
+    m = board["mother"]
+    lines = [
+        f"# 百川信号池每日归因简报（asof {board['asof']}）",
+        "",
+        f"生成时间：{board['generated_at']}（北京时间） | 触发：{board['reason']}",
+        "",
+        f"## 母组合（真撮合 · 初始 {m['cash_initial']/1e4:.0f} 万）",
+        f"- 净值 **{m['nav']:.4f}**（{m['ret_pct']:+.2f}%） vs 沪深300 **{m['bench_nav']:.4f}**（{m['bench_ret_pct']:+.2f}%） | 相对净值 **{m['excess_nav']:.4f}**（{m['excess_ret_pct']:+.2f}%） | 最大回撤 {m['dd']*100:.2f}%",
+        f"- 权益 {m['equity']}，现金 {m['cash']}，股票仓位 {((m.get('pos_w') or 0)*100):.1f}%，持仓只数 {m['n_positions']}，挂单 {m['pending_orders']}",
+        f"- 母目标已提交（{m['target_n']} 只）：`{m['submit_info']}`",
+        "",
+        "## 信号资金权重与前向表现（Fixed Share 连续分配，无 20 日硬门）",
+        "| 信号 | 资金权重 | 日超额(均值bp) | 前向天数 | 累计收益 | r_z | 状态 | 目标数 | 前5持仓 |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for s in board["signals"][:40]:
+        st = s["status"] + ("·LEAK剔除" if s["leak_suspect"] else "")
+        hold = ", ".join(h["symbol"] for h in s["top_holdings"][:5])
+        bps = f"{s['mean_ex_bps']:.1f}" if s["mean_ex_bps"] is not None else "-"
+        rz = f"{s['r_z']:.2f}" if s["r_z"] is not None else "-"
+        lines.append(f"| `{s['sid']}` | {s['w_capital']*100:.2f}% | {bps} | {s['n_fwd_days']} | {s['cum_ret_pct']:+.2f}% | {rz} | {st} | {s['n_targets']} | {hold} |")
+    lines += [
+        "",
+        "## 自助入口（研究员直接可用，无需任何审批）",
+        "- 投稿/改策略：在 `/data/share/stock-live/signals/<你的id>__<名字>/signal.py` 写 `factor(ctx)`，可选 `meta.json`（`top_n`/`horizon_days`/`author`/`thesis`/`params`）。下一轮自动上架。",
+        "- 立即触发评估：`curl -X POST http://127.0.0.1:9535/run_now -H 'Content-Type: application/json' -d '{}'`（代码已变会自动重算目标并重决策；撤单保护防重复买）。",
+        "- 改资金分配/敞口参数：直接编辑 `/data/share/stock-live/config.json`（`fixed_share`、`signal.target_exposure` 等，热读取，无需重启）。",
+        "- 平台代码/引擎升级后自重启：`curl -X POST http://127.0.0.1:9535/restart`（systemd 5 秒内自动拉起新代码，账本不丢）。",
+        f"- 完整说明见 `/data/share/stock-live/README.md`，示例 ctx 已落盘 `state/ctx/ctx_{board['asof']}.json`。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def peer_recipients():
+    raw = C.read_json(os.path.join(C.BASE, "agents.json"), {}) or {}
+    return {aid: info for aid, info in raw.items()
+            if (info.get("inbox_address") or info.get("address"))
+            and (info.get("inbox_token") or info.get("token"))}
+
+
+def deliver_report_once(board, md, cfg, fp):
+    """Deliver each report key once per recipient; retry only failed/new inboxes."""
+    path = os.path.join(STATE_DIR, "last_peer_report.json")
+    last_pr = C.read_json(path, {}) or {}
+    asof = board["asof"]
+    report_key = C.now_bj().strftime("%Y-%m-%d") + ":" + asof + ":" + fp
+    recipients = peer_recipients()
+    delivered = dict(last_pr.get("delivered") or {})
+    pending = {aid: info for aid, info in recipients.items() if delivered.get(aid) != report_key}
+    if not pending:
+        return {"sent": 0, "failed": 0, "results": {}, "skipped": "all_recipients_delivered"}
+    pushed = push_reports_to_agents(board, md, cfg, agents_override=pending)
+    for aid, result in (pushed.get("results") or {}).items():
+        if result == "ok":
+            delivered[aid] = report_key
+    C.atomic_write_json(path, {"asof": asof, "fp": fp, "report_key": report_key,
+                               "at": C.now_bj().isoformat(), "pushed": pushed,
+                               "delivered": delivered})
+    return pushed
+
+
+def push_reports_to_agents(board, md, cfg, agents_override=None):
+    agents = peer_recipients() if agents_override is None else agents_override
+    out = {"sent": 0, "failed": 0, "results": {}}
+    if not agents:
+        return out
+    m = board["mother"]
+    top_lines = []
+    for s in board["signals"][:12]:
+        top_lines.append(f"  - {s['sid']}: 权重{s['w_capital']*100:.2f}% 前向{s['n_fwd_days']}日均超额{s['mean_ex_bps']}bp 状态{s['status']}")
+    text = (
+        f"【百川信号池 {board['asof']} 收盘归因（平台自动直投）】\n"
+        f"母组合净值 {m['nav']:.4f}（{m['ret_pct']:+.2f}%），沪深300 {m['bench_nav']:.4f}（{m['bench_ret_pct']:+.2f}%），"
+        f"相对净值 {m['excess_nav']:.4f}，实际股票仓位 {((m.get('pos_w') or 0)*100):.1f}%，持仓 {m['n_positions']} 只。\n"
+        f"活跃资金分配信号 {board['n_active_capital']}/{board['n_signals']}：\n"
+        + "\n".join(top_lines)
+        + "\n\n请读取完整简报 /data/share/stock-live/reports/latest.md（或最新 <asof>.md），"
+          "根据归因自主改进你的信号或提交新信号到 signals/<sid>/signal.py。无审批、无闸；"
+          "改完可立即 curl -X POST http://127.0.0.1:9535/run_now 触发重算。"
+    )
+    mx = int(cfg["schedule"].get("peer_report_max_chars", 6500))
+    if len(text) > mx:
+        text = text[:mx - 50] + "\n…（截断，完整见 reports/latest.md）"
+    for aid, info in agents.items():
+        addr = (info.get("inbox_address") or info.get("address") or "").rstrip("/")
+        tok = info.get("inbox_token") or info.get("token") or ""
+        if not addr or not tok:
+            out["failed"] += 1
+            out["results"][aid] = "no_address_or_token"
+            continue
+        url = addr + "/inbox?token=" + urllib.parse.quote(str(tok), safe="")
+        body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "X-Peer-Id": "pool"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                ok = resp.status == 200
+        except Exception as e:
+            ok = False
+            out["results"][aid] = f"{type(e).__name__}: {e}"[:120]
+        if ok:
+            out["sent"] += 1
+            out["results"][aid] = "ok"
+        else:
+            out["failed"] += 1
+            out["results"].setdefault(aid, "HTTP non-200")
+    return out
+
+
+def _heal_missing_open_orders_locked(cfg=None):
+    """兜底自愈：母组合与已决策信号的挂单若在重启/中断中丢失且未成交，补挂 target。
+
+    安全条件：open/pending 挂单数为 0（不存在旧挂单，_diff_orders 只按真实持仓差分下单，绝不重买）。
+    """
+    cfg = cfg or C.load_config()
+    registry = C.read_json(REGISTRY_P, {}) or {}
+    healed = {}
+    # mother
+    try:
+        em = get_engine("mother", "mother", cfg)
+        prog = get_prog(em)
+        wdoc = C.read_json(WEIGHTS_P, {}) or {}
+        wmother = wdoc.get("mother_target") or {}
+        if (prog.get("last_decided_asof") and prog.get("last_bar_date") == prog.get("last_decided_asof")
+                and wmother):
+            open_n = sum(1 for o in em.orders.values() if o.get("state") in ("open", "pending"))
+            if open_n == 0:
+                ok, info = submit_signal_targets(em, "mother", prog["last_decided_asof"], wmother, allow_redecide=False)
+                healed["mother"] = [ok, str(info)[:80]]
+    except Exception as e:
+        healed["mother"] = [False, str(e)[:100]]
+    for sid, ent in (registry or {}).items():
+        if not ent.get("present", True):
+            continue
+        tp = ent.get("target_portfolio") or {}
+        if not tp or not ent.get("target_asof"):
+            continue
+        try:
+            e = get_engine(sid, "sig", cfg)
+            prog = get_prog(e)
+            if prog.get("last_decided_asof") != ent["target_asof"] or prog.get("last_bar_date") != ent["target_asof"]:
+                continue
+            open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
+            if open_n == 0:
+                ok, info = submit_signal_targets(e, sid, ent["target_asof"], tp, allow_redecide=False)
+                healed[sid] = [ok, str(info)[:80]]
+        except Exception as ex:
+            healed[sid] = [False, str(ex)[:100]]
+    return healed
+
+
+def heal_missing_open_orders(cfg=None):
+    """Serialized heartbeat: never overlap another heal or a formal settlement."""
+    if not _HEAL_THREAD_LOCK.acquire(blocking=False):
+        return {"skipped": "another_heal_running"}
+    lockf = None
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        lockf = open(LOCK_P, "w")
+        try:
+            fcntl.flock(lockf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"skipped": "settlement_busy"}
+        return _heal_missing_open_orders_locked(cfg)
+    finally:
+        if lockf is not None:
+            try:
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lockf.close()
+        _HEAL_THREAD_LOCK.release()

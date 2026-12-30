@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Isolated regression test for restart/idempotent-heartbeat/open-next execution.
+
+Uses a SQLite online backup of the mother ledger in a temporary directory.  It
+never opens a production ledger for writing and never feeds a synthetic bar to
+production.  Run with /usr/bin/python3 while the engine is stopped or running.
+"""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE / "src"))
+import common as C  # noqa: E402
+import core as K  # noqa: E402
+Engine = C.get_engine_cls()  # noqa: E402
+
+
+def backup_db(src, dst):
+    s = sqlite3.connect("file:" + str(src) + "?mode=ro", uri=True)
+    d = sqlite3.connect(str(dst))
+    with d:
+        s.backup(d)
+    d.close()
+    s.close()
+
+
+def scalar(db, sql):
+    return db.execute(sql).fetchone()[0]
+
+
+def main():
+    asof = json.load(open(BASE / "reports/latest.json", encoding="utf-8"))["asof"]
+    target = json.load(open(BASE / "state/weights.json", encoding="utf-8"))["mother_target"]
+    assert target, "test requires a non-empty current mother target"
+    with tempfile.TemporaryDirectory(prefix="stock-live-recovery-test-") as td:
+        backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledger.db")
+        (Path(td) / "config.json").write_text(json.dumps(C.engine_config_for("mother")), encoding="utf-8")
+        cfg = C.engine_config_for("mother")
+        e = Engine(td, cfg)
+        assert not e.bars, "Engine restart should begin with empty in-memory bars"
+        before_targets = scalar(e.db, "select count(*) from targets")
+        before_accepted = scalar(e.db, "select count(*) from events where type='TARGET_ACCEPTED'")
+        before_orders = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'")
+        before_cash = e.cash
+
+        ok1, info1 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
+        created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
+        assert ok1 and n1 > 0, (ok1, info1, n1)
+        assert scalar(e.db, "select count(*) from targets") == before_targets
+        assert scalar(e.db, "select count(*) from events where type='TARGET_ACCEPTED'") == before_accepted
+        assert e.cash == before_cash and not e.pos, "decision-close recovery must not create same-day fills"
+
+        ok2, info2 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        n2 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
+        assert ok2 and n2 == n1, (info1, n1, info2, n2)
+        assert scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") == before_orders + created1
+        assert scalar(e.db, "select count(*) from targets") == before_targets
+
+        # A second cold restart must retain exactly those orders and no duplicate target.
+        e.db.close()
+        e = Engine(td, cfg)
+        ok3, info3 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        n3 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
+        assert ok3 and n3 == n1, (info3, n1, n3)
+        assert scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") == before_orders + created1
+        assert scalar(e.db, "select count(*) from targets") == before_targets
+
+        # Synthetic next trading day, only in this temporary ledger.  Old orders
+        # may expire at the day boundary; target reconciliation must recreate and
+        # fill the remaining delta at the synthetic open.
+        bars = []
+        for sym in sorted(target):
+            b = e.bars.get(sym)
+            assert b and b.get("close"), f"missing restored close mark for {sym}"
+            px = float(b["close"])
+            bars.append({"symbol": sym, "ts": "2099-01-04T09:30:00", "open": px,
+                         "high": px, "low": px, "close": px, "volume": 100000000.0,
+                         "prev_close": px})
+        result = e.feed_bars(bars)
+        assert result["fills"] > 0 and len(e.pos) > 0, result
+        assert e.cash < before_cash
+        print(json.dumps({"ok": True, "asof": asof, "target_n": len(target),
+                          "restart_open_orders": n1, "repeat_1": info2, "repeat_2": info3,
+                          "duplicate_targets": 0, "duplicate_orders_on_repeats": 0,
+                          "synthetic_next_open_fills": result["fills"],
+                          "synthetic_positions": len(e.pos), "production_ledger_written": False},
+                         ensure_ascii=False, indent=2))
+        e.db.close()
+
+
+if __name__ == "__main__":
+    main()

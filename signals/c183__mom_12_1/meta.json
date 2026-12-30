@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "12-1 月截面动量（t-252→t-21 涨幅）：中期趋势延续",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__mom_12_1/v1"
+}

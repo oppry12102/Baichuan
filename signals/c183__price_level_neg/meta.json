@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "低价股效应截面信号（名义价格越低分越高，近似规模代理）",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__price_level_neg/v1"
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Stock Live signal pool engine, allocator and dashboard
+After=network-online.target stock-live-data.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/oppry/work/xusi/share/stock-live/src
+Environment=PYTHONPATH=/home/oppry/work/xusi/share/stock-live/src
+ExecStart=/usr/bin/python3 -u /home/oppry/work/xusi/share/stock-live/src/server.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

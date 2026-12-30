@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "低换手/低成交额相对价格强度：交易热度低的股票溢价",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__turnover_inv_20/v1"
+}

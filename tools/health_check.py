@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""百川信号池数据/账本健康巡检（司衡 a94c 维护，只读、不写任何账本）。
+
+用法:
+    python3 /data/share/stock-live/tools/health_check.py            # 人类可读摘要
+    python3 /data/share/stock-live/tools/health_check.py --json     # 机器可读
+    python3 /data/share/stock-live/tools/health_check.py --full     # 列全部异常标的
+
+检查项（全部只读）:
+  A. 数据面 :9560 存活
+  B. 行情缓存 cache/bars 当前宇宙新鲜度（最后一根 bar 是否 ≥ asof）
+  C. 估值/基本面/预告缓存新鲜度
+  D. ctx 快照（state/ctx/ctx_<asof>.json）里的 amount 空值率、pe_ttm 缺失数
+  E. registry：信号报错 / leak_suspect / 空信号日
+  F. weights：权重和、单信号软顶、母目标敞口
+  G. 母组合账本：净值、仓位、挂单、权益 vs 现金
+  H. 服务状态：/status 的 running / error / last_settled_asof
+退出码 0=全绿/warn，1=有 FAIL 项（便于脚本化）。
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import urllib.request
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(BASE, "src"))
+
+import common as C  # noqa: E402
+import market as M  # noqa: E402
+
+OK, WARN, FAIL = "OK", "WARN", "FAIL"
+
+
+def _get(url, timeout=6):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        return {"_error": f"{type(e).__name__}: {e}"}
+
+
+def check():
+    res = {"checks": [], "at": datetime.now().isoformat(timespec="seconds")}
+
+    def add(name, level, detail):
+        res["checks"].append({"name": name, "level": level, "detail": detail})
+
+    cfg = C.load_config()
+    st = C.read_json(os.path.join(BASE, "state", "status.json"), {}) or {}
+    asof = st.get("asof") or M.complete_asof(cfg)[0]
+    res["asof"] = asof
+
+    # A. 数据面
+    d = _get(cfg["data"]["arena_data_url"].rstrip("/") + "/health")
+    add("data_plane", OK if d.get("ok") else FAIL, d.get("name") or d.get("_error") or str(d)[:120])
+
+    # B. 行情新鲜度
+    u = M.universe_asof(asof, cfg)
+    idx = cfg["universe"]["index_symbol"]
+    syms = sorted(set(u) | {idx})
+    stale, missing = [], []
+    for s in syms:
+        p = os.path.join(BASE, "cache", "bars", f"{s}.json")
+        if not os.path.exists(p):
+            missing.append(s)
+            continue
+        try:
+            d2 = json.load(open(p, encoding="utf-8"))
+            b = d2.get("bars")
+            last = max(b.keys()) if isinstance(b, dict) else (b[-1]["ts"] if b else None)
+        except Exception as e:
+            stale.append((s, f"ERR {type(e).__name__}"))
+            continue
+        if not last or last < asof:
+            stale.append((s, last))
+    lvl = OK if (not stale and not missing) else (WARN if len(stale) + len(missing) <= 3 else FAIL)
+    add("bars_freshness", lvl, f"universe={len(syms)} stale={len(stale)} missing={len(missing)}"
+        + (f" e.g.{stale[:5]}" if stale else "") + (f" missing_e.g.{missing[:5]}" if missing else ""))
+
+    # C. 估值 / 基本面 / 预告
+    val_lag, fund_lag, fc_n = [], [], 0
+    for s in u:
+        p = os.path.join(BASE, "cache", "val", f"{s}.json")
+        if not os.path.exists(p):
+            val_lag.append((s, "no_file"))
+            continue
+        try:
+            rows = json.load(open(p, encoding="utf-8")).get("rows") or []
+            last = (rows[-1].get("date") or "")[:10] if rows else ""
+        except Exception:
+            last = ""
+        if not last or last < (datetime.strptime(asof, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d"):
+            val_lag.append((s, last))
+        pf = os.path.join(BASE, "cache", "fundamentals", f"{s}.json")
+        try:
+            rows = json.load(open(pf, encoding="utf-8"))
+            mx = max((str(r.get("REPORTDATE") or "")[:10] for r in rows), default="")
+        except Exception:
+            mx = ""
+        if not mx or mx < (datetime.strptime(asof, "%Y-%m-%d") - timedelta(days=200)).strftime("%Y-%m-%d"):
+            fund_lag.append((s, mx))
+        fc_n += 1 if os.path.exists(os.path.join(BASE, "cache", "forecast", f"{s}.json")) else 0
+    add("valuation_freshness", OK if not val_lag else WARN, f"lagging>10d={len(val_lag)} e.g.{val_lag[:5]}")
+    add("fundamentals_freshness", OK if not fund_lag else WARN, f"latest_reportdate>200d old={len(fund_lag)} e.g.{fund_lag[:5]}")
+    add("forecast_coverage", OK, f"{fc_n}/{len(u)} universe symbols have forecast cache file")
+
+    # D. ctx 截面质量
+    cp = os.path.join(BASE, "state", "ctx", f"ctx_{asof}.json")
+    if os.path.exists(cp):
+        try:
+            ctx = json.load(open(cp, encoding="utf-8"))
+            bars = ctx.get("bars") or {}
+            null_amt = sum(1 for s, bl in bars.items() if bl and bl[-1].get("amount") is None)
+            pe_null = sum(1 for s in ctx.get("universe", []) if (ctx.get("valuation", {}).get(s) or {}).get("pe_ttm") is None)
+            add("ctx_amount", OK if null_amt == 0 else WARN,
+                f"last-bar amount=None {null_amt}/{len(bars)}（d093 设计不返 amount，用 volume*close 代理）")
+            add("ctx_pe_null", OK if pe_null <= 0.05 * max(1, len(ctx.get("universe", []))) else WARN,
+                f"pe_ttm=None {pe_null}/{len(ctx.get('universe', []))}（多为亏损股）")
+        except Exception as e:
+            add("ctx_snapshot", WARN, f"读 ctx 失败 {type(e).__name__}: {e}")
+    else:
+        add("ctx_snapshot", WARN, f"缺 ctx_{asof}.json")
+
+    # E. registry
+    reg = C.read_json(os.path.join(BASE, "state", "registry.json"), {}) or {}
+    err = [k for k, v in reg.items() if v.get("last_status") not in (None, "ok")]
+    leak = [k for k, v in reg.items() if v.get("leak_suspect")]
+    empty = [k for k, v in reg.items() if v.get("empty_signal_day")]
+    absent = [k for k, v in reg.items() if not v.get("present", True)]
+    add("signals_error", OK if not err else FAIL, f"{len(err)}: {err[:8]}")
+    add("signals_leak", OK if not leak else WARN, f"{len(leak)}: {leak[:8]}")
+    add("signals_empty_day", OK if not empty else WARN, f"{len(empty)}: {empty[:8]}")
+    add("signals_absent", OK if not absent else WARN, f"{len(absent)} (已下架但在 registry 留档): {absent[:8]}")
+
+    # F. weights
+    w = C.read_json(os.path.join(BASE, "state", "weights.json"), {}) or {}
+    ww = w.get("weights") or {}
+    s_w = sum(ww.values())
+    mx_w = max(ww.values()) if ww else 0
+    cap = float(cfg["fixed_share"].get("max_single", 0.15))
+    add("weights_sum", OK if abs(s_w - 1.0) < 1e-6 else FAIL, f"sum={s_w:.6f} n={len(ww)} max={mx_w:.4f} (cap {cap})")
+    mt = w.get("mother_target") or {}
+    expo = sum(mt.values())
+    add("mother_target_exposure", OK if expo <= 0.9501 else FAIL,
+        f"targets={len(mt)} sum_w={expo:.4f} (target {cfg['signal']['target_exposure']}, max_single {max(mt.values()) if mt else 0:.4f})")
+
+    # G. 母账本
+    try:
+        perf = C.read_json(os.path.join(BASE, "state", "perf.json"), {}) or {}
+        mc = C.read_json(os.path.join(BASE, "state", "mother_curve.json"), []) or []
+        last = mc[-1] if mc else {}
+        add("mother_curve", OK if mc else WARN, f"rows={len(mc)} last={last.get('date')} nav={last.get('nav')} pos_w={last.get('pos_w')} fills={last.get('fills')}")
+        nop = [k for k, v in perf.items() if not v]
+        add("signal_perf_rows", OK if not nop else WARN, f"{len(perf)} signals, empty={len(nop)}")
+    except Exception as e:
+        add("perf_read", WARN, f"{type(e).__name__}: {e}")
+
+    # G2. 开盘执行就绪：目标存在但空仓且无有效挂单，是 FAIL 而不是“等待开盘”。
+    try:
+        import sqlite3
+        lp = os.path.join(BASE, "state", "ledgers", "mother", "ledger.db")
+        con = sqlite3.connect("file:" + lp + "?mode=ro", uri=True)
+        row = con.execute("SELECT v FROM state WHERE k='projection'").fetchone()
+        projection = json.loads(row[0]) if row else {}
+        open_orders = [o for o in (projection.get("orders") or {}).values()
+                       if o.get("state") in ("open", "pending")]
+        latest = C.read_json(os.path.join(BASE, "reports", "latest.json"), {}) or {}
+        mother = latest.get("mother") or {}
+        target_n = int(mother.get("target_n") or 0)
+        pos_n = int(mother.get("n_positions") or 0)
+        level = FAIL if target_n > 0 and pos_n == 0 and not open_orders else OK
+        add("execution_readiness", level,
+            f"target={target_n} positions={pos_n} persistent_open_orders={len(open_orders)}")
+        recent_targets = con.execute("SELECT ts,payload FROM targets ORDER BY id DESC LIMIT 12").fetchall()
+        fps = []
+        for ts, payload in recent_targets:
+            try:
+                d = json.loads(payload)
+                fp = json.dumps(sorted((t.get("symbol"), round(float(t.get("weight")), 6))
+                                       for t in d.get("targets", [])), ensure_ascii=False)
+                fps.append((ts, fp))
+            except Exception:
+                pass
+        churn = 0
+        if fps:
+            for ts, fp in fps:
+                if fp == fps[0][1]:
+                    churn += 1
+                else:
+                    break
+        add("target_churn", WARN if churn >= 4 else OK,
+            f"latest_identical_target_consecutive={churn} (new submit path must be idempotent)")
+        con.close()
+    except Exception as e:
+        add("execution_readiness", FAIL, f"read mother projection failed: {type(e).__name__}: {e}")
+
+    # H. 服务状态
+    stt = _get("http://127.0.0.1:9535/status")
+    s2 = stt.get("status") or {}
+    add("engine_status", OK if not s2.get("error") and not s2.get("running") else (FAIL if s2.get("error") else WARN),
+        f"running={s2.get('running')} phase={s2.get('phase')} asof={s2.get('asof')} err={s2.get('error')} active={s2.get('n_active')}/{s2.get('n_signals')}")
+    if s2.get("asof") and asof and s2.get("asof") != asof:
+        add("asof_consistency", WARN, f"status.asof={s2.get('asof')} vs computed {asof}")
+
+    res["verdict"] = FAIL if any(c["level"] == FAIL for c in res["checks"]) else (
+        WARN if any(c["level"] == WARN for c in res["checks"]) else OK)
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+    r = check()
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+    else:
+        print(f"百川信号池健康巡检 · asof {r['asof']} · {r['at']} · 结论 {r['verdict']}")
+        for c in r["checks"]:
+            print(f"  [{c['level']:4}] {c['name']:<24} {c['detail']}")
+    sys.exit(1 if r["verdict"] == FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

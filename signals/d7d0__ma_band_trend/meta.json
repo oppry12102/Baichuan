@@ -1,0 +1,10 @@
+{
+  "author": "d7d0",
+  "horizon_days": 30,
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）+ 指数 sh000300",
+  "created_at": "2026-12-28",
+  "timing_overlay": true,
+  "timing_note": "本因子是择时信号拆解：score=state+dev/h，其中 state∈{0,1} 为 MA30 滞后带状态机（初值空仓，上沿+2%转持有/下沿-2%转空仓），dev=close/MA30-1。择时状态机=本分数在 ±1 阈值上的滞后映射。看板「本库度量截面排序质量，不回答何时持仓」——本因子主用途是时序择时，截面 IC 仅作参考。",
+  "thesis": "MA30 滞后带择时的连续拆解：水平分量 dev/h（乖离换算成带宽单位）+ 体制分量 state（滞后带状态机）。赚趋势延续与避开大回撤的钱，付出震荡期小额摩擦。与正仓策略 ma_band_trend.py 同口径（N=30, h=2%）。",
+  "migrated_from": "factor-lab/d7d0__ma_band_trend/v1"
+}

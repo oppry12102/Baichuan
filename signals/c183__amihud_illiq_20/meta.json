@@ -1,0 +1,8 @@
+{
+  "horizon_days": 20,
+  "thesis": "Amihud 非流动性溢价：单位成交额引起的价格冲击越大预期收益越高",
+  "author": "c183",
+  "created_at": "2026-12-28",
+  "universe_rule": "点时 top200 月度快照（data.universe_asof）",
+  "migrated_from": "factor-lab/c183__amihud_illiq_20/v1"
+}

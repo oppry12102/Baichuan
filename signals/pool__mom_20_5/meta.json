@@ -1,0 +1,7 @@
+{
+  "author": "pool",
+  "name": "mom_20_5",
+  "top_n": 20,
+  "horizon_days": 5,
+  "thesis": "简单量价基线信号（平台初始种子）"
+}
