@@ -72,7 +72,10 @@ A1–A12 关键输出（`/tmp/intraday_test_output.json`）：
 | A11 端到端 `intraday_run_once` | 分两批（10:00 前 6 根 / 15:00 全部）：批 1 `fed_ts=6`、72 笔分钟级成交；批 2 `fed_ts=42` 补齐到 48 个不同分钟 ts、`done=true`、`intraday_done_date`/`intraday_last_ts=15:00:00`；重复调用 `skipped_done`，无新事件 |
 | A12 半日盘中 | 有 `intraday_date` 无 done → 只补 15:00 收盘 bar，`DAY_SNAPSHOT` 1 次，`exec_path="intraday_partial_close"` |
 
-**真实数据烟测（非生产账本）**：2026-12-30 全宇宙 189 只目标标的分钟线抓取 **12.1 秒**、189/189 成功、每只 48 根；`validate_against_daily` 189 只 **0 不一致**（分钟末 close/开/高低/成交量与 d093 日线逐项一致）。拷贝母账本到 /tmp 的 `intraday_run_once` 真实分钟烟测：48 个分钟 ts 全部喂入、96 笔成交、`DAY_SNAPSHOT` 1 次、`done=true`、耗时 30s（含抓数）。
+**真实数据烟测（非生产账本，2026-12-30 真实分钟线）**：
+- 全宇宙 189 只目标标的分钟线抓取 **10–12 秒**、189/189 成功、每只 48 根；`validate_against_daily` 189 只 **0 不一致**（分钟末 close/开/高低/成交量与 d093 日线逐项一致）。
+- 拷贝母账本到 /tmp 的 `intraday_run_once` 真实分钟烟测：48 个分钟 ts 全部喂入、96 笔成交、`DAY_SNAPSHOT` 1 次、`done=true`、耗时 30s（含抓数）。
+- **全栈 39 账本（母 + 38 信号子账户）冷启动首 tick**（拷贝全部 `state/ledgers` 到 /tmp，从 09:35 起到 10:00 共 6 个槽位 catch-up）：**30.5 秒**、`bars_fed=228`、成交 1573 笔、0 error；**预热后每新增一个 5 分钟槽位：3.95 秒**（38 账本各 1 槽）。加上每槽一次分钟抓取（~10s，槽位内缓存不重抓），每 5 分钟槽位总耗时 ~14s < poll 20s，余量充足。
 （测试后已删除 `cache/minute/2026-12-30/` 的烟测缓存，避免误当新日数据。）
 
 ## 5. 线上配置与部署（已生效）
