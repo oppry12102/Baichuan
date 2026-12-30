@@ -19,7 +19,9 @@ v3 的观察：公告标题里有一大类是同一模板的反复复述——�
   - 首次披露判定阈值 40/60/120/250/400 都稳（IC 3.5~3.6%）；窗口 60/80/120 稳；
   - 与市值相关性弱（非小盘幻觉，同 v1/v2）。
 
-点时纪律：公告/事件只用 date < asof；窗口按指数交易日历换算。
+点时纪律：公告/事件只用 date < asof；窗口按完整指数交易日历换算。
+2026-12-31 修复：不再用仅 320 根的 ctx bars 推断模板历史年龄；完整日期缓存严格截到 asof，
+避免截断前公告全被映射到索引 0 而漏计首发；周末公告按原始 date<asof 可见，age=0。
 数据：/data/share/d624/ann/<sym>.json（标题+日期）、/data/share/d624/ev/<sym>.json（事件）。
 """
 import bisect
@@ -77,6 +79,39 @@ ANN_DIR = _resolve("ann")
 EV_DIR = _resolve("ev")
 
 _c = {}
+_CAL_DATES = None
+
+
+def _calendar(ctx):
+    """完整、只读的交易日日期序列。
+
+    ctx 的 bars 只有 320 根，不能直接用来判断「250 交易日前是否披露过」：
+    截断前的公告若 bisect 到索引 0，会把真实年龄错误压短。这里只读取平台
+    本地指数缓存的日期键（不读价格），并严格截到 asof；历史交易日不可变。
+    """
+    global _CAL_DATES
+    if _CAL_DATES is None:
+        cands = []
+        slh = os.environ.get("STOCK_LIVE_HOME") or ""
+        if slh:
+            cands.append(os.path.join(slh, "cache", "bars", INDEX_SYM + ".json"))
+        share = (ctx or {}).get("share_dir") or ""
+        if share:
+            cands.append(os.path.join(share, "stock-live", "cache", "bars", INDEX_SYM + ".json"))
+        # 容器与宿主机两条共享盘路径；由公告目录反推共享盘根。
+        for root in ("/data/share", "/home/oppry/work/xusi/share"):
+            cands.append(os.path.join(root, "stock-live", "cache", "bars", INDEX_SYM + ".json"))
+        path = next((p for p in cands if os.path.isfile(p)), None)
+        if path is None:
+            raise RuntimeError("完整交易日历不可用；拒绝用 320 日截断日历计算首发年龄: " + " | ".join(cands))
+        raw = json.load(open(path))
+        bars = raw.get("bars", raw) if isinstance(raw, dict) else raw
+        if isinstance(bars, dict):
+            dates = sorted(str(d)[:10] for d in bars)
+        else:
+            dates = sorted(str(b.get("ts") or b.get("date") or "")[:10] for b in bars)
+        _CAL_DATES = [d for d in dates if len(d) == 10]
+    return _CAL_DATES
 
 
 def _ann(sym):
@@ -104,17 +139,24 @@ def _events(sym):
 
 def factor(ctx):
     asof = (ctx.get("asof") or "")[:10]
-    idx = [b["ts"][:10] for b in (ctx.get("bars") or {}).get(INDEX_SYM, [])
-           if (b.get("ts") or "")[:10] <= asof]
-    if len(idx) < max(W_NEW, W_EV) + 2 or not idx or idx[-1] != asof:
+    visible = [b["ts"][:10] for b in (ctx.get("bars") or {}).get(INDEX_SYM, [])
+               if (b.get("ts") or "")[:10] <= asof]
+    if not visible or visible[-1] != asof:
         return {}
+    cal = _calendar(ctx)
+    g = bisect.bisect_right(cal, asof) - 1
+    if g < max(W_NEW, W_EV) + 2 or cal[g] != asof:
+        return {}
+    idx = cal[:g + 1]
     pos = {d: i for i, d in enumerate(idx)}
-    g = pos[asof]
     out = {}
     for s in (ctx.get("universe") or []):
         # 每个公告 -> 交易日索引 g；按日期升序排
         recs = []
         for d, k in _ann(s):
+            # 原始披露日必须先于决策日；周末公告在下一交易日收盘已可见。
+            if d >= asof:
+                continue
             j = pos.get(d)
             if j is None:
                 j = bisect.bisect_left(idx, d)
@@ -125,7 +167,8 @@ def factor(ctx):
         decay = 0.0
         for j, k in recs:
             p = last.get(k)
-            if j < g and (p is None or j - p > THR_NEW):
+            # 截断前的旧公告仍更新 last；j==g 可表示已可见的周末公告，允许计入。
+            if j <= g and (p is None or j - p > THR_NEW):
                 # 回看 250 交易日内该模板没出现过 = 首次披露
                 if j >= g - W_NEW:
                     n_new += 1
@@ -147,6 +190,7 @@ def factor(ctx):
             if j is None:
                 j = bisect.bisect_left(idx, d)
             age = g - j
+            # j==g 且 d<asof 是已可见的周末事件，age=0 合法；当日事件已在上面排除。
             if not (0 <= age < W_EV):
                 continue
             key = (j, t)
