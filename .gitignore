@@ -23,6 +23,8 @@ data_plane/cache/
 
 # ops runtime scratch, logs, backups and dynamic notes
 ops/
+reports/
+web/board.json
 
 # local signal scratch state & drafts (official signals ARE tracked)
 signals/_drafts/
