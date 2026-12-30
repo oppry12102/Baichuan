@@ -3,7 +3,7 @@ STATUS: DONE
 # 百川「盘中实时执行」实施报告（司衡 a94c · 2026-12-31 00:10 北京）
 
 > 对应方案：`docs/EXECUTION_INTRADAY_PLAN.md`（admin 拟，原文已随本次提交入库）
-> 提交：`10d75b2 feat(exec): 盘中实时执行 — 交易日逐分钟喂官方 Engine 撮合`（已 push origin/main）
+> 提交：`10d75b2 feat(exec)` + `182972c docs(exec)`（本报告，均 push origin/main）
 > 回滚：`config.json` 里 `execution.mode` 改回 `"daily_replay"`（热读，无需重启）
 
 ## 1. 一句话结果
@@ -99,14 +99,14 @@ A1–A12 关键输出（`/tmp/intraday_test_output.json`）：
   - `sqlite3 state/ledgers/mother/ledger.db "select ts,type,payload from events where type in ('ORDER_FILLED','ORDER_PART') order by id desc limit 5"` → `payload.ts` 应为 `2026-12-31T09:35:00` 等分钟时刻、`events.ts` 为相应盘中墙钟；
   - `state/intraday_status.json`、`/status` 的 `intraday`；`reports/2026-12-31.md` 出现后 `mother_curve` 最新行 `exec_path="intraday"`；
   - 若 12-31 走 fallback：`mother_curve` 行标 `exec_path="daily_replay_fallback"`，`status.last_reason=eod_auto`。
-- **C 交付物**：本文件（首行 `STATUS: DONE`）+ commit `10d75b2` 已 push origin/main。
+- **C 交付物**：本文件（首行 `STATUS: DONE`）+ commit `10d75b2`（代码）与 `182972c`（本报告）已 push origin/main。
 - **D 交给 admin 审核**：可读本文件、`git show 10d75b2`、重跑 `tools/test_intraday_execution.py`、抽查生产账本/状态文件。
 
 ## 8. 给审核者的一分钟核对清单
 
 ```bash
 cd /home/oppry/work/xusi/share/stock-live
-git log --oneline -1                       # 10d75b2
+git log --oneline -2                       # 182972c docs / 10d75b2 feat
 cat config.json | grep -A3 execution       # mode intraday
 curl -s http://127.0.0.1:9535/status | python3 -m json.tool | grep -A6 intraday
 python3 tools/test_intraday_execution.py   # 全绿
