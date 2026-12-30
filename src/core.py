@@ -1179,12 +1179,19 @@ def _recent_trade_dates(date, n=8):
     return ds[-n:]
 
 
+_DAY_ACT_CACHE = {}
+
+
 def _day_actions_for(syms, date, cfg):
     """取当日公司行动（含 D 日除权的标的），供挂到第一根分钟 bar。
 
     窗口必须从 history_start 起：get_actions_map 会把合并表截断到 [start, end] 落盘，
     传窄窗口会删掉历史事件表。allow_net=True 走每日一次增量刷新（今日已刷过则不再拉网）。
+    进程内按 (date) 记忆：39 个账本共享同一份当日事件（只在首 tick 算一次）。
     """
+    ck = date
+    if ck in _DAY_ACT_CACHE:
+        return _DAY_ACT_CACHE[ck]
     hstart = cfg["data"]["history_start"]
     raw_map = M.ensure_bars(sorted(syms), (datetime.strptime(date, "%Y-%m-%d")
                                            - timedelta(days=20)).strftime("%Y-%m-%d"),
@@ -1197,8 +1204,10 @@ def _day_actions_for(syms, date, cfg):
             break
         except Exception:
             acts = {}
-    return {str(s).lower(): a.get(date) for s, a in acts.items()
-            if isinstance(a, dict) and isinstance(a.get(date), dict)}
+    out = {str(s).lower(): a.get(date) for s, a in acts.items()
+           if isinstance(a, dict) and isinstance(a.get(date), dict)}
+    _DAY_ACT_CACHE[ck] = out
+    return out
 
 
 def _minutes_to_engine_bars(sym, mbar, date, first_of_day, action=None, prev_close=None):
