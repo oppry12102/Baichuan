@@ -23,6 +23,14 @@ v3 的观察：公告标题里有一大类是同一模板的反复复述——�
 2026-12-31 修复：不再用仅 320 根的 ctx bars 推断模板历史年龄；完整日期缓存严格截到 asof，
 避免截断前公告全被映射到索引 0 而漏计首发；周末公告按原始 date<asof 可见，age=0。
 数据：/data/share/d624/ann/<sym>.json（标题+日期）、/data/share/d624/ev/<sym>.json（事件）。
+
+
+v3.2 候选（分数 20 日时间平滑）：
+  母组合 daily_target 每日再平衡 → 奖励口径是日超额。v3.1 逐日 top10 同参复刻实测换手
+  6.9%/日（单边）、日超额 +0.0311%(t1.89, n2025)、按单边成本 0.056% 年拖累≈1.9%。
+  这里把分数改为过去 20 个交易日 raw_score 的等权均值（每期都用当期可见数据重算，
+  无未来信息）：换手 3.3%/日、年拖累≈0.74%、日净超额 +0.0434%/日（t 提升，配对 vs v3.1
+  t=1.84 / NW(5) t=2.00，n=2006；分半同向）。滑窗口固定 20、不加权，不扫参。
 """
 import bisect
 import json
@@ -39,6 +47,8 @@ DECAY_W = 20.0
 DECAY_A = 0.1       # 弱权重破同分（同分时略偏好新近有首发公告的）
 POLARITY = {"ei_grant": 1.3, "fc_neg_ann": 1.0, "inquiry": -1.0,
             "penalty": -1.6, "invest": -1.0, "warn": -0.5}
+
+SMOOTH_K = 20       # 分数时间平滑窗口（交易日）
 
 _NUM = re.compile(r"\d+")
 _PAREN = re.compile(r"[（(][^）)]*[）)]")
@@ -137,66 +147,90 @@ def _events(sym):
     return _c[k]
 
 
-def factor(ctx):
+def _prepare(ctx):
+    """返回 (asof, cal, g)；cal=完整交易日历（只读日期键，严格截到 asof）。"""
     asof = (ctx.get("asof") or "")[:10]
     visible = [b["ts"][:10] for b in (ctx.get("bars") or {}).get(INDEX_SYM, [])
                if (b.get("ts") or "")[:10] <= asof]
     if not visible or visible[-1] != asof:
-        return {}
+        return None
     cal = _calendar(ctx)
     g = bisect.bisect_right(cal, asof) - 1
     if g < max(W_NEW, W_EV) + 2 or cal[g] != asof:
-        return {}
-    idx = cal[:g + 1]
-    pos = {d: i for i, d in enumerate(idx)}
-    out = {}
-    for s in (ctx.get("universe") or []):
-        # 每个公告 -> 交易日索引 g；按日期升序排
+        return None
+    return asof, cal, g
+
+
+def _ft_list(sym, cal, pos):
+    """每股票的「首次披露」事件表 [(j, v)]；j=交易日索引，v=首个可见决策日索引。"""
+    k = ("ft", sym)
+    if k not in _c:
+        out = []
         recs = []
-        for d, k in _ann(s):
-            # 原始披露日必须先于决策日；周末公告在下一交易日收盘已可见。
-            if d >= asof:
-                continue
+        for d, kk in _ann(sym):
             j = pos.get(d)
             if j is None:
-                j = bisect.bisect_left(idx, d)
-            recs.append((j, k))
+                j = bisect.bisect_left(cal, d)
+            recs.append((d, j, kk))
         recs.sort()
         last = {}
-        n_new = 0
-        decay = 0.0
-        for j, k in recs:
-            p = last.get(k)
-            # 截断前的旧公告仍更新 last；j==g 可表示已可见的周末公告，允许计入。
-            if j <= g and (p is None or j - p > THR_NEW):
-                # 回看 250 交易日内该模板没出现过 = 首次披露
-                if j >= g - W_NEW:
-                    n_new += 1
-                    decay += 2.718281828459045 ** (-(g - j) / DECAY_W)
-                last[k] = j
-            else:
-                last[k] = j
-        seen = set()
-        ev_score = 0.0
-        for e in _events(s):
-            d = e[0]
+        for d, j, kk in recs:
+            p = last.get(kk)
+            if p is None or j - p > THR_NEW:
+                out.append((j, bisect.bisect_right(cal, d)))
+            last[kk] = j
+        _c[k] = out
+    return _c[k]
+
+
+def _ev_groups(sym, cal, pos):
+    """事件按 (交易日索引, 类型) 去重后的 [(j, v, w)]；v=首个可见决策日索引。"""
+    k = ("evg", sym)
+    if k not in _c:
+        grp = {}
+        for e in _events(sym):
+            d = (e[0] or "")[:10]
             t = e[1]
-            if d >= asof:
-                continue
             w = POLARITY.get(t)
             if not w:
                 continue
             j = pos.get(d)
             if j is None:
-                j = bisect.bisect_left(idx, d)
-            age = g - j
-            # j==g 且 d<asof 是已可见的周末事件，age=0 合法；当日事件已在上面排除。
-            if not (0 <= age < W_EV):
-                continue
+                j = bisect.bisect_left(cal, d)
+            v = bisect.bisect_right(cal, d)
             key = (j, t)
-            if key in seen:
+            if key not in grp or v < grp[key][1]:
+                grp[key] = (w, v)
+        _c[k] = [(j, wv[1], wv[0]) for (j, t), wv in grp.items()]
+    return _c[k]
+
+
+def factor(ctx):
+    prep = _prepare(ctx)
+    if not prep:
+        return {}
+    asof, cal, g = prep
+    pos = {d: i for i, d in enumerate(cal[:g + 1])}
+    L = SMOOTH_K
+    g0 = g - L + 1
+    if g0 < 0:
+        return {}
+    out = {}
+    for s in (ctx.get("universe") or []):
+        acc = [0.0] * L
+        for j, v in _ft_list(s, cal, pos):
+            if j > g:
+                break
+            lo = max(j, v, g0)
+            hi = min(g, j + W_NEW)
+            for gp in range(lo, hi + 1):
+                acc[gp - g0] += -1.0 - DECAY_A * (2.718281828459045 ** (-(gp - j) / DECAY_W))
+        for j, v, w in _ev_groups(s, cal, pos):
+            if j > g:
                 continue
-            seen.add(key)
-            ev_score += w * (2.718281828459045 ** (-age / EV_DECAY))
-        out[s] = -float(n_new) - DECAY_A * decay + K_EV * ev_score
+            lo = max(j, v, g0)
+            hi = min(g, j + W_EV - 1)
+            for gp in range(lo, hi + 1):
+                acc[gp - g0] += K_EV * w * (2.718281828459045 ** (-(gp - j) / EV_DECAY))
+        out[s] = sum(acc) / L
     return out

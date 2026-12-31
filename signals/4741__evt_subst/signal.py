@@ -28,6 +28,14 @@ v2.1 +0.770%(t2.03)；官方250d preview：旧 +17.20%/Sharpe0.32，v2.1 +22.27%
 
 点时纪律：公告/事件只用 date < asof；窗口按指数交易日历换算。
 数据：/data/share/d624/ann/<sym>.json（标题+日期）、/data/share/d624/ev/<sym>.json（事件）。
+
+
+v2.3 候选（分数 20 日时间平滑）：
+  母组合 daily_target 每日再平衡 → 奖励口径是日超额。v2.2 逐日 top10 同参复刻实测：
+  日毛超额 +0.0311%(t1.88, n2025)、换手 6.9%/日、双边成本后净 +0.0198%/日。
+  把分数改为过去 20 个交易日 raw_score 的等权均值（每期用当期可见数据重算，无未来信息）：
+  毛 +0.0436%(t2.63)、换手 3.4%/日、净 +0.0377%/日，配对净差 t=1.54。
+  k 预先固定 20，不扫参。raw_score 与 v2.2 逐字同口径（同一份实现，仅 asof 换为历史日）。
 """
 import bisect
 import json
@@ -62,6 +70,7 @@ def _resolve(kind):
 ANN_DIR = _resolve("ann")
 EV_DIR = _resolve("ev")
 INDEX_SYM = "sh000300"
+SMOOTH_K = 20     # 分数时间平滑窗口（交易日）
 W_SUB = 80        # 实质公告窗口
 W_ALL = 60        # 全部公告窗口（弱权重去同分）
 A_ALL = 0.15      # 全公告弱权重
@@ -95,6 +104,47 @@ def _events(sym):
             _c[k] = []
     return _c[k]
 
+def _raw(s, idx, pos, g):
+    """v2.2 逐字同口径的单日 raw 分数；g=idx 中的交易日索引。"""
+    asof = idx[g]
+    n_sub = 0
+    n_all = 0
+    for d, is_sub in _ann(s):
+        if not (d < asof):
+            continue
+        j = pos.get(d)
+        if j is None:
+            j = bisect.bisect_left(idx, d)
+        if j > g:
+            continue
+        if j >= g - W_ALL:
+            n_all += 1
+        if j >= g - W_SUB and is_sub:
+            n_sub += 1
+    seen = set()
+    ev_score = 0.0
+    for e in _events(s):
+        d = e[0]
+        t = e[1]
+        if d >= asof:
+            continue
+        w = POLARITY.get(t)
+        if not w:
+            continue
+        j = pos.get(d)
+        if j is None:
+            j = bisect.bisect_left(idx, d)
+        age = g - j
+        if not (0 <= age < W_EV):
+            continue
+        key = (j, t)
+        if key in seen:
+            continue
+        seen.add(key)
+        ev_score += w * (2.718281828459045 ** (-age / EV_DECAY))
+    return -float(n_sub) - A_ALL * float(n_all) + K_EV * ev_score
+
+
 def factor(ctx):
     asof = (ctx.get("asof") or "")[:10]
     idx = [b["ts"][:10] for b in (ctx.get("bars") or {}).get(INDEX_SYM, [])
@@ -102,44 +152,14 @@ def factor(ctx):
     if len(idx) < max(W_SUB, W_ALL, W_EV) + 2 or idx[-1] != asof:
         return {}
     pos = {d: i for i, d in enumerate(idx)}
-    g = pos[asof]
+    g = len(idx) - 1
+    g0 = g - SMOOTH_K + 1
+    if g0 < 0:
+        return {}
     out = {}
     for s in (ctx.get("universe") or []):
-        ds = _ann(s)
-        n_sub = 0
-        n_all = 0
-        for d, is_sub in ds:
-            if not (d < asof):
-                continue
-            j = pos.get(d)
-            if j is None:
-                j = bisect.bisect_left(idx, d)
-            if j > g:
-                continue
-            if j >= g - W_ALL:
-                n_all += 1
-            if j >= g - W_SUB and is_sub:
-                n_sub += 1
-        seen = set()
-        ev_score = 0.0
-        for e in _events(s):
-            d = e[0]
-            t = e[1]
-            if d >= asof:
-                continue
-            w = POLARITY.get(t)
-            if not w:
-                continue
-            j = pos.get(d)
-            if j is None:
-                j = bisect.bisect_left(idx, d)
-            age = g - j
-            if not (0 <= age < W_EV):
-                continue
-            key = (j, t)
-            if key in seen:
-                continue
-            seen.add(key)
-            ev_score += w * (2.718281828459045 ** (-age / EV_DECAY))
-        out[s] = -float(n_sub) - A_ALL * float(n_all) + K_EV * ev_score
+        tot = 0.0
+        for gp in range(g0, g + 1):
+            tot += _raw(s, idx, pos, gp)
+        out[s] = tot / float(SMOOTH_K)
     return out
