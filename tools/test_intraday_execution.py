@@ -699,6 +699,9 @@ def main():
     out.update(test_a14_t1_sell_storm())
     out.update(test_a15_star_minlot_stuck())
     out.update(test_a16_close_snapshot_final())
+    out.update(test_a17_refeed_closed_batch())
+    out.update(test_a17b_crash_window_catchup())
+    out.update(test_a18_cross_day_batch())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -1290,6 +1293,198 @@ def test_a16_close_snapshot_final():
         assert O[4] != [] or O[5] > 0, ("旧引擎应复现收盘后残留/快照后事件", O[4:6])
         out["A16_old_bug_reproduced"] = True
     return out
+
+
+def _load_engine_cls_from(path):
+    """从任意备份路径加载旧 Engine 类做对照（只读）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("arena_engine_old_refeed", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Engine
+
+
+def _a17_refeed(cls, td, refeed_px):
+    """两标的 50/50 → D0 建仓 → D1 同批两根 15:00 bar → 把同批再喂一遍（重放价 refeed_px 或 None=原样）。
+    返回 dict：首次/重放后 DAY_SNAPSHOT 计数、重放新增事件数、重放新增成交数、最终 equity。"""
+    e = _a15_engine(cls, td)
+    T = lambda v, why: {"strategy_version": v, "reason": why,
+                        "targets": [{"symbol": "sh600000", "weight": 0.5, "declare": True},
+                                    {"symbol": "sz000001", "weight": 0.5, "declare": True}]}
+    e.submit_target(T("a17v0", "A17 两标的等权建仓"))
+    e.feed_bars([_a15_bar(s_, "2099-01-02", "15:00:00", 10.0) for s_ in ("sh600000", "sz000001")])
+    e.submit_target(T("a17v1", "A17 收盘后目标不变"))
+    b1 = [_a15_bar(s_, "2099-01-05", "15:00:00", 20.0 if s_ == "sh600000" else 5.0)
+          for s_ in ("sh600000", "sz000001")]
+    r1 = e.feed_bars(list(b1))
+    n_snap1 = sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                         "AND json_extract(payload,'$.ts') LIKE '2099-01-05%'")[0][0]
+    id1 = sql(e.db, "SELECT max(id) FROM events")[0][0]
+    eq1 = round(e.equity(), 2)
+    fills1 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+    if refeed_px is not None:
+        b1 = [_a15_bar(s_, "2099-01-05", "15:00:00", refeed_px[s_]) for s_ in ("sh600000", "sz000001")]
+    r2 = e.feed_bars(list(b1))
+    n_snap2 = sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                         "AND json_extract(payload,'$.ts') LIKE '2099-01-05%'")[0][0]
+    n_new_ev = sql(e.db, "SELECT count(*) FROM events WHERE id > ?", (id1,))[0][0]
+    fills2 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+    last_is_snap = sql(e.db, "SELECT type FROM events ORDER BY id DESC LIMIT 1")[0][0] == "DAY_SNAPSHOT"
+    out = {"snap_first": n_snap1, "snap_after_refeed": n_snap2, "r1_snapshots": r1.get("snapshots"),
+           "r2_snapshots": r2.get("snapshots"), "r2_skipped_closed": r2.get("skipped_closed"),
+           "r2_bars": r2.get("bars"), "r2_fills": r2.get("fills"),
+           "new_events_after_refeed": n_new_ev, "new_fills_after_refeed": fills2 - fills1,
+           "equity_first_close": eq1, "equity_after_refeed": round(e.equity(), 2),
+           "last_event_is_day_snapshot": last_is_snap,
+           "open_after": sorted((o["symbol"], o["side"], o["qty"]) for o in e.orders.values()
+                                if o["state"] in ("open", "pending"))}
+    e.db.close()
+    return out
+
+
+def test_a17_refeed_closed_batch():
+    """a1de mail#1259：同批 15:00 bar 重放（崩溃窗口：DAY_SNAPSHOT 已写、prog 未落盘；或 POST /bars）
+    不得再写 DAY_SNAPSHOT、不得再成交、不得再产生任何事件。原样重放与变价重放两种。
+    旧引擎（6f96320 备份 refeed-guard-*）对照复现：2 条快照 / 变价重放收盘后继续成交。"""
+    out = {}
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="intraday-a17-same-") as td:
+        A = _a17_refeed(Engine, Path(td), None)
+    with _tf.TemporaryDirectory(prefix="intraday-a17-diff-") as td:
+        B = _a17_refeed(Engine, Path(td), {"sh600000": 21.0, "sz000001": 4.6})
+    for name, R in (("same_price", A), ("changed_price", B)):
+        assert R["snap_first"] == 1 and R["r1_snapshots"] == 1, (name, R)
+        assert R["snap_after_refeed"] == 1, ("重放不得再写 DAY_SNAPSHOT", name, R)
+        assert R["new_events_after_refeed"] == 0, ("重放不得产生任何事件", name, R)
+        assert R["new_fills_after_refeed"] == 0, ("重放不得成交", name, R)
+        assert R["r2_bars"] == 2 and R["r2_skipped_closed"] == 2, ("两根重放 bar 都应被门跳过", name, R)
+        assert R["equity_after_refeed"] == R["equity_first_close"], (name, R)
+        assert R["last_event_is_day_snapshot"], (name, R)
+        assert R["open_after"] == [], (name, R)
+        out["A17_" + name] = R
+    Old = _load_engine_cls_from(sorted(BASE.glob("ops/backups/refeed-guard-*/arena_engine.py"))[0])
+    with _tf.TemporaryDirectory(prefix="intraday-a17-old-") as td:
+        O = _a17_refeed(Old, Path(td), {"sh600000": 21.0, "sz000001": 4.6})
+    assert O["snap_after_refeed"] == 2 and O["new_fills_after_refeed"] > 0, O
+    out["A17_old_bug_reproduced"] = O
+    return out
+
+
+def _a18_cross_day(cls, td):
+    """D0 建仓 → 同一批含 D1 15:00 + D2 09:35 + D2 15:00。返回每天 DAY_SNAPSHOT 计数与事件顺序。"""
+    e = _a15_engine(cls, td)
+    syms = ("sh600000", "sz000001")
+    T = lambda v, why: {"strategy_version": v, "reason": why,
+                        "targets": [{"symbol": s_, "weight": 0.5, "declare": True} for s_ in syms]}
+    e.submit_target(T("a18v0", "A18 建仓"))
+    e.feed_bars([_a15_bar(s_, "2099-01-02", "15:00:00", 10.0) for s_ in syms])
+    e.submit_target(T("a18v1", "A18 目标不变"))
+    batch = ([_a15_bar(s_, "2099-01-05", "15:00:00", 11.0) for s_ in syms]
+             + [_a15_bar(s_, "2099-01-06", "09:35:00", 11.5) for s_ in syms]
+             + [_a15_bar(s_, "2099-01-06", "15:00:00", 12.0) for s_ in syms])
+    r = e.feed_bars(batch)
+    rows = sql(e.db, "SELECT id, type, payload FROM events WHERE type IN ('DAY_SNAPSHOT','CONFIG') "
+                     "AND (type='DAY_SNAPSHOT' OR ref='day-open') ORDER BY id")
+    seq = [(t, json.loads(pl).get("ts") or json.loads(pl).get("day")) for _, t, pl in rows]
+    counts = {d: sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                           "AND json_extract(payload,'$.ts') LIKE ?", (d + "%",))[0][0]
+              for d in ("2099-01-05", "2099-01-06")}
+    out = {"snapshots_by_day": counts, "r_snapshots": r.get("snapshots"), "sequence": seq}
+    e.db.close()
+    return out
+
+
+def test_a18_cross_day_batch():
+    """a1de mail#1259 回归 2：同一批含两个交易日的 15:00 bar 时，两天各写恰 1 条 DAY_SNAPSHOT，
+    且 D1 的快照在 D2 的 day-open CONFIG 之前（D1 终态）。旧引擎（6f96320）只写 D2。"""
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="intraday-a18-") as td:
+        N = _a18_cross_day(Engine, Path(td))
+    assert N["snapshots_by_day"] == {"2099-01-05": 1, "2099-01-06": 1}, N
+    assert N["r_snapshots"] == 2, N
+    seq = N["sequence"]
+    d1 = [i for i, (t, x) in enumerate(seq) if t == "DAY_SNAPSHOT" and str(x).startswith("2099-01-05")]
+    d2o = [i for i, (t, x) in enumerate(seq) if t == "CONFIG" and x == "2099-01-06"]
+    d2s = [i for i, (t, x) in enumerate(seq) if t == "DAY_SNAPSHOT" and str(x).startswith("2099-01-06")]
+    assert d1 and d2o and d2s and d1[0] < d2o[0] < d2s[0], N
+    Old = _load_engine_cls_from(sorted(BASE.glob("ops/backups/refeed-guard-*/arena_engine.py"))[0])
+    with _tf.TemporaryDirectory(prefix="intraday-a18-old-") as td:
+        O = _a18_cross_day(Old, Path(td))
+    assert O["snapshots_by_day"] == {"2099-01-05": 0, "2099-01-06": 1}, O
+    return {"A18_snapshots_by_day": N["snapshots_by_day"], "A18_sequence_ok": True,
+            "A18_old_snapshots_by_day": O["snapshots_by_day"]}
+
+
+def test_a17b_crash_window_catchup():
+    """崩溃窗口端到端：intraday_run_once 喂到 14:55 → 再把 15:00 批喂入 Engine（DAY_SNAPSHOT 已提交）
+    但在 set_prog 之前「崩溃」（不写 intraday_last_ts/done_date）→ 下一次 intraday_run_once 按 prog
+    把 15:00 再喂一遍 → 仍恰 1 条当日 DAY_SNAPSHOT、0 新成交、prog 正常落到 done。临时账本。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target.keys())[:6]
+    date = "2099-01-05"
+    old = (K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, dict(K._ENG_CACHE))
+    with tempfile.TemporaryDirectory(prefix="intraday-a17b-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        try:
+            (Path(td) / "ledgers/mother").mkdir(parents=True); (Path(td) / "state").mkdir()
+            backup_db(BASE / "state/ledgers/mother/ledger.db", Path(td) / "ledgers/mother/ledger.db")
+            K.LEDGERS_DIR = Path(td) / "ledgers"; K.STATE_DIR = Path(td) / "state"
+            K.REGISTRY_P = Path(td) / "registry.json"; K.INTRADAY_STATUS_P = Path(td) / "intraday_status.json"
+            K._ENG_CACHE.clear()
+            cfg = C.load_config()
+            raw_map = M.ensure_bars(syms, "2025-01-01", asof, cfg=cfg, allow_net=False)
+            base_px = {s: float((raw_map.get(s) or {}).get(asof, {}).get("close") or 10.0) for s in syms}
+            mm = make_minutes(syms, date, base_px=base_px)
+            for s in syms:
+                for b in mm[s]:
+                    b["volume"] = 5_000_000.0
+            # 1) 喂到 14:55
+            cur = {s: [b for b in mm[s] if b["ts"] <= f"{date}T14:55:00"] for s in syms}
+            K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T15:01:00"), cfg=cfg,
+                                minutes_override=cur, engines_filter=["mother"], write_status=False)
+            e = K.get_engine("mother", "mother", cfg)
+            prog = K.get_prog(e)
+            assert prog.get("intraday_last_ts") == f"{date}T14:55:00", prog
+            # 2) 15:00 批直接喂 Engine（模拟 feed_bars 返回、set_prog 未落盘即崩溃）
+            bars = [K._minutes_to_engine_bars(s, next(x for x in mm[s] if x["ts"] == f"{date}T15:00:00"),
+                                              date, False, None, None) for s in syms]
+            r = e.feed_bars(bars)
+            assert r.get("snapshots") == 1, r
+            n_snap = sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                               "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            n_ev = sql(e.db, "SELECT count(*) FROM events")[0][0]
+            n_fill = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+            eq0 = round(e.equity(), 2)
+            # 3) 重启：清缓存模拟进程重启（_replay 恢复 _day_closed）；prog 仍停在 14:55
+            K._ENG_CACHE.clear()
+            # 4) 下一 tick：catch-up 把 15:00 再喂一遍
+            r2 = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T15:06:00"), cfg=cfg,
+                                     minutes_override=mm, engines_filter=["mother"], write_status=False)
+            e2 = K.get_engine("mother", "mother", cfg)
+            n_snap2 = sql(e2.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT' "
+                                 "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            # 重启本身会写 1 条 BOOT（Engine 冷启动固定行为，生产 12:04 冷启动亦只有 BOOT）；
+            # 这里锚的是「除 BOOT 外没有任何新事件」= 重放门生效。
+            new_types = [r_[0] for r_ in sql(e2.db, "SELECT type FROM events WHERE id > ? AND type != 'BOOT'", (n_ev,))]
+            n_ev2 = len(new_types)
+            n_fill2 = sql(e2.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+            prog2 = K.get_prog(e2)
+            out = {"A17b_snapshots_before_restart": n_snap, "A17b_snapshots_after_catchup": n_snap2,
+                   "A17b_new_events_after_catchup": n_ev2, "A17b_new_fills": n_fill2 - n_fill,
+                   "A17b_equity_before": eq0, "A17b_equity_after": round(e2.equity(), 2),
+                   "A17b_catchup_fed_ts": (r2["engines"].get("mother") or {}).get("fed_ts"),
+                   "A17b_catchup_fills": (r2["engines"].get("mother") or {}).get("fills"),
+                   "A17b_new_event_types_excluding_boot": new_types,
+                   "A17b_prog_done": prog2.get("intraday_done_date"), "A17b_prog_last_ts": prog2.get("intraday_last_ts")}
+            assert n_snap == 1 and n_snap2 == 1, out
+            assert n_ev2 == 0 and n_fill2 == n_fill, out
+            assert out["A17b_equity_after"] == eq0, out
+            assert prog2.get("intraday_done_date") == date and prog2.get("intraday_last_ts") == f"{date}T15:00:00", out
+            return out
+        finally:
+            K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, _c = old
+            K._ENG_CACHE.clear()
+            K._ENG_CACHE.update(_c)
 
 
 if __name__ == "__main__":

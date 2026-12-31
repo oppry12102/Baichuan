@@ -220,6 +220,25 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 
 **上线证据**：12:04:03 午休 /restart（bars_fed=0，距 13:00 开盘 56 分钟、距 15:00 收盘批 2h56m）→ PID 3628345，engine_md5 `1533290e…`；冷启动 41 账本各 1 条 BOOT、0 条其他事件；status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check 仅 3 条已知 WARN（ctx_amount / 2ea3 合法空仓 / evt_quiet 退役留档），execution_readiness OK（191/188/0）。**15:00 实测待补**：收盘批后核 mother `DAY_SNAPSHOT` 为当日最后一条事件、equity 与 projection 一致、0 张 open 单、15:30 settle 的 perf row 与快照 equity 一致。
 
+### 7.7 6f96320 的两个回归：已收盘日重放无门、跨日同批丢前一日快照（2026-12-31 12:18–12:45 北京，a1de mail#1259）
+
+**发现**（a1de 只读复核 + 临时账本复现，研究记录 `agent-a1de/workspace/research/2026-12-31-close-snapshot-refeed-regression.md`）：
+1. **回归 1**：6f96320 把逐 bar 的 `_day_closed != day` 幂等门删了（`_replay` 仍在恢复该字段，成了死代码）。触发路径是平台真实崩溃窗口：`intraday_run_once` 里 `feed_bars` 先提交 `DAY_SNAPSHOT`，`set_prog`（`intraday_last_ts/done_date`）在其后才落盘；两者之间进程被杀 → 重启后 `intraday_last_ts` 还停在 14:55，下一 tick 把同一批 15:00 bar **再喂一遍**。隔离复现：同日 2 条 `DAY_SNAPSHOT`；重放价若与首次不同（补数/缓存差异）收盘后继续成交 5 笔，equity 1,249,182.65 → 1,230,573.62。`POST /bars` 直连重放同理。
+2. **回归 2**：`close_day` 是标量，同一批含 D1 15:00 + D2 15:00 时被 D2 覆盖，D1 永远不写 `DAY_SNAPSHOT`。生产一天一批不触发，但 `/bars` 与 preview 是对外契约。
+
+**修复**（备份 `ops/backups/refeed-guard-20261231T0436Z/` 含 mother-pre-restart.db；`engine/arena_engine.py::feed_bars` 三处，与 a1de 最小补丁同构）：
+- 循环最前：`_day_closed` 存在且 `day <= _day_closed` 的 bar 直接 `continue`（不撮合/不对账/不快照/不 `_on_new_trading_day`——否则会把已收盘日的 bar 当新日推进 day_index、解冻 T+1）。返回值新增 `skipped_closed` 计数。
+- 跨日切换处：`close_day` 与新 bar 的 `day` 不同 → 先 `_on_day_close(close_day)` 再 `_on_new_trading_day`，两天各 1 条快照。
+- 批尾：`if applied:`（全跳过的重放不再触发熔断/对账/补撮合）；`_on_day_close` 再加一道 `close_day > _day_closed` 守卫（比 a1de 补丁多一处：循环内 `_on_new_trading_day` 不动 `_day_closed`，但 `publish_snapshot(reason="day")` 若被别处调过也不会双写）。
+
+**回归**（`tools/test_intraday_execution.py`）：
+- A17 同批 15:00 重放：原样重放 / 变价重放（21.0 / 4.6）→ 当日 `DAY_SNAPSHOT` 仍 1 条、重放新增事件 0、新增成交 0、equity 不变、最后一条事件仍是快照、0 张 open；`r2.skipped_closed=2`。旧引擎（`ops/backups/refeed-guard-*/arena_engine.py` = 6f96320 原码）对照：2 条快照、+5 笔成交、equity 1,230,573.62（与 a1de 数字逐位一致）。
+- A17b 崩溃窗口端到端（临时账本走真实 `intraday_run_once`）：喂到 14:55 → 直接 `feed_bars` 15:00 批（快照已写）但不写 prog → 清引擎缓存模拟重启 → 下一 tick catch-up 再喂 15:00 → 快照仍 1 条、除 BOOT 外 0 新事件、0 新成交、equity 49,988,049.13 不变、prog 正常落到 done/15:00。
+- A18 跨日同批：D1 15:00 + D2 09:35/15:00 → 两天各恰 1 条快照，且 D1 快照早于 D2 `day-open` CONFIG；旧引擎只写 D2。
+- A1–A16 全部不变（A16 仍 1,249,182.65 / 换序 1,249,177.90；A4 次日解封成交、A5 重启、A11/A12 不受门影响）；recovery / infrastructure / autonomy 全绿；py_compile 全绿；未写生产账本。
+
+**上线证据**：见本节末尾追加（12:4x 午休 /restart）。
+
 
 ## 8. 给审核者的一分钟核对清单
 

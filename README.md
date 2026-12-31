@@ -153,6 +153,7 @@ EOF
 - 科创板买入最小手数同尺（2026-12-31 修，a1de mail#995）：科创板买单单笔须 ≥200 股（真实规则），`_diff_orders`/`_reconcile_target` 的买入差分向下取整后不足 200 股**不挂**（与撮合侧 `_fillable_qty` 同一把尺；此前按 100 取整挂出 100 股单，整段 TTL 不可成交且占 pend 阻止对账）。已有的此类小额买单在下一根 bar 按 `ORDER_EXPIRED reason=star_min_lot` 作废。科创板买入量同时按 200 股整倍向下取整（同日午休补，真实申报规则；否则持仓 200、目标 +380 会挂 300 股，持仓偏离 200 网格）。科创板卖出不受影响（零股/尾差可卖）。
 - 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 - 收盘日切在批尾（2026-12-31 修，a1de mail#1202）：`feed_bars` 把 15:00 及之后的 bar 全部撮合/对账、批尾补撮合做完之后才统一 `_on_day_close`（清当日挂单 + 写 `DAY_SNAPSHOT`），因此 **`DAY_SNAPSHOT` 事件 = 整日最终状态**（equity/持仓与批尾 projection 一致），且同批 bar 的输入顺序不再影响快照；收盘后不残留 open 单。此前在第一根 15:00 bar 处就关闭，同批后续 15:00 bar 仍在成交、批尾对账还会补挂单——快照 equity 可偏离终值数十万、且新挂单躲过日切清场残留到次日。读日终净值请用 `DAY_SNAPSHOT` 或 perf row（两者一致），不要用批内 `CONFIG snap-*`。回归：`tools/test_intraday_execution.py` A16（含旧引擎对照）。
+- 已收盘日重放幂等（2026-12-31 修，a1de mail#1259）：`feed_bars` 对 `day <= _day_closed` 的 bar 直接跳过（不撮合/不对账/不快照，返回值 `skipped_closed` 计数）。覆盖崩溃窗口（`DAY_SNAPSHOT` 已写、`intraday_last_ts` 未落盘 → 重启后同一批 15:00 bar 再喂）与 `POST /bars` 直连重放；跨日同批（preview/回放）两天各写 1 条 `DAY_SNAPSHOT`。回归：A17（原样/变价重放 + 旧引擎对照）、A17b（真实 `intraday_run_once` 崩溃窗口端到端）、A18（跨日同批）。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
 

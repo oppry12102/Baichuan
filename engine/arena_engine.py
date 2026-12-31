@@ -521,14 +521,33 @@ class Engine:
                "snapshots": 0}
         last_bar = {}
         close_day = None   # 本批出现过的、尚未关闭的 15:00 bar 所属交易日（批尾统一关闭）
+        applied = 0
         with self.lock:
             for bar in bars:
                 out["bars"] += 1
                 sym = bar["symbol"]
                 ts = bar["ts"]
                 day, hms = ts.split("T")[0], ts.split("T")[1][:8]
+                # 已收盘交易日（或更早）的 bar 不得再撮合/对账/快照（a1de mail#1259，2026-12-31）：
+                # 6f96320 把逐 bar 的 `_day_closed != day` 幂等门删了，但 _replay 仍在恢复该字段。
+                # 崩溃窗口真实存在：intraday_run_once 里 feed_bars 先写 DAY_SNAPSHOT，set_prog
+                # （intraday_last_ts/done_date）在其后才落盘；两者之间进程被杀 → 重启后 last_ts 还停在
+                # 14:55，下一 tick 把同一批 15:00 bar 再喂一遍 → 同日第二条 DAY_SNAPSHOT，重放价若与
+                # 首次不同还会收盘后继续成交。POST /bars 直连重放同理。门放在最前面：不进
+                # _on_new_trading_day（否则会把已收盘日的 bar 当新日推进 day_index/解冻 T+1）。
+                if getattr(self, "_day_closed", None) and day <= self._day_closed:
+                    out["skipped_closed"] = out.get("skipped_closed", 0) + 1
+                    continue
                 if self.trading_day != day:
+                    # 跨日同批（/bars、preview_backtest、回放）：先把上一日已见 15:00 的交易日关闭，
+                    # 否则标量 close_day 被后一天覆盖，前一日永远不写 DAY_SNAPSHOT。
+                    if close_day and close_day != day:
+                        self._on_day_close(close_day)
+                        self._day_closed = close_day
+                        out["snapshots"] += 1
+                        close_day = None
                     self._on_new_trading_day(day)
+                applied += 1
                 if "bar_stale" in self._frozen_src:
                     self._resume(reason="bar-resumed")
                     out["unfrozen"] = not self.frozen
@@ -606,7 +625,7 @@ class Engine:
                     self._match_symbol(sym, bar, out)
                 if hms >= "15:00:00":
                     close_day = day
-            if bars:
+            if applied:
                 out["circuit"] = self._check_breakers()
                 self._check_stop_loss()
                 self._reconcile_target()
@@ -623,7 +642,7 @@ class Engine:
                 # DAY_SNAPSHOT 不是整日最终状态、结果依赖标的输入顺序，且批尾新挂的单躲过了
                 # _expire_orders(scope="day") 残留到次日。关闭后（含跨日重放时上一日的尾巴）
                 # 本批不再造任何单。
-                if close_day:
+                if close_day and close_day > (getattr(self, "_day_closed", None) or ""):
                     self._on_day_close(close_day)
                     self._day_closed = close_day
                     out["snapshots"] += 1
