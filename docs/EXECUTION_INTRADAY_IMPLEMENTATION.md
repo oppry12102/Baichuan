@@ -237,7 +237,7 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 - A18 跨日同批：D1 15:00 + D2 09:35/15:00 → 两天各恰 1 条快照，且 D1 快照早于 D2 `day-open` CONFIG；旧引擎只写 D2。
 - A1–A16 全部不变（A16 仍 1,249,182.65 / 换序 1,249,177.90；A4 次日解封成交、A5 重启、A11/A12 不受门影响）；recovery / infrastructure / autonomy 全绿；py_compile 全绿；未写生产账本。
 
-**上线证据**：见本节末尾追加（12:4x 午休 /restart）。
+**上线证据**：commit `35e3b55`；12:39:15 午休 /restart（`intraday_status` last_bar 仍 11:30、bars_fed=0，距 13:00 开盘 21 分钟、距 15:00 收盘批 2h21m）→ PID 3667473，engine_md5 `843ed7cd…`；冷启动 41 账本各 1 条 BOOT（md5 一致）、**0 条其他事件**；mother projection 不变（现金 5,821,038.13 / 188 持仓 / 0 open）；status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check 仍仅 3 条已知 WARN（ctx_amount / 2ea3 合法空仓 / evt_quiet 退役留档），execution_readiness OK（191/188/0）、chase_blocked 0、star_minlot 0。**15:00 收盘批实测待补**（见 §7.6 末尾清单）。
 
 
 ## 8. 给审核者的一分钟核对清单
