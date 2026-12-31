@@ -697,6 +697,7 @@ def main():
     out.update(test_a12_partial_close())
     out.update(test_a13_gap_up_chase())
     out.update(test_a14_t1_sell_storm())
+    out.update(test_a15_star_minlot_stuck())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -900,6 +901,180 @@ def _a13c_intraday_ref_refresh():
             K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, _c = old
             K._ENG_CACHE.clear()
             K._ENG_CACHE.update(_c)
+
+
+def _load_old_engine_cls():
+    """从修复前备份加载旧 Engine 类做对照（ops/backups/star-minlot-fix-*/arena_engine.py）。"""
+    import importlib.util
+    import glob as _glob
+    cands = sorted(_glob.glob(str(BASE / "ops" / "backups" / "star-minlot-fix-*" / "arena_engine.py")))
+    if not cands:
+        return None
+    spec = importlib.util.spec_from_file_location("arena_engine_old_star", cands[0])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Engine
+
+
+def _a15_engine(cls, td, cash=1_000_000.0):
+    cfg_e = C.engine_config_for("mother")
+    cfg_e["cash_initial"] = cash
+    cfg_e["rebalance_tol_pct"] = 0.0
+    cfg_e["rebalance_tol_lots"] = 1
+    cfg_e["max_single_weight"] = 0.5
+    (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+    return cls(td, cfg_e)
+
+
+def _a15_bar(sym, day, t, px, vol=5e6):
+    return {"symbol": sym, "ts": f"{day}T{t}", "open": px, "high": px, "low": px,
+            "close": px, "volume": vol}
+
+
+def test_a15_star_minlot_stuck():
+    """A15（a1de mail#995/#999，2026-12-31 首盘）：科创板买入 _diff_orders/_reconcile_target 按 lot(100)
+    取整，而 _fillable_qty 要求 buy qty >= star_min_lot(200) 否则恒 0 → 持仓 200、目标 +180 时挂出
+    100 股买单整段 TTL 不可成交、占 pend 名额阻止对账纠正（全池 18 张沉默卡单）。
+    修复：_lot_delta 买入侧 star 不足 200 不挂（与 _fillable_qty 同尺）；_expire_orders 把存量
+    star 小额买单按 reason=star_min_lot 作废释放 pend。全部在 /tmp 临时账本，旧引擎对照复现。"""
+    out = {}
+    day = "2099-01-05"
+    star, main_sym = "sh688361", "sz000002"
+    # 权重按现金反推：star 持 200 股目标约 380 股（+180）；用 100 元价格便于心算
+    px0 = 100.0
+    Old = _load_old_engine_cls()
+    # ---------- 1. 旧引擎复现：+180 → 挂 100 → 喂 10 根 bar 0 成交、0 过期 ----------
+    if Old is not None:
+        with tempfile.TemporaryDirectory(prefix="intraday-a15-old-") as td:
+            e = _a15_engine(Old, td, cash=1_000_000.0)
+            for s_ in (star, main_sym):
+                e.bars[s_] = {"symbol": s_, "ts": "2099-01-02", "open": px0, "high": px0,
+                              "low": px0, "close": px0, "volume": 1e6}
+                e.prev_close[s_] = px0
+            e.trading_day = "2099-01-02"
+            # 先建仓 200 股 star（权重 2%）+ 主板 5000 股（50%）
+            r = e.submit_target({"strategy_version": "a15", "reason": "A15 建仓",
+                                 "targets": [{"symbol": star, "weight": 0.02, "declare": True},
+                                             {"symbol": main_sym, "weight": 0.5, "declare": True}]})
+            assert r.get("ok"), r
+            e.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
+            q_star0 = e.pos[star]["qty"]
+            assert q_star0 == 200, (q_star0, e.pos)
+            # 新目标：star 权重 3.8% → want 380（+180）→ 旧码挂 100
+            r = e.submit_target({"strategy_version": "a15b", "reason": "A15 加仓尾差",
+                                 "targets": [{"symbol": star, "weight": 0.038},
+                                             {"symbol": main_sym, "weight": 0.5}]})
+            stuck = [o for o in e.orders.values() if o["state"] == "open"
+                     and o["symbol"] == star and o["side"] == "buy"]
+            out["A15_old_stuck_order_qty"] = [o["qty"] for o in stuck]
+            for i in range(10):
+                e.feed_bars([_a15_bar(star, day, f"09:{40 + 5 * i:02d}:00", px0)])
+            fills = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                              "AND json_extract(payload,'$.symbol')=?", (star,))[0][0] - 1
+            exp = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' "
+                            "AND json_extract(payload,'$.symbol')=?", (star,))[0][0]
+            still = [o for o in e.orders.values() if o["state"] == "open"
+                     and o["symbol"] == star and o["side"] == "buy"]
+            out["A15_old_fills_after_target"] = fills
+            out["A15_old_expired"] = exp
+            out["A15_old_still_open_qty"] = [o["qty"] for o in still]
+            assert stuck and stuck[0]["qty"] == 100, stuck
+            assert fills == 0 and exp == 0 and still, (fills, exp, still)
+            e.db.close()
+    # ---------- 2. 新引擎：同场景 +180 不挂；+250 挂 200 当根成交；新建仓目标 100 不挂 ----------
+    with tempfile.TemporaryDirectory(prefix="intraday-a15-new-") as td:
+        e = _a15_engine(Engine, td, cash=1_000_000.0)
+        for s_ in (star, main_sym):
+            e.bars[s_] = {"symbol": s_, "ts": "2099-01-02", "open": px0, "high": px0,
+                          "low": px0, "close": px0, "volume": 1e6}
+            e.prev_close[s_] = px0
+        e.trading_day = "2099-01-02"
+        r = e.submit_target({"strategy_version": "a15", "reason": "A15 建仓",
+                             "targets": [{"symbol": star, "weight": 0.02, "declare": True},
+                                         {"symbol": main_sym, "weight": 0.5, "declare": True}]})
+        assert r.get("ok"), r
+        e.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
+        assert e.pos[star]["qty"] == 200, e.pos
+        q_created = ("SELECT count(*) FROM events WHERE type='ORDER_CREATED' "
+                     "AND json_extract(payload,'$.symbol')=? AND json_extract(payload,'$.side')='buy'")
+        # 2a. +180 → 不挂（_diff_orders 与 _reconcile_target 两路径都验证）
+        base = sql(e.db, q_created, (star,))[0][0]
+        r = e.submit_target({"strategy_version": "a15b", "reason": "A15 加仓尾差",
+                             "targets": [{"symbol": star, "weight": 0.038},
+                                         {"symbol": main_sym, "weight": 0.5}]})
+        assert r.get("ok"), r
+        assert not [o for o in r.get("orders", []) if o["symbol"] == star], r.get("orders")
+        for t_ in ("09:40:00", "09:41:00", "09:42:00", "09:43:00"):
+            e.feed_bars([_a15_bar(star, day, t_, px0), _a15_bar(main_sym, day, t_, px0)])
+        created = sql(e.db, q_created, (star,))[0][0]
+        assert created == base, ("+180 不应再挂 star 买单", base, created)
+        assert e.pos[star]["qty"] == 200, e.pos[star]
+        out["A15_new_plus180_no_order"] = True
+        # 2b. +250 → want 450 → 挂 200 当根成交
+        r = e.submit_target({"strategy_version": "a15c", "reason": "A15 合法加仓",
+                             "targets": [{"symbol": star, "weight": 0.045},
+                                         {"symbol": main_sym, "weight": 0.5}]})
+        e.feed_bars([_a15_bar(star, day, "09:45:00", px0)])
+        assert e.pos[star]["qty"] == 400, ("+250 应买 200", e.pos[star])
+        out["A15_new_plus250_bought"] = 200
+        # 2c. 新建仓目标 100 股（权重 1%）→ 不挂
+        star2 = "sh688801"
+        e.bars[star2] = {"symbol": star2, "ts": "2099-01-02", "open": px0, "high": px0,
+                         "low": px0, "close": px0, "volume": 1e6}
+        e.prev_close[star2] = px0
+        e.submit_target({"strategy_version": "a15d", "reason": "A15 科创新建仓不足 200",
+                         "targets": [{"symbol": star, "weight": 0.045}, {"symbol": main_sym, "weight": 0.5},
+                                     {"symbol": star2, "weight": 0.01}]})
+        e.feed_bars([_a15_bar(star2, day, "09:50:00", px0)])
+        c2 = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_CREATED' "
+                       "AND json_extract(payload,'$.symbol')=?", (star2,))[0][0]
+        assert c2 == 0 and star2 not in e.pos, ("科创新建仓 <200 不应挂", c2)
+        out["A15_new_fresh_100_no_order"] = True
+        # 2d. 主板 delta=100 仍正常挂（回归不受影响）
+        # 主板按 lot(100) 取整，不受 star 规则影响：与 2c 对照，主板新建仓目标 100 股应正常挂单成交
+        main2 = "sz000003"
+        e.bars[main2] = {"symbol": main2, "ts": "2099-01-02", "open": px0, "high": px0,
+                         "low": px0, "close": px0, "volume": 1e6}
+        e.prev_close[main2] = px0
+        r = e.submit_target({"strategy_version": "a15e", "reason": "A15 主板新建仓 100 股回归",
+                             "targets": [{"symbol": star, "weight": 0.045},
+                                         {"symbol": main_sym, "weight": 0.5},
+                                         {"symbol": star2, "weight": 0.01},
+                                         {"symbol": main2, "weight": 0.01}]})
+        assert r.get("ok"), r
+        e.feed_bars([_a15_bar(main2, day, "09:55:00", px0)])
+        assert e.pos.get(main2, {}).get("qty") == 100, ("主板新建仓 100 股应正常成交", e.pos.get(main2))
+        assert star2 not in e.pos, "对照：同权重 star 新建仓仍不挂"
+        out["A15_main_fresh_100_ok"] = True
+        # ---------- 3. 存量清理：人造一张旧式 100 股 star 买单 → 下一根 bar 按 star_min_lot 作废 ----------
+        oid = "ord-a15stuck0001"
+        e.orders[oid] = {"order_id": oid, "target_id": "legacy", "symbol": star, "side": "buy",
+                         "qty": 100, "filled": 0, "state": "open", "urgency": "intraday",
+                         "ref_price": px0, "max_chase_pct": None,
+                         "valid_until": (e._now() + __import__("datetime").timedelta(hours=8)).isoformat(),
+                         "sector": None}
+        # 同时放一张主板 100 股买单做对照：不能被误杀
+        oid2 = "ord-a15main00001"
+        e.orders[oid2] = dict(e.orders[oid], order_id=oid2, symbol=main_sym)
+        e.feed_bars([_a15_bar(star, day, "10:00:00", px0)])
+        st = e.orders[oid]["state"]
+        row = sql(e.db, "SELECT json_extract(payload,'$.reason') FROM events WHERE type='ORDER_EXPIRED' "
+                        "AND ref=?", (oid,))[0]
+        assert st == "expired" and row[0] == "star_min_lot", (st, row)
+        out["A15_legacy_expired_reason"] = row[0]
+        # 主板对照单：价平 → 当根成交（不是被 star 规则杀掉）
+        assert e.orders[oid2]["state"] in ("filled", "open"), e.orders[oid2]
+        assert sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' AND ref=?", (oid2,))[0][0] == 0
+        out["A15_main_control_untouched"] = True
+        # ---------- 4. star 零股卖出不受影响（持 150 清仓全卖） ----------
+        e.pos[star]["qty"] = 150; e.pos[star]["avail"] = 150
+        e.submit_target({"strategy_version": "a15f", "reason": "A15 star 零股清仓",
+                         "targets": [{"symbol": main_sym, "weight": 0.5}]})
+        e.feed_bars([_a15_bar(star, day, "10:05:00", px0)])
+        assert star not in e.pos, ("star 零股清仓应全卖", e.pos.get(star))
+        out["A15_star_odd_lot_sell_ok"] = True
+        e.db.close()
+    return out
 
 
 if __name__ == "__main__":

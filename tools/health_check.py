@@ -218,6 +218,19 @@ def check():
                 ("" if not blocked else " " + " ".join(blocked[:6])))
         except Exception as e:
             add("chase_blocked_orders", WARN, f"{type(e).__name__}: {e}")
+        # H2. 科创板小额买单（a1de mail#995/#999）：star buy qty < star_min_lot(200) 的 open 单
+        # _fillable_qty 恒 0（真实规则：科创板买单单笔 >=200 股），整段 TTL 不可成交且占 pend 名额。
+        # 修复后 _lot_delta 不再新挂、_expire_orders 按 star_min_lot 作废存量；此处必须为 0。
+        try:
+            star_min = int(C.engine_config_for("mother").get("star_min_lot") or 200)
+            stuck = [f"{o.get('symbol')}:{o.get('qty')}" for o in open_orders
+                     if o.get("side") == "buy" and str(o.get("symbol", "")).startswith("sh68")
+                     and int(o.get("qty") or 0) < star_min]
+            add("star_minlot_stuck_orders", OK if not stuck else FAIL,
+                f"{len(stuck)} 张科创板买单 qty<{star_min}（结构性不可成交，占 pend 阻止对账）" +
+                ("" if not stuck else " " + " ".join(stuck[:8])))
+        except Exception as e:
+            add("star_minlot_stuck_orders", WARN, f"{type(e).__name__}: {e}")
         recent_targets = con.execute("SELECT ts,payload FROM targets ORDER BY id DESC LIMIT 12").fetchall()
         import hashlib
         parsed = []

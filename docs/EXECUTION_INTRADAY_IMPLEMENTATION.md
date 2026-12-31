@@ -157,6 +157,28 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 **未改**：`_lot_delta` 整手规则、`rebalance_tol_lots=1`、追价带、TTL、`_force_reduce`/止损（它们本来就按 `avail` 算）。e62e 建议的「最低调仓名义额 `rebalance_min_notional`」暂不加：tol_pct×w×eq 已是名义额阈值的一种（随权重缩放），再加一层两套尺子容易互相打架；若 15:30 后数据仍显示微单磨损显著再加。
 
 
+### 7.4 科创板小额买单「沉默卡单」（2026-12-31 11:02–11:20 北京，a1de mail#995/#999）
+
+**现象**（a1de 只读 42 账本 projection 扫描）：全池 open 买单中科创板 `qty<200` 共 18 张——mother 7 张（sh688801/808/702/729/347/041/361）、8 个信号账本 11 张。全部是**已有持仓的加仓尾差**（如 sh688041 持 200、目标 +180）：挂出 100 股买单后 `_fillable_qty` 恒返回 0，整段 8h TTL 不成交；过期后 `_reconcile_target` 又挂一张同样的。比 §7.3 的 T+1 风暴更隐蔽——不刷过期事件，但占着 `pend` 名额使 `delta = want − cur − pend` 被抵消，对账无法纠正。
+
+**根因**：买入侧两把尺。`_lot_delta` 买入按 `lot_size(100)` 向下取整不看板块；`_fillable_qty` 对 `board_of(sym)=="star"` 的买单要求 `qty >= star_min_lot(200)` 否则归零。`_diff_orders`（提交）与 `_reconcile_target`（持续对账）都经 `_lot_delta`，一处不同尺两条路径都错。真实规则：科创板限价买入单笔申报 ≥200 股（超过 200 的部分可 1 股递增），本引擎撮合侧向下取整到 100，所以「<200 不挂、≥200 向下取整到 100」就是与真实规则和 `_fillable_qty` 都一致的唯一口径。a1de 的方案 2（放宽 `_fillable_qty` 允许 100 股成交）违反真实交易规则，不采纳。
+
+**修复**（备份 `ops/backups/star-minlot-fix-20261231T030712Z/`）：
+1. `Engine._lot_delta` 买入分支：`q = delta // lot * lot`，若 `board_of(sym)=="star"` 且 `q < star_min_lot` → 返回 0。提交路径与对账路径同尺；不足 200 的加仓尾差是真实规则下的合法未达（与 §7.3 锁定仓同理），不挂。卖出分支不动（科创板卖出允许零股/尾差，`_lot_delta` 清仓已放行）。
+2. `Engine._expire_orders`：新增 `_star_minlot_stuck(o)` 判定（只认 buy 侧），open/pending 的 star 小额买单**不等 TTL**，下一根 bar 直接作废，记 `ORDER_EXPIRED reason=star_min_lot`（payload 增 `symbol/side/qty`，原有 `reason/filled` 不变）。顺序：`_expire_orders(ttl)` → `_match_symbol` → `_reconcile_target`，pend 先释放再按新尺重算。`feed_bars` 每根 bar 调用，无需新调用点。
+3. `tools/health_check.py` 新增 `star_minlot_stuck_orders`（母账本，>0 即 FAIL），不再把「7 张科创尾差单」当已知噪音。
+
+**测试**（全部隔离 /tmp 账本）：
+- 新增 A15（`test_intraday_execution.py`），**旧引擎对照**从修复前备份加载：① 旧引擎 star 持 200、目标 +180 → 挂 100，喂 10 根 bar 0 成交 0 过期、仍 open（复现）；② 新引擎 +180 → `_diff_orders` 与 `_reconcile_target` 均不挂（ORDER_CREATED 不增、持仓不变）；+250 → 挂 200 当根成交；科创新建仓目标 100 → 不挂；③ 主板新建仓 100 股正常成交（回归不受影响）；④ 人造旧式 100 股 star 单 → 下一根 bar `expired reason=star_min_lot`，同批主板 100 股对照单不受影响；⑤ star 持 150 零股清仓仍全卖。
+- `test_execution_recovery` 的「changed 目标恰好 1 张 open 单 / restore 后 n1>0」断言此前**靠的正是两张 star 卡单**（旧引擎 after#3 的 open 单 = `ORDER_QTY_ADJUSTED odd_lot_buy` → sh688801/808 buy 100）。新引擎正确地 0 张后断言失败。改为用 `_target_with_forced_buy`（非 star、价格最低标的权重 +5%，差分价值 > tol_pct）锚定一张真实可成交买单：断言旧目标单全撤、新目标 open 单 == {new_tid} 且含该买单；restore 同样带该买单。结果 `restart_open_orders=1`、`repeat_2 open=1`、`synthetic_next_open_fills=5`（旧 4，多出 1 张即该单成交），持仓 188 不变。
+- A1–A15 + recovery + infrastructure + autonomy 全绿，py_compile 全绿，未写生产账本。
+- 修复上线前在线上跑新版 health_check：`star_minlot_stuck_orders FAIL 7 张`（母账本），验证巡检项能抓到。
+
+**未改**：`_fillable_qty` 的 star 规则（真实交易规则）；`_execute_fill` 现金不足时的降量取整（极端边界，真实中「资金不足降量」合理，不改）；科创板卖出规则。
+
+**上线证据**（11:17:06 /restart → PID 3566123；11:17:47 首 tick 无新 bar 未触发，11:20:23 槽位 tick）：全池 `star_stuck 18 → 0`，`ORDER_EXPIRED reason=star_min_lot` 恰 18 张（mother 7、accrual_quality 1、breadth_idio 1、net_margin_sq 1、mom_12_1 1、reversal_5 1、earnings_quality 2、shares_change 1、mom_20_5 3——与 a1de 扫描逐一对应）；`insufficient_avail` 仍 4,446（零增长，§7.3 不受影响）；`ORDER_CREATED` 全池 11,500 → 11,502（清理释放 pend 后对账按新尺重算）；41 账本 errors=[]，fetch 191/191，fills_today 1,671 → 1,673。health_check `star_minlot_stuck_orders OK`。
+
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

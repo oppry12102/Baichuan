@@ -639,7 +639,14 @@ class Engine:
         if delta > 0:
             if cur > 0 and delta < tol:
                 return 0
-            return delta // lot * lot
+            q = delta // lot * lot
+            # 司衡 2026-12-31（a1de mail#995/#999）：科创板买入单笔须 >= star_min_lot（200 股），
+            # 与 _fillable_qty 同一把尺。此前只按 lot(100) 取整：持仓 200、目标 +180 时挂出
+            # 100 股买单，_fillable_qty 直接归零——整段 TTL 不可成交且占着 pend 名额阻止对账
+            # 纠正（全池 18 张沉默卡单，首盘）。不足 200 的加仓尾差是真实规则下的合法未达，不挂。
+            if q < self.cfg["star_min_lot"] and board_of(sym) == "star":
+                return 0
+            return q
         if full_exit:
             return delta                      # 清仓：剩余全卖（含零股）
         min_sell = max(tol, self.cfg["star_min_lot"]
@@ -913,14 +920,26 @@ class Engine:
             fee += amount * self.cfg["transfer_fee_rate"]
         return fee
 
+    def _star_minlot_stuck(self, o):
+        """科创板买单 qty < star_min_lot：_fillable_qty 恒为 0，整段 TTL 不可成交（a1de mail#995）。
+        只认 buy 侧——科创板卖出不足 200 股是允许的（零股/尾差卖出），_lot_delta 卖出侧已放行。"""
+        return (o.get("side") == "buy" and o.get("state") in ("open", "pending")
+                and board_of(o.get("symbol", "")) == "star"
+                and int(o.get("qty") or 0) < int(self.cfg["star_min_lot"]))
+
     def _expire_orders(self, scope="day"):
         now_iso = self._now().isoformat()
         for oid in list(self.orders):
             o = self.orders[oid]
             if o["state"] not in ("open", "pending"):
                 continue
+            reason = scope
             if scope == "day":
                 expired = True
+            elif self._star_minlot_stuck(o):
+                # 司衡 2026-12-31：结构性不可成交的科创小额买单不等 TTL，下一根 bar 直接作废；
+                # 释放 pend 名额让 _reconcile_target 按 star_min_lot 同尺重算（修复后不再新挂）。
+                expired, reason = True, "star_min_lot"
             elif o.get("urgency") == "close_auction":
                 expired = False
             else:
@@ -928,7 +947,9 @@ class Engine:
             if expired:
                 o["state"] = "expired"
                 self.log_event("ORDER_EXPIRED", ref=oid,
-                               payload={"reason": scope, "filled": o["filled"]})
+                               payload={"reason": reason, "filled": o["filled"],
+                                        "symbol": o.get("symbol"), "side": o.get("side"),
+                                        "qty": o.get("qty")})
 
     # ---------------------------------------------------------- 目标权重（仓主契约）
 

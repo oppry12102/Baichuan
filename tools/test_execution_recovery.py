@@ -32,6 +32,28 @@ def scalar(db, sql):
     return db.execute(sql).fetchone()[0]
 
 
+def _target_with_forced_buy(e, tp, eq, w_boost=0.05):
+    """返回 (新目标 dict, 加仓标的)：给一只非科创板、价格最低的目标标的权重 +w_boost（相对），
+    使差分价值 > rebalance_tol_pct × 目标市值、股数 >= 1 手（否则 _tol_skipped/_lot_delta 合法不挂）。
+    2026-12-31 首盘后母账本已基本建满且当日买入 avail=0：纯减仓的 changed 目标按 T+1 约束合法 0 张单，
+    此前测试靠科创板 100 股结构性卡单（a1de mail#995）凑出 open 单；修复后改用真实可成交的买单。"""
+    tol = float(e.cfg.get("rebalance_tol_pct") or 0)
+    cands = []
+    for s_, w_ in tp.items():
+        if s_.startswith("sh68") or w_ <= 0:
+            continue
+        px = e.last_price(s_)
+        if px and px > 0:
+            cands.append((px, s_, w_))
+    assert cands, "no priced non-star symbol for forced buy"
+    px, sym, w0 = min(cands)
+    assert w_boost > tol + 0.005, (w_boost, tol)
+    out = dict(tp)
+    out[sym] = round(w0 * (1 + w_boost), 8)
+    assert out[sym] < 0.10, (sym, out[sym])
+    return out, sym
+
+
 def main():
     asof = json.load(open(BASE / "reports/latest.json", encoding="utf-8"))["asof"]
     target = json.load(open(BASE / "state/weights.json", encoding="utf-8"))["mother_target"]
@@ -68,19 +90,30 @@ def main():
 
         # A changed target on the same decision date must replace old orders,
         # never take the non-redecide early-return with stale open orders.
-        changed = dict(target)
+        old_tid = (e.current_target or {}).get("target_id")
+        changed, add_sym = _target_with_forced_buy(e, target, e.equity())
         first_sym = sorted(changed)[0]
         changed[first_sym] = round(changed[first_sym] * 0.95, 8)
         ok_change, info_change = K.submit_signal_targets(e, "mother", asof, changed, allow_redecide=False)
         assert ok_change, info_change
+        assert str(info_change).startswith("tgt-"), ("changed target must be re-submitted, not early-returned", info_change)
         current_ids = {o.get("target_id") for o in e.orders.values()
                        if o.get("state") in ("open", "pending")}
-        assert len(current_ids) == 1, current_ids
-        assert e.current_target["target_id"] in current_ids
+        # 2026-12-31 首盘后（司衡，a1de mail#995）：当日买入 avail=0，减仓按 T+1 约束合法不挂卖单；
+        # 此前「恰好 1 张」断言靠的是科创板 100 股结构性卡单（_diff_orders 按 lot 取整 vs
+        # _fillable_qty 要求 >=200）。修复后卡单不再产生，改用真实可成交的加仓单锚定：
+        # 旧目标的单全部撤掉、新目标的 open 单只属于新 target_id、且确有 >=1 张（强制加仓那只）。
+        assert old_tid not in current_ids, ("stale orders of the old target survived", old_tid, current_ids)
+        assert current_ids == {e.current_target["target_id"]}, current_ids
+        assert any(o.get("symbol") == add_sym and o.get("side") == "buy" and o.get("state") == "open"
+                   for o in e.orders.values()), ("forced buy order missing", add_sym)
         assert scalar(e.db, "select count(*) from targets") == before_targets + 1
-        # Restore the original target before the cold-restart idempotency check.
-        ok_restore, info_restore = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        # Restore the original target (+ the same forced buy, so there is a genuine order to survive
+        # the cold restart) before the idempotency check.
+        restored, _ = _target_with_forced_buy(e, target, e.equity())
+        ok_restore, info_restore = K.submit_signal_targets(e, "mother", asof, restored, allow_redecide=False)
         assert ok_restore, info_restore
+        target = restored
         # Changed-target calls are expected to append two genuine decision targets.
         before_targets += 2
         before_accepted += 2
