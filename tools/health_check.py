@@ -363,7 +363,8 @@ def check():
                   f"fetch_errors={len(fm.get('errors') or {})} "
                   f"fetch_observed_at={fm.get('observed_at')} "
                   f"fetch_mkt_pool_candidates={fm.get('mkt_pool_candidates')} "
-                  f"fetch_mkt_pool_error={str(fm.get('mkt_pool_error') or '')[:80] or None}")
+                  f"fetch_mkt_pool_error={str(fm.get('mkt_pool_error') or '')[:80] or None} "
+                  f"fetch_index_status={fm.get('index_status')}")
         lvl = OK
         if mode == "intraday" and str(ist.get("phase")) == "error":
             lvl = WARN
@@ -402,6 +403,21 @@ def check():
             if (fm.get("mkt_pool_error") and int(fm.get("mkt_pool_candidates") or 0) > 0
                     and fetch_failed > 0):
                 detail += " fetch_mkt_pool_error_context=1"
+        # H9（a1de）：waiting 的指数闸探测本身传输失败 ≠ 正常等待。index_status=empty 表示
+        # 源确认「当日无分钟」（休市/未开盘）；error 或无该字段且 index_error 无 empty_<date>
+        # （旧数据）则是源故障，整个交易日进不了盘中执行，必须 WARN。
+        if (mode == "intraday" and ist_current
+                and str(ist.get("phase")) == "waiting"):
+            ie = str(ist.get("index_error") or "")
+            idx_status = fm.get("index_status")
+            gate_bad = (idx_status == "error"
+                        or (idx_status is None and bool(ie)
+                            and ("empty_" + str(ist.get("date") or "")) not in ie))
+            if gate_bad:
+                lvl = WARN
+                detail += " index_gate_source_error=1"
+            if ie:
+                detail += " fetch_index_error=" + ie[:80]
         # a1de mail#2718 H：当日 intraday_status 的 last_bar_ts 被空 tick 冲成 None → WARN
         if (mode == "intraday" and str(ist.get("phase")) == "idle" and ist_current
                 and not ist.get("last_bar_ts")):

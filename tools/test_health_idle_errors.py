@@ -111,8 +111,28 @@ def test_health_idle_errors():
                                            'mkt_pool_error': 'pool timeout',
                                            'observed_at': D + 'T09:40:05'}},
         'waiting_no_index': {'phase': 'waiting', 'note': 'index minutes not available yet',
-                             'index_error': 'index timeout', 'empty_tick': True,
-                             'fetch_skipped': 'no_index_minutes', 'errors': [], 'last_bar_ts': None},
+                             'index_error': 'sina:empty_' + D, 'empty_tick': True,
+                             'fetch_skipped': 'no_index_minutes', 'errors': [], 'last_bar_ts': None,
+                             'fetch': {'fetched': 0, 'failed': 0, 'errors': {}, 'mode': 'index_gate',
+                                       'index_status': 'empty',
+                                       'index_error': 'sina:empty_' + D,
+                                       'observed_at': D + 'T09:35:05',
+                                       'fetch_at': D + 'T09:35:05'}},
+        # H9：指数闸探测本身传输失败（源无 empty_<date> 答复）不得算正常等待。
+        'H9_gate_transport_error': {'phase': 'waiting', 'note': 'index minutes not available yet',
+                                    'index_error': 'sina:TimeoutError: timed out; eastmoney:TimeoutError: timed out',
+                                    'empty_tick': True, 'fetch_skipped': 'no_index_minutes',
+                                    'errors': [], 'last_bar_ts': None,
+                                    'fetch': {'fetched': 0, 'failed': 0, 'errors': {},
+                                              'mode': 'index_gate', 'index_status': 'error',
+                                              'index_error': 'sina:TimeoutError: timed out',
+                                              'observed_at': D + 'T09:40:05',
+                                              'fetch_at': D + 'T09:40:05'}},
+        'H9_gate_legacy_index_error_timeout': {'phase': 'waiting',
+                                               'note': 'index minutes not available yet',
+                                               'index_error': 'index timeout', 'empty_tick': True,
+                                               'fetch_skipped': 'no_index_minutes',
+                                               'errors': [], 'last_bar_ts': None},
         'H8_waiting_exec_errors': {'phase': 'waiting', 'note': 'index minutes not available yet',
                                    'index_error': 'index timeout', 'empty_tick': True,
                                    'fetch_skipped': 'no_index_minutes',
@@ -136,6 +156,8 @@ def test_health_idle_errors():
     assert lv['pool_error_alone_noise'] == 'OK', out
     assert lv['pool_error_with_fail'] == 'WARN' and 'fetch_mkt_pool_error_context=1' in out['pool_error_with_fail']['detail'], out
     assert lv['waiting_no_index'] == 'OK', out
+    assert lv['H9_gate_transport_error'] == 'WARN' and 'index_gate_source_error=1' in out['H9_gate_transport_error']['detail'], out
+    assert lv['H9_gate_legacy_index_error_timeout'] == 'WARN', out
     assert lv['H8_waiting_exec_errors'] == 'WARN' and 'current_tick_exec_errors=1' in out['H8_waiting_exec_errors']['detail'], out
     assert lv['H8b_waiting_fetch_failed'] == 'WARN' and 'current_tick_fetch_failed=2' in out['H8b_waiting_fetch_failed']['detail'], out
     assert lv['idle_no_last_bar'] == 'WARN' and 'last_bar_ts_missing_same_day' in out['idle_no_last_bar']['detail'], out

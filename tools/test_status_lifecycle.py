@@ -79,7 +79,11 @@ def test_status_lifecycle():
         MIN.load_minutes = load_minutes
         # 前一交易日曾处于 no_index_minutes：这些字段在下一交易日正常 tick 应清理。
         K.write_intraday_status(date=PREV, phase='waiting', note='index minutes not available yet',
-                                index_error='old-index-error', empty_tick=True, fetch_skipped='old-skip')
+                                index_error='old-index-error', empty_tick=True, fetch_skipped='old-skip',
+                                last_bar_ts=PREV + 'T15:00:00', bars_fed=41, engines=41,
+                                fills_today=1696, close_confirmed=True, close_corrections=3,
+                                close_unconfirmed=2, close_unconfirmed_syms=[S, 'sh688836'],
+                                close_deferred=['mother'])
         times = ['10:00:05', '10:05:05', '10:10:05', '10:15:05']
         results, statuses = [], []
         for i, hms in enumerate(times):
@@ -209,6 +213,8 @@ def test_status_lifecycle():
         assert sw['fetch']['fetched'] == 0 and sw['fetch']['failed'] == 0, out
         assert sw['fetch']['errors'] == {}, out
         assert sw['fetch']['index_error'] == 'index timeout', out
+        # H9：'index timeout' 无 empty_<date> 答复 → 判为源故障（休市源答复含 empty_<date>）
+        assert sw['fetch']['index_status'] == 'error', out
         assert sw['fetch']['prev_close_confirmation'] == marker, out
         assert sw['last_bar_ts'] == sp['last_bar_ts'], out
         assert sw['bars_fed'] == sp['bars_fed'] and sw['engines'] == sp['engines'], out
@@ -224,6 +230,23 @@ def test_status_lifecycle():
         assert rw2['fetch']['observed_at'] == D + 'T10:30:05', out
         assert sw2['fetch']['prev_close_confirmation'] == marker, out
         assert not out['waiting_repeat']['nested_prev_keys'], out
+        # H9c：新交易日（次日）首 tick 进 waiting，不得沿用上一交易日的日域累计摘要。
+        ND = '2099-01-06'
+        MIN.fetch_minutes = lambda *a, **k: ([], 'sina', 'sina:empty_' + ND)
+        K.intraday_run_once(date=ND, now=C.get_parse_cn_ts()(ND + 'T09:35:05'), cfg=cfg,
+                            minutes_override=None, engines_filter=['mother'], write_status=True)
+        sw3 = C.read_json(K.INTRADAY_STATUS_P, {}) or {}
+        out['waiting_cross_day'] = {k: sw3.get(k) for k in
+                                    ('date', 'phase', 'last_bar_ts', 'bars_fed', 'engines',
+                                     'fills_today', 'empty_tick', 'index_error')}
+        assert sw3['date'] == ND and sw3['phase'] == 'waiting', out
+        assert sw3['last_bar_ts'] is None and sw3['fills_today'] is None, out
+        assert sw3['bars_fed'] == 0 and sw3['engines'] == 0, out
+        assert sw3['close_confirmed'] is None and sw3['close_corrections'] is None, out
+        assert sw3['close_unconfirmed'] is None and sw3['close_unconfirmed_syms'] is None, out
+        assert sw3['close_deferred'] is None, out
+        assert sw3['fetch']['index_status'] == 'empty', out
+        out['waiting_cross_day_close_fields_cleared'] = True
         e.db.close()
         return out
     finally:

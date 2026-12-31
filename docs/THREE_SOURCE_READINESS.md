@@ -387,3 +387,13 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   `errors/fetch_failed/fetch_errors`；新 core waiting 应为 `errors=[]`、`fetch.mode=index_gate`、
   `fetch.observed_at` 等于本 tick，而非沿用上一 tick。正常等待保持 OK；任何旧 waiting
   `errors>0` 或个股 `fetch_failed/fetch_errors>0` 必须 WARN，先查 feed/data_plane 再判健康。
+
+## 16. 指数闸传输失败不得等同正常 waiting；跨日 waiting 清空日域摘要（a1de mail#2899 H9/H9c）
+
+- **H9 指数闸故障假绿**：28a624d 的 `fetch.mode=index_gate` 正确表示本 tick 未跑个股抓取，但把「源明确答复当日无分钟」和「所有源均传输/解析失败」都写成 `fetched=failed=0/errors={}`。后一种情况下 health 仍 OK；若持续整日，`intraday_loop` 又会将每个 `no_index_minutes` 槽位标 done，最终无盘中 bar 而由 settle 走 daily replay，全天没有一条告警。
+- **core**：waiting 的 `fetch.index_status` 区分 `empty`（错误串含源明确答复 `empty_<date>`）与 `error`（不含该答复）。判别不依赖异常类型：休市时新浪可明确 empty、东财同时 RemoteDisconnected，只要有一个源明确答复当日无分钟，就仍是正常等待。返回与落盘均保留截断后的 `index_error` 和本 tick `observed_at/fetch_at`。
+- **health**：当日 waiting 且 `fetch.index_status=error` → WARN + `index_gate_source_error=1`；无该字段的旧状态回退看 `index_error` 是否含当日 `empty_<date>`。`empty` 正控制保持 OK。明细同时展示 `fetch_index_status` 与最多 80 字 `fetch_index_error`。
+- **H9c 跨日 waiting**：`prev.date != date` 时清空 `last_bar_ts/fills_today/close_confirmed/close_corrections/close_unconfirmed(_syms)/close_deferred`，并置 `bars_fed=0/engines=0`；不得把上一交易日的收盘摘要挂在新日期下。同日 waiting 仍保留当日累计 bar 摘要与上一收盘确认的 `prev_*` 留档。
+- **01-04 验收 ⑰ 扩展**：waiting 除 `errors/fetch_failed/fetch_errors` 外，必须核 `fetch.index_status`；`error`（或旧数据无该字段且 index_error 无 `empty_<date>`）必须 WARN，`empty` 才允许 OK。新交易日首 tick 不得出现上一交易日的 `last_bar_ts/fills_today/close_*`。
+- **回归**：`test_health_idle_errors.py` 增新字段传输失败、旧字段回退、empty 正控制；`test_status_lifecycle.py` 增 index_status 与跨日日域清空。观澜 `a22_health_waiting_gate_transport_probe.py` 修前 3 个 H9 residual true，修后 7 个 residual 全 false（含 H8/H8b 与两项休市正控制）；原 H8 与 idle-errors 探针继续通过。
+- 备份：`ops/backups/health-waiting-h9-<UTC>/`。

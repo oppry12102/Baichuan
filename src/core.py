@@ -1505,11 +1505,18 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 # 或任何账本引擎。fetch 必须描述这次真实探测，不能保留上一 tick 的
                 # observed_at / failed / errors 冒充当前观测；指数暂无分钟由独立的
                 # note/index_error 表达，不伪装成一次个股抓取失败（clean waiting=OK）。
+                # H9（a1de）：指数闸失败有两类，不能都算「正常等待」——
+                #   源明确答复「当日无分钟」（err 含 empty_<date>，休市/未开盘）→ index_status=empty；
+                #   所有源都传输/解析失败（err 无 empty_<date>）→ index_status=error，
+                #   此时 health 必须 WARN（否则网络整日断时 phase 全天 waiting、无任何告警）。
+                idx_err_s = (idx_err or "")[:160]
+                gate_empty = ("empty_" + date) in idx_err_s
                 gate_fetch = {"fetched": 0, "failed": 0, "sources": {}, "errors": {},
                               "mode": "index_gate",
                               "index_symbol": cfg["universe"].get("index_symbol", "sh000300"),
                               "index_source": idx_src,
-                              "index_error": (idx_err or "")[:160],
+                              "index_status": ("empty" if gate_empty else "error"),
+                              "index_error": idx_err_s,
                               "observed_at": now.isoformat(), "fetch_at": now.isoformat()}
                 res = {"date": date, "skipped": "no_index_minutes",
                        "index_error": (idx_err or "")[:160], "engines": {},
@@ -1520,6 +1527,14 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                     # 清空。历史收盘确认仅以 prev_* 留档，不与当前指数闸观测混成一份。
                     prev = C.read_json(INTRADAY_STATUS_P, {}) or {}
                     fetch_now = dict(gate_fetch)
+                    day_scoped = {}
+                    if prev.get("date") != date:
+                        # H9c：跨日 waiting 不沿用上一交易日的日域累计摘要（fills_today/
+                        # last_bar_ts/bars_fed/engines/close_confirmed 都是当日口径）。
+                        day_scoped = {"bars_fed": 0, "engines": 0, "fills_today": None,
+                                      "last_bar_ts": None, "close_confirmed": None,
+                                      "close_corrections": None, "close_unconfirmed": None,
+                                      "close_unconfirmed_syms": None, "close_deferred": None}
                     if prev.get("date") == date:
                         prev_fetch = prev.get("fetch") or {}
                         for key in ("close_confirmation", "close_confirmation_summary"):
@@ -1531,7 +1546,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                                           note="index minutes not available yet",
                                           index_error=(idx_err or "")[:160],
                                           empty_tick=True, fetch_skipped="no_index_minutes",
-                                          errors=[], fetch=fetch_now)
+                                          errors=[], fetch=fetch_now, **day_scoped)
                 return res
             mmap, fmeta = MIN.load_minutes(
                 sorted(need_syms), date, scale=ex["bar_minutes"], allow_net=allow_net,
