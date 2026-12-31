@@ -1509,8 +1509,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 #   源明确答复「当日无分钟」（err 含 empty_<date>，休市/未开盘）→ index_status=empty；
                 #   所有源都传输/解析失败（err 无 empty_<date>）→ index_status=error，
                 #   此时 health 必须 WARN（否则网络整日断时 phase 全天 waiting、无任何告警）。
-                idx_err_s = (idx_err or "")[:160]
-                gate_empty = ("empty_" + date) in idx_err_s
+                # H9d（a1de）：聚合器可返回最多 300 字。分类必须看完整 idx_err，
+                # 不能先按 160 字展示长度截断；否则首源长异常会遮住第二源的 empty 答复，
+                # 把休市/未开盘误报成源故障。存储与 health 展示仍用有界文本。
+                idx_err_full = (idx_err or "")
+                idx_err_s = idx_err_full[:160]
+                gate_empty = ("empty_" + date) in idx_err_full
                 gate_fetch = {"fetched": 0, "failed": 0, "sources": {}, "errors": {},
                               "mode": "index_gate",
                               "index_symbol": cfg["universe"].get("index_symbol", "sh000300"),
@@ -1519,7 +1523,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                               "index_error": idx_err_s,
                               "observed_at": now.isoformat(), "fetch_at": now.isoformat()}
                 res = {"date": date, "skipped": "no_index_minutes",
-                       "index_error": (idx_err or "")[:160], "engines": {},
+                       "index_error": idx_err_s, "engines": {},
                        "bars_fed": 0, "fills": 0, "errors": [], "fetch": gate_fetch,
                        "skipped_done": [], "total_fills_today": None}
                 if write_status:
@@ -1534,7 +1538,9 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                         day_scoped = {"bars_fed": 0, "engines": 0, "fills_today": None,
                                       "last_bar_ts": None, "close_confirmed": None,
                                       "close_corrections": None, "close_unconfirmed": None,
-                                      "close_unconfirmed_syms": None, "close_deferred": None}
+                                      "close_unconfirmed_syms": None, "close_deferred": None,
+                                      # H9e：未跑本日引擎，上一日单 tick 展示计数也清空。
+                                      "fills_tick": None, "ref_refreshed": None}
                     if prev.get("date") == date:
                         prev_fetch = prev.get("fetch") or {}
                         for key in ("close_confirmation", "close_confirmation_summary"):
@@ -1544,7 +1550,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                                 fetch_now["prev_" + key] = prev_fetch["prev_" + key]
                     write_intraday_status(date=date, phase="waiting", error=None,
                                           note="index minutes not available yet",
-                                          index_error=(idx_err or "")[:160],
+                                          index_error=idx_err_s,
                                           empty_tick=True, fetch_skipped="no_index_minutes",
                                           errors=[], fetch=fetch_now, **day_scoped)
                 return res

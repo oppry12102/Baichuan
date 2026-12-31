@@ -5,7 +5,9 @@
   H3 空 tick 恢复真喂 bar 后 empty_tick/fetch_skipped 清理；
   H4 暂时 phase=error 后正常 idle 清旧 error；
   H5 D-1 no_index_minutes 的 note/index_error 不泄漏到 D 日正常 tick；
-  G2 同日目标已重放时 prog 不并回已退出标的；目标未重放/仍有持仓挂单时保险仍在。
+  G2 同日目标已重放时 prog 不并回已退出标的；目标未重放/仍有持仓挂单时保险仍在；
+  H9d 首源长错误 + 第二源 empty 经真实聚合器后，分类看完整错误、存储仍截断；
+  H9e 跨日 waiting 清上一交易日的 fills_tick/ref_refreshed。
 """
 
 import copy
@@ -230,15 +232,38 @@ def test_status_lifecycle():
         assert rw2['fetch']['observed_at'] == D + 'T10:30:05', out
         assert sw2['fetch']['prev_close_confirmation'] == marker, out
         assert not out['waiting_repeat']['nested_prev_keys'], out
-        # H9c：新交易日（次日）首 tick 进 waiting，不得沿用上一交易日的日域累计摘要。
+        # H9c/H9d/H9e：新交易日（次日）首 tick 进 waiting，不得沿用上一交易日的
+        # 日域摘要或单 tick 计数；首源长传输错误 + 第二源明确 empty 时，走真实
+        # MIN.fetch_minutes 聚合器，分类必须看完整聚合错误（最多 300 字），不能先按
+        # 展示长度 160 字截断再把 empty 误判成传输故障。
         ND = '2099-01-06'
-        MIN.fetch_minutes = lambda *a, **k: ([], 'sina', 'sina:empty_' + ND)
-        K.intraday_run_once(date=ND, now=C.get_parse_cn_ts()(ND + 'T09:35:05'), cfg=cfg,
-                            minutes_override=None, engines_filter=['mother'], write_status=True)
+        K.write_intraday_status(fills_tick=12, ref_refreshed=2)
+        real_fetch = old[3]
+        real_sina, real_em = MIN._fetch_sina, MIN._fetch_em
+        try:
+            MIN._fetch_sina = lambda *a, **k: (None, 'TimeoutError: ' + 'x' * 160)
+            MIN._fetch_em = lambda *a, **k: ([], None)
+            MIN.fetch_minutes = real_fetch
+            abars, asrc, aerr = real_fetch('sh000300', ND, source='sina')
+            out['H9d_real_aggregator'] = {
+                'bars': abars, 'source': asrc, 'error': aerr, 'error_len': len(aerr or ''),
+                'empty_marker_pos': (aerr or '').find('empty_' + ND),
+                'first160_has_empty': ('empty_' + ND) in (aerr or '')[:160]}
+            assert abars is None and asrc is None, out
+            assert len(aerr) > 160 and ('empty_' + ND) in aerr, out
+            assert ('empty_' + ND) not in aerr[:160], out
+            K.intraday_run_once(date=ND, now=C.get_parse_cn_ts()(ND + 'T09:35:05'), cfg=cfg,
+                                minutes_override=None, engines_filter=['mother'], write_status=True)
+        finally:
+            MIN._fetch_sina, MIN._fetch_em = real_sina, real_em
         sw3 = C.read_json(K.INTRADAY_STATUS_P, {}) or {}
         out['waiting_cross_day'] = {k: sw3.get(k) for k in
                                     ('date', 'phase', 'last_bar_ts', 'bars_fed', 'engines',
-                                     'fills_today', 'empty_tick', 'index_error')}
+                                     'fills_today', 'fills_tick', 'ref_refreshed', 'empty_tick',
+                                     'index_error', 'close_confirmed', 'close_corrections',
+                                     'close_unconfirmed', 'close_unconfirmed_syms', 'close_deferred')}
+        out['waiting_cross_day']['index_status'] = sw3['fetch'].get('index_status')
+        out['waiting_cross_day']['fetch_index_error'] = sw3['fetch'].get('index_error')
         assert sw3['date'] == ND and sw3['phase'] == 'waiting', out
         assert sw3['last_bar_ts'] is None and sw3['fills_today'] is None, out
         assert sw3['bars_fed'] == 0 and sw3['engines'] == 0, out
@@ -246,7 +271,13 @@ def test_status_lifecycle():
         assert sw3['close_unconfirmed'] is None and sw3['close_unconfirmed_syms'] is None, out
         assert sw3['close_deferred'] is None, out
         assert sw3['fetch']['index_status'] == 'empty', out
+        assert sw3['fills_tick'] is None and sw3['ref_refreshed'] is None, out
+        assert sw3['index_error'] == aerr[:160], out
+        assert sw3['fetch']['index_error'] == aerr[:160], out
+        assert ('empty_' + ND) not in sw3['fetch']['index_error'], out
         out['waiting_cross_day_close_fields_cleared'] = True
+        out['H9d_classified_before_display_truncation'] = True
+        out['H9e_cross_day_tick_fields_cleared'] = True
         e.db.close()
         return out
     finally:

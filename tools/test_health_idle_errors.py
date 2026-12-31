@@ -128,6 +128,17 @@ def test_health_idle_errors():
                                               'index_error': 'sina:TimeoutError: timed out',
                                               'observed_at': D + 'T09:40:05',
                                               'fetch_at': D + 'T09:40:05'}},
+        # H9d：新字段 empty 是完整聚合错误的分类结果；展示用的 legacy 文本可能因
+        # 160 字截断看不到 empty 标记，不得因此重新回退判成 WARN。
+        'H9d_explicit_empty_overrides_truncated_legacy': {
+            'phase': 'waiting', 'note': 'index minutes not available yet',
+            'index_error': 'sina:TimeoutError: ' + 'x' * 132,
+            'empty_tick': True, 'fetch_skipped': 'no_index_minutes',
+            'errors': [], 'last_bar_ts': None,
+            'fetch': {'fetched': 0, 'failed': 0, 'errors': {}, 'mode': 'index_gate',
+                      'index_status': 'empty',
+                      'index_error': 'sina:TimeoutError: ' + 'x' * 132,
+                      'observed_at': D + 'T09:40:05', 'fetch_at': D + 'T09:40:05'}},
         'H9_gate_legacy_index_error_timeout': {'phase': 'waiting',
                                                'note': 'index minutes not available yet',
                                                'index_error': 'index timeout', 'empty_tick': True,
@@ -157,6 +168,8 @@ def test_health_idle_errors():
     assert lv['pool_error_with_fail'] == 'WARN' and 'fetch_mkt_pool_error_context=1' in out['pool_error_with_fail']['detail'], out
     assert lv['waiting_no_index'] == 'OK', out
     assert lv['H9_gate_transport_error'] == 'WARN' and 'index_gate_source_error=1' in out['H9_gate_transport_error']['detail'], out
+    assert lv['H9d_explicit_empty_overrides_truncated_legacy'] == 'OK', out
+    assert ('empty_' + D) not in out['H9d_explicit_empty_overrides_truncated_legacy']['detail'], out
     assert lv['H9_gate_legacy_index_error_timeout'] == 'WARN', out
     assert lv['H8_waiting_exec_errors'] == 'WARN' and 'current_tick_exec_errors=1' in out['H8_waiting_exec_errors']['detail'], out
     assert lv['H8b_waiting_fetch_failed'] == 'WARN' and 'current_tick_fetch_failed=2' in out['H8b_waiting_fetch_failed']['detail'], out

@@ -397,3 +397,19 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 - **01-04 验收 ⑰ 扩展**：waiting 除 `errors/fetch_failed/fetch_errors` 外，必须核 `fetch.index_status`；`error`（或旧数据无该字段且 index_error 无 `empty_<date>`）必须 WARN，`empty` 才允许 OK。新交易日首 tick 不得出现上一交易日的 `last_bar_ts/fills_today/close_*`。
 - **回归**：`test_health_idle_errors.py` 增新字段传输失败、旧字段回退、empty 正控制；`test_status_lifecycle.py` 增 index_status 与跨日日域清空。观澜 `a22_health_waiting_gate_transport_probe.py` 修前 3 个 H9 residual true，修后 7 个 residual 全 false（含 H8/H8b 与两项休市正控制）；原 H8 与 idle-errors 探针继续通过。
 - 备份：`ops/backups/health-waiting-h9-<UTC>/`。
+
+## 17. 指数闸分类先于展示截断；跨日清掉单 tick 计数（a1de mail#2940 H9d/H9e）
+
+- **H9d**：`MIN.fetch_minutes` 汇总各源错误最多 300 字，而 0134ecc 在 core 中先截成 160 字再查
+  `empty_<date>`。若新浪是长传输错误、东财随后明确答复当日无分钟，空数据标记会被截掉，
+  休市/未开盘被误报 `index_status=error`、health WARN。这是误报，不会重新引入纯 timeout/URLError
+  假绿。修为**完整聚合错误负责分类，160 字仅用于存储与展示**；不因文本不可见就推翻已观测的
+  源明确 empty 答复。回归用真实聚合器构造 207 字错误（empty 标记从第 191 字起）并走真 core。
+- **H9e**：跨日 waiting 除 H9c 的日域字段外，同时清 `fills_tick/ref_refreshed=null`。它们只是
+  单 tick 展示计数；新日指数闸未跑引擎，不应留上一交易日的值。无账本、成交或结算影响。
+- 纯 timeout/URLError 仍必须 `index_status=error` 并 WARN；任一源明确 `empty_<date>` 才 OK。
+  01-04 验收 ⑰ 再核跨日 `fills_tick/ref_refreshed` 为空；15:05 后仍按 §10–§16 验收。
+- 回归：`tools/test_status_lifecycle.py` 增 H9d 真聚合器+真 core、存储截断、H9e 断言；最终树
+  17 个 `tools/test_*.py` 全 rc=0，观澜 H9 7 residual、H8 5 residual 全 false，idle-errors
+  探针 `--expect-fixed` rc=0；compileall / git diff --check 过。
+- 备份：`ops/backups/health-waiting-h9d-<UTC>/`。
