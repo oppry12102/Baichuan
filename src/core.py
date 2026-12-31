@@ -190,7 +190,13 @@ def prime_confirmed_close_marks(e, d, cfg=None):
         return 0
     n = 0
     for s in confirmed:
-        c = ((raw.get(s) or {}).get(d) or {}).get("close")
+        row = (raw.get(s) or {}).get(d) or {}
+        # a1de mail#2417 点2：cache/bars 当日行可能是 15:05 由 ensure_bars 写下的
+        # 新浪分钟聚合（未确认、且读的是确认前的旧末根）。只认 mkt/d093 官方日线为权威，
+        # 否则会把 marks 从 15:05 重抓的确认值拉回陈旧值。
+        if not MIN.is_official_daily_bar(row):
+            continue
+        c = row.get("close")
         if c is None:
             continue
         c = float(c)
@@ -1486,7 +1492,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
         if close_confirmed and need_min_ts and need_min_ts[11:19] >= "15:00:00":
             close_syms = sorted(need_syms)
             if minutes_override is None:
-                daily_map = M.ensure_bars(close_syms, date, date, cfg=cfg, allow_net=True)
+                # allow_sina_fill=False（a1de mail#2417）：15:05 时 mkt/d093 当日日线未入库
+                # （16:25/16:32 才到），若允许新浪兜底会把「确认前」的 15:00 陈旧末根聚合成
+                # 当日 cache/bars 行（自指来源）。这里只要官方行：没到就留空，refresh 用 15:05
+                # 重抓的新浪真值，缺行由后续 settle/ctx 的 ensure_bars 按确认后分钟缓存补。
+                daily_map = M.ensure_bars(close_syms, date, date, cfg=cfg, allow_net=True,
+                                          allow_sina_fill=False)
                 corrected, close_meta = MIN.refresh_close_minutes(
                     close_syms, date, scale=ex["bar_minutes"], timeout=ex["fetch_timeout_s"],
                     retries=ex["fetch_retries"], workers=ex["fetch_workers"], daily_map=daily_map)
@@ -1494,6 +1505,18 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 close_corrections = {s: b for s, b in corrected.items()
                                      if (close_meta.get("corrections") or {}).get(s)}
                 fmeta["close_confirmation"] = close_meta
+                # 15:05 验收机读冒烟（a1de mail#2417）：确认汇总落盘 state/close_confirmation_<date>.json
+                # （n_confirmed/n_corrected/volume_aligned/official_sources；self_referential 必须 False）。
+                try:
+                    summ = MIN.close_confirmation_summary(date, close_syms)
+                    C.atomic_write_json(os.path.join(STATE_DIR, f"close_confirmation_{date}.json"),
+                                        dict(summ, written_at=C.now_bj().isoformat()))
+                    fmeta["close_confirmation_summary"] = {
+                        k: summ.get(k) for k in ("n_confirmed", "n_corrected", "close_aligned",
+                                                 "volume_aligned", "official_sources",
+                                                 "self_referential")}
+                except Exception as exc:  # noqa: BLE001
+                    fmeta["close_confirmation_summary_error"] = f"{type(exc).__name__}: {exc}"[:160]
                 for sym, last in corrected.items():
                     rows = [b for b in (mmap.get(sym) or []) if b.get("ts") != last.get("ts")]
                     rows.append(last)

@@ -293,6 +293,27 @@ def check():
     if s2.get("asof") and asof and s2.get("asof") != asof:
         add("asof_consistency", WARN, f"status.asof={s2.get('asof')} vs computed {asof}")
 
+    # I0. 收盘确认汇总（a1de mail#2417 自指冒烟）：自指来源/校后残差必须为 0
+    try:
+        ccp = os.path.join(BASE, "state", f"close_confirmation_{asof}.json")
+        if asof and os.path.exists(ccp):
+            cc = C.read_json(ccp, {}) or {}
+            n_conf = int(cc.get("n_confirmed") or 0)
+            bad_src = cc.get("self_referential") or bool(cc.get("non_official_official_source"))
+            vm = (cc.get("validate") or {}).get("mismatch")
+            lvl = OK
+            if bad_src or (vm not in (None, 0)):
+                lvl = WARN
+            if bad_src and n_conf > 0:
+                lvl = FAIL
+            add("close_confirmation", lvl,
+                f"date={asof} confirmed={n_conf} corrected={cc.get('n_corrected')} "
+                f"close_aligned={cc.get('close_aligned')} volume_aligned={cc.get('volume_aligned')} "
+                f"official_sources={cc.get('official_sources')} "
+                f"non_official={cc.get('non_official_official_source')} validate_mismatch={vm}")
+    except Exception as e:
+        add("close_confirmation", WARN, f"{type(e).__name__}: {e}")
+
     # I. 执行方式（盘中实时 vs 日线回放）
     try:
         ex = (cfg.get("execution") or {})

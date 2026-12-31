@@ -701,7 +701,7 @@ def _record_cache_events(events):
 
 
 def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, fetch_log=None,
-                       changes_sink=None):
+                       changes_sink=None, allow_sina_fill=True):
     local = dict(load_local_bars(sym))
     flog = fetch_log if fetch_log is not None else _fetch_log()
     req_start = None
@@ -739,6 +739,11 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                             "reason": "local_official_kept_daily_sources_missing",
                         })
                     continue
+                if not allow_sina_fill:
+                    # a1de mail#2417：15:05 收盘确认时不构造新浪兜底行（候选日只剩尾部 end，
+                    # 读的仍是确认前的旧 15:00 分钟缓存，属自指来源）；官方日线没到就留空，
+                    # 由后续 settle/ctx 的 ensure_bars（届时分钟缓存已带确认值）补。
+                    continue
                 sb = sina_daily_from_minutes(sym, day)
                 if sb:
                     sb["cache_fill_reason"] = "local_mkt_d093_missing"
@@ -748,7 +753,11 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                     new_bars[day] = sb
                     sina_fills.append(day)
             _LAST_FETCH[sym] = {"end": end, "raw": raw, "summary": summary}
-            _FETCHED_TAIL.add((sym, end))
+            # allow_sina_fill=False 且官方源本轮无当日行（15:05 常规情形）时什么都没写：
+            # 不占 _FETCHED_TAIL、不写 flog（避免把「官方未到」的探测记成该日已完成取数，
+            # 12 小时内挡住后续 ensure_bars 的补取）。
+            if allow_sina_fill or new_bars or cache_events:
+                _FETCHED_TAIL.add((sym, end))
             if new_bars:
                 for k, v in new_bars.items():
                     if req_start <= k <= end:
@@ -760,23 +769,26 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                     if i > 0:
                         local[k]["prev_close"] = local[keys[i - 1]]["close"]
                 save_local_bars(sym, local)
-            flog[sym] = {"end": end, "ts": time.time(), "src": src,
-                         "errors": summary.get("errors") or {},
-                         # 保留既有尾部 src；本批变更另在 cache_sources_delta 中可见。
-                         "cache_sources": {k: local[k].get("src") for k in sorted(new_bars)
-                                           if k in local},
-                         "cache_sources_delta": {str(e.get("day")): {
-                             "from": e.get("from_src"), "to": e.get("to_src"),
-                             "kind": e.get("kind")} for e in cache_events},
-                         "sina_fills": sina_fills,
-                         "cache_changes": cache_events}
+            if allow_sina_fill or new_bars or cache_events:
+                flog[sym] = {"end": end, "ts": time.time(), "src": src,
+                             "errors": summary.get("errors") or {},
+                             # 保留既有尾部 src；本批变更另在 cache_sources_delta 中可见。
+                             "cache_sources": {k: local[k].get("src") for k in sorted(new_bars)
+                                               if k in local},
+                             "cache_sources_delta": {str(e.get("day")): {
+                                 "from": e.get("from_src"), "to": e.get("to_src"),
+                                 "kind": e.get("kind")} for e in cache_events},
+                             "sina_fills": sina_fills,
+                             "cache_changes": cache_events}
             if changes_sink is not None:
                 changes_sink[sym] = cache_events
     _LAST_FETCH.setdefault(sym, {"end": end, "raw": {}, "summary": {"selected": "local"}})
     return sym, local
 
 
-def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True):
+def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True,
+                allow_sina_fill=True):
+    """取各标的日线缓存；allow_sina_fill=False 时只用 mkt/d093 官方源，不以新浪分钟聚合补行。"""
     cfg = cfg or C.load_config()
     syms = sorted({str(s).lower() for s in symbols if s})
     out = {}
@@ -787,7 +799,7 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True)
     def _wrap(s):
         # 每线程内修改共享 flog dict 键（各线程操作不同 symbol 键，GIL 下安全）
         return _update_one_symbol(s, need_start, end, cfg, force, allow_net, fetch_log=flog,
-                                  changes_sink=changes_by_sym)
+                                  changes_sink=changes_by_sym, allow_sina_fill=allow_sina_fill)
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for s, loc in ex.map(_wrap, syms):

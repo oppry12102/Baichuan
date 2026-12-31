@@ -235,6 +235,21 @@ def close_confirmation_meta(date, sym):
 
 CLOSE_ALIGN_TOL = 0.005   # 半 tick：分钟价到分，官方日线 close 是结算权威，≥半 tick 即对齐
 CLOSE_CONFIRM_REASON = "sina_15:00_unsettled_auction"
+OFFICIAL_DAILY_SRCS = ("mkt", "d093")   # 结算权威日线来源
+
+
+def is_official_daily_bar(bar):
+    """是否官方日线权威（mkt/d093）。
+
+    a1de mail#2417：15:05 时 mkt EOD 批量（约 16:25）与 d093 当日行（约 16:32）尚未入库，
+    ensure_bars 走 A24 新浪兜底 sina_daily_from_minutes 读到的正是同一份旧分钟缓存——
+    拿它当「官方」会把 15:05 重抓的真值反向校回 15:00:0x 的陈旧值
+    （close_correction.official_source="sina"、volume_aligned 恒 False）。
+    新浪聚合/无来源标识的日线只作参考，不是结算权威 → 不校正。
+    """
+    if not isinstance(bar, dict):
+        return False
+    return str(bar.get("src") or "").strip().lower() in OFFICIAL_DAILY_SRCS
 
 
 def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
@@ -264,6 +279,10 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
         confirmed["src"] = "sina"
         correction = None
         official = (daily_map or {}).get(sym, {}).get(date)
+        if official and not is_official_daily_bar(official):
+            # 非官方（新浪分钟聚合 / 无 src）不是结算权威：不得反向覆盖 15:05 重抓值
+            meta.setdefault("non_official_ignored", {})[sym] = str(official.get("src") or "")
+            official = None
         if official and official.get("close") is not None:
             c0, c1 = float(last["close"]), float(official["close"])
             v0 = float(last.get("volume") or 0)
@@ -415,15 +434,17 @@ def load_minutes(symbols, date, scale=5, allow_net=True, force_refresh=False,
 
 
 def validate_against_daily(date, syms=None):
-    """收盘后核对：分钟最后一根 close 与日线 raw close 一致（差 < 半 tick）。只读。
+    """收盘后核对：分钟最后一根 close 与官方日线 raw close 一致（差 < 半 tick）。只读。
 
-    返回 {"date","checked","mismatch","examples"}。
+    只与 mkt/d093 官方日线比较（a1de mail#2417）：cache/bars 当日行若是新浪分钟聚合，
+    拿它比等于分钟缓存自证（且可能是确认前的陈旧值），跳过并计 skipped_non_official。
+    返回 {"date","checked","mismatch","skipped_non_official","examples"}。
     """
     import market as M
     if syms is None:
         syms = [f[:-5] for f in os.listdir(cache_dir(date)) if f.endswith(".json")] \
             if os.path.isdir(cache_dir(date)) else []
-    checked, bad = 0, []
+    checked, bad, skipped = 0, [], 0
     for s in sorted(set(str(x).lower() for x in syms)):
         bars = read_cached(date, s)
         if not bars:
@@ -432,9 +453,59 @@ def validate_against_daily(date, syms=None):
         rb = loc.get(date)
         if not rb:
             continue
+        if not is_official_daily_bar(rb):
+            skipped += 1
+            continue
         checked += 1
         c = float(bars[-1]["close"])
         rc = float(rb["close"])
         if abs(c - rc) >= CLOSE_ALIGN_TOL:
             bad.append({"symbol": s, "minute_close": c, "daily_close": rc})
-    return {"date": date, "checked": checked, "mismatch": len(bad), "examples": bad[:5]}
+    return {"date": date, "checked": checked, "mismatch": len(bad),
+            "skipped_non_official": skipped, "examples": bad[:5]}
+
+def close_confirmation_summary(date, syms=None):
+    """当日收盘确认汇总（只读，供 sources_health 审计与 15:05 验收）。
+
+    只统计带 close_confirmed_at 的分钟缓存（A22 之后日才有）；历史日（如 12-31 无确认戳）
+    返回 n_confirmed=0，不会被误读成「确认失败」。official_source 只应出现 mkt/d093
+    （出现 sina 即自指回归，a1de mail#2417 机读冒烟）。
+    """
+    d = cache_dir(date)
+    if syms is None:
+        syms = [f[:-5] for f in os.listdir(d) if f.endswith(".json")] if os.path.isdir(d) else []
+    confirmed = 0
+    corrected = 0
+    close_aligned = 0
+    volume_aligned = 0
+    official_sources = {}
+    non_official_sources = {}
+    for s in sorted(set(str(x).lower() for x in syms)):
+        doc = C.read_json(cache_path(date, s), None)
+        if not isinstance(doc, dict) or not doc.get("close_confirmed_at"):
+            continue
+        confirmed += 1
+        cc = doc.get("close_correction") or None
+        if not cc:
+            continue
+        corrected += 1
+        if cc.get("close_aligned"):
+            close_aligned += 1
+        if cc.get("volume_aligned"):
+            volume_aligned += 1
+        src = str(cc.get("official_source") or "").lower()
+        if src in OFFICIAL_DAILY_SRCS:
+            official_sources[src] = official_sources.get(src, 0) + 1
+        else:
+            non_official_sources[src or "none"] = non_official_sources.get(src or "none", 0) + 1
+    out = {"date": date, "n_confirmed": confirmed, "n_corrected": corrected,
+           "close_aligned": close_aligned, "volume_aligned": volume_aligned,
+           "official_sources": official_sources,
+           "non_official_official_source": non_official_sources,
+           "self_referential": bool(non_official_sources),
+           "close_source": {}}
+    if confirmed:
+        v = validate_against_daily(date, syms)
+        out["validate"] = {k: v[k] for k in ("checked", "mismatch", "skipped_non_official")}
+        out["validate"]["examples"] = v.get("examples") or []
+    return out

@@ -158,3 +158,40 @@ test_market_fallback、test_infrastructure_fixes 全过。备份 `ops/backups/re
 历史不回改：12-31 分钟缓存无 `close_confirmed_at`，已写 DAY_SNAPSHOT/净值/账本一字未动。
 回归：`tools/test_close_align.py`（半 tick 对齐 / 竞价量对齐 / 区间扩展 / 不缩量 / validate 同判据）；
 原 10 个回归全绿。备份 `ops/backups/close-align-<UTC 时间戳>/`。
+
+## 9. 收盘确认去自指（a1de mail#2417 / #2429 复核）
+
+观澜复核 f4ba520 发现：15:05 的「官方日线」不是官方源而是旧分钟缓存的回显。
+`core.intraday_run_once` 在 15:05 tick 先 `ensure_bars(close_syms, date, date, allow_net=True)`；
+mkt EOD 批量（12-31 实测 16:25:14）与 d093 当日行（16:32）尚未入库 → A24 新浪兜底
+`_update_one_symbol` 构造 `sina_daily_from_minutes(sym, date)`，读的正是同一份 15:00:0x 的旧末根。
+于是 `refresh_close_minutes` 的 c1（「官方」）= 陈旧值、c0（15:05 重抓）= 真值，`>=0.005` 恒成立 →
+**把真值反向校回旧值**（`close_correction.official_source="sina"`），
+`auction_vol ≡ 陈旧末根量` → `volume_aligned=False` 恒成立（f4ba520 竞价量修正永不生效）；
+`cache/bars` 当日行留下未确认的新浪聚合，settle 的 `prime_confirmed_close_marks` 再把它拉回 marks（mail#2429）。
+12-31 未暴露：分钟缓存 0 只带 `close_confirmed_at`（A22 17:51 才上线），该路径 12-31 从未跑过；**01-04 15:05 必现**。
+
+修复（4 处 + 可观测）：
+
+1. `minute.OFFICIAL_DAILY_SRCS=("mkt","d093")` / `is_official_daily_bar(bar)`：
+   `refresh_close_minutes` 的 `daily_map` 只有 `src∈{mkt,d093}` 才算结算权威；
+   新浪聚合/无 src → 不校 close、不校量（保留 15:05 重抓值），记 `meta.non_official_ignored`。
+2. `core.prime_confirmed_close_marks`：只认 `is_official_daily_bar`，sina 聚合行跳过（不拉回 marks / bars）。
+3. `core.intraday_run_once` 15:05 段：`ensure_bars(..., allow_sina_fill=False)` —— 15:05 根本不再写
+   新浪聚合的当日 `cache/bars` 行（自指来源）；官方行到位（16:25+）后由后续 `ensure_bars` 正常补（届时分钟缓存
+   已带确认值）。`allow_sina_fill=False` 时若官方源本轮无当日行，不占 `_FETCHED_TAIL`、不写 flog（不挡补取）。
+4. `minute.validate_against_daily`：只与官方日线比较，跳过非官方行并计 `skipped_non_official`。
+5. 可观测：`minute.close_confirmation_summary(date, syms)` 汇总当日确认（n_confirmed/n_corrected/
+   close_aligned/volume_aligned/official_sources/non_official_official_source/self_referential/validate），
+   15:05 后写 `state/close_confirmation_<date>.json` 并进 `intraday_status.fetch.close_confirmation_summary`；
+   `tools/health_check.py` 新增 `close_confirmation` 检查（`self_referential` → FAIL；validate mismatch → WARN）。
+
+验收口径（01-04 15:05 后）：
+① `state/close_confirmation_2027-01-04.json` 的 `non_official_official_source` 为空、`self_referential=false`；
+② `close_correction.official_source` ∈ {mkt,d093}；官方行已到则 `volume_aligned` 应 >0（12-31 分布 ~145/191）；
+③ 官方 16:25 未到 → `n_corrected=0`（无校正、无自指），`close_confirmed_at` 全量有；
+④ DAY_SNAPSHOT 持仓 mark 与分钟缓存确认后 close 一致，settle 后 `prime_confirmed_close_marks` 不回拉。
+
+回归：`tools/test_close_align.py` 新增 F（sina/无 src 不作权威）、G（prime 只认官方）、H（validate 跳过非官方）、
+I（端到端 15:05 官方未到 → 快照 mark == 15:05 重抓真值，且不写 sina 聚合当日行）、J（allow_sina_fill=False 不占 tail/flog，
+后续 ensure_bars 仍能补）；原 11 个回归（含 test_intraday_execution A1–A21）全过。备份 `ops/backups/close-selfref-<UTC>/`。
