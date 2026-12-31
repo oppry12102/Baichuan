@@ -721,15 +721,22 @@ async function loadIntradayBanner(b){
   try{
     const r=await api('/api/intraday');
     const id=r.intraday||{};
-    const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'});
+    const nowStr=new Date().toLocaleString('sv-SE',{timeZone:'Asia/Shanghai',hour12:false});
+    const today=nowStr.slice(0,10);
+    const hms=nowStr.slice(11,19);
+    const last=(id.last_bar_ts||'').slice(11,16);
     if(id.fills_today>0 && (b.asof||'')<today){
-      const last=(id.last_bar_ts||'').slice(11,16);
       el.style.display='block';
-      el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔（账本只读可查） · 最新分钟 bar '+esc(last||'-')+
-        ' · 看板与净值曲线为日频数据，将于 <b>15:30 收盘结算后</b> 自动更新（含今日成交与曲线第二点）。盘中不合成、不模拟。';
+      if(hms>='15:30:00'){
+        el.innerHTML='<b>⏱ 收盘等待</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔（账本只读可查） · 最新分钟 bar '+esc(last||'-')+
+          ' · 今日已收盘，正等待今日日线数据落地，<b>看板与净值曲线将在日线数据到达后自动更新</b>。盘中不合成、不模拟。';
+      } else {
+        el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔（账本只读可查） · 最新分钟 bar '+esc(last||'-')+
+          ' · 看板与净值曲线为日频数据，将于 <b>15:30 收盘结算后</b> 自动更新（含今日成交与曲线第二点）。盘中不合成、不模拟。';
+      }
     } else if(id.fills_today>0){
       el.style.display='block';
-      el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔 · 最新分钟 bar '+esc((id.last_bar_ts||'').slice(11,16)||'-');
+      el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔 · 最新分钟 bar '+esc(last||'-');
     } else {
       el.style.display='none';
     }
