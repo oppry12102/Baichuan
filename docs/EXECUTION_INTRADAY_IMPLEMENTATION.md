@@ -240,6 +240,26 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 **上线证据**：commit `35e3b55`；12:39:15 午休 /restart（`intraday_status` last_bar 仍 11:30、bars_fed=0，距 13:00 开盘 21 分钟、距 15:00 收盘批 2h21m）→ PID 3667473，engine_md5 `843ed7cd…`；冷启动 41 账本各 1 条 BOOT（md5 一致）、**0 条其他事件**；mother projection 不变（现金 5,821,038.13 / 188 持仓 / 0 open）；status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check 仍仅 3 条已知 WARN（ctx_amount / 2ea3 合法空仓 / evt_quiet 退役留档），execution_readiness OK（191/188/0）、chase_blocked 0、star_minlot 0。**15:00 收盘批实测待补**（见 §7.6 末尾清单）。
 
 
+### 7.8 撤回「科创板买入 200 股整倍」：回到「≥200 且按 100 取整」（2026-12-31 16:00–16:10 北京，a1de mail#1599）
+
+**a1de 的只读量化**（`/data/share/a1de/research/2026-12-31-star-200multiple-study.md`）：按 15:00 快照 + projection marks 反事实，19 个账本 82 个 star 目标，整倍版比 100-floor 版额外欠配 **92.3 万元 = 65.4bp 权益（4.75% star 目标）**，33/82 目标受影响，breadth_idio 266bp；其宣称要防的「持仓 500 → 卖 100 → 买 200 锯齿」在 184 例隔离对照中 **0 例卖出**。
+
+**复核**：
+1. 条文（上交所科创板交易特别规定）：限价申报单笔 **≥200 股，超过 200 股的部分可以 1 股为单位递增**——不要求 200 整倍。§7.5 写的「须为 200 股整倍数」是错的；300 股是合法申报量。
+2. 锯齿机制不存在：`_lot_delta` 卖出侧 `min_sell = max(tol_lots×100, 200)`，差分 −50/−100 都不会挂卖单；买入侧 +100/+150 不足 200 不挂。整倍规则解决的问题在当前阈值下根本不会出现（本人在引擎上复核：持仓 500、目标在 450/650 间来回 10 根 bar，0 新单）。
+
+**修复**（备份 `ops/backups/star-200revert-20261231T080037Z/`）：`_lot_delta` 买入分支删去 `q // 200 * 200`，保留「<200 不挂」。A15b 改为锚定：want 580 → 挂 300（合法）→ 成交 500；目标在 450/650 间来回 10 根 bar → 0 新单（无锯齿）；整倍版引擎（备份）对照挂 200 → 400（多欠配 100 股）。A15 其余（+180 不挂 / +250 买 200 / 新建仓 100 不挂 / 主板 100 正常 / 存量 star_min_lot 作废 / 零股清仓可卖）不变。今日实际成交均在上午按 100-floor 完成（a1de：star 成交 89 笔，32 笔不在 200 网格），本次只影响后续对账/换仓，不改历史。
+
+### 7.9 asof 推进时撤销上一决策日收盘后重决策残留的死单（2026-12-31 16:05 北京，司衡自审，d093 日线迟到暴露）
+
+**现象**：12-31 d093/mkt 日线 15:46 仍未出 12-31，`complete_asof()` 停在 12-30；15:32（810f 四个新信号入池）与 15:36（e62e 改 meta 文案）两次 `signal_or_cfg_change` 重决策以 **asof=12-30** 跑在 15:00 收盘快照之后：母账本 `cancel → 按 12-30 收盘 marks _diff_orders` 挂出 55 张买单 `valid_until=12-30T23:00`（bar_now+8h），全池 145 张（含四个新账本各 20 张、evt_quiet 留档 10 张）。这些单不会成交（已收盘，`_day_closed` 门拒绝当日 bar），次日首 tick 必按 ttl 过期后由对账按当日价重挂——a1de/a991 均核实为非故障。
+
+**自审发现的真实缺陷**：`submit_signal_targets` 在 **asof 推进到新决策日**（`last_decided_asof != asof`）时直接 `submit_target`，而 `_diff_orders` **不扣减挂单**。日线模式下这不可能出问题（`_on_day_close` 已把当日单全部过期），但上面的场景让死单活到了新日提交 → 母账本 55 张死单 + 52 张新日差分单**双份并存**（/tmp 副本账本复现：107 张）。财务上不会双成交（次日首 tick `_expire_orders(ttl)` 先于撮合与对账，A19 复核次日成交 = 新单那份），但：挂板 pending 翻倍误导看板、`heal_missing_open_orders` 的 `open_n==0` 门与 `chase_blocked_orders` 巡检都被死单占位、事件表多一轮无意义 ORDER_CREATED/EXPIRED。
+
+**修复**（备份 `ops/backups/eod-stale-orders-20261231T075628Z/`）：`submit_signal_targets` 在 `last_decided_asof != asof` 时、`submit_target` 前调用 `cancel_open_orders(e)`（死单以 `ORDER_CANCELED owner_cancel` 留痕；日线模式下此步为空操作）。不改 `_diff_orders`/`_reconcile_target` 语义、不改追价带/TTL。A19：同晚重决策 → 死单 2400 股；eod 提交后 open 单只剩新日一份（1900 股，`valid_until` 全为新日），旧单 1 条 ORDER_CANCELED；次日首 tick 成交后持仓 31100 ≤ want 31147（无超买）；旧 `core.py`（备份）同序列复现双份（旧日+新日两份、合计 4300 股）。
+
+**不修的部分**：收盘后同晚重决策本身仍会挂出死单（`_diff_orders` 无「今日已收盘」门；加门会连带挡掉新日 eod 应挂的差分单），它们会在下一次 asof 推进时被撤掉，窗口内无害。
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

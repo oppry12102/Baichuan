@@ -13,10 +13,13 @@
   A8 fallback：无分钟数据 → 旧日线回放，exec_path=daily_replay_forced
   A9 除权日：首根分钟 bar 挂 action → 持股调整+现金分红
   A10 性能：合成 48 根 × 目标全部标的喂母账本耗时
+  ...
+  A19 asof 推进到新决策日时撤销上一决策日收盘后重决策残留的死单（否则 _diff_orders 不扣挂单 → 双份）
 
 运行：/usr/bin/python3 tools/test_intraday_execution.py
 """
 import copy
+import glob
 import json
 import os
 import shutil
@@ -702,6 +705,7 @@ def main():
     out.update(test_a17_refeed_closed_batch())
     out.update(test_a17b_crash_window_catchup())
     out.update(test_a18_cross_day_batch())
+    out.update(test_a19_eod_cancels_stale_redecide_orders())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -1125,10 +1129,11 @@ def test_a15_star_minlot_stuck():
         assert e.pos.get(main2, {}).get("qty") == 100, ("主板新建仓 100 股应正常成交", e.pos.get(main2))
         assert star2 not in e.pos, "对照：同权重 star 新建仓仍不挂"
         out["A15_main_fresh_100_ok"] = True
-        # ---------- 2e. A15b（司衡 2026-12-31 午休复核）：star 买入按 200 整倍向下取整（真实规则：科创板
-        # 买入申报须为 200 股整倍数）。场景：持仓 200，目标 +380 → want 580。旧码（>=200 即挂）挂 300
-        # （=1.5 个 200 手，真实规则不接受）→ 成交后 500（偏离 200 网格）；新码挂 200 → 400。
-        # 再把目标抬到 +200（want 600）：旧码从 500 再挂 100→0（<200 不挂）；新码从 400 挂 200 → 600 对齐网格。
+        # ---------- 2e. A15b（司衡 2026-12-31 16:05 复核 a1de mail#1599 后）：star 买入「≥200 且按 100 向下取整」，
+        # 撤回午休加的 200 整倍。条文：科创板限价申报单笔 ≥200 股，超过 200 股部分可 1 股递增，不要求整倍；
+        # 整倍规则首日多欠配 65bp 权益且其宣称的「锯齿」不存在（卖出门槛 min_sell≥200，±100 两侧都不挂单）。
+        # 场景：持仓 200，目标 +380 → want 580 → 应挂 300（合法申报量），成交后 500；
+        # 目标 want 650（+150）→ 100 <200 不挂（无沉默单）；目标 want 450（−50）→ 不卖；无锯齿。
         with tempfile.TemporaryDirectory(prefix="intraday-a15b-") as td2:
             e2 = _a15_engine(Engine, td2, cash=1_000_000.0)
             for s_ in (star, main_sym):
@@ -1142,51 +1147,54 @@ def test_a15_star_minlot_stuck():
             assert r.get("ok"), r
             e2.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
             assert e2.pos[star]["qty"] == 200, e2.pos
-            # 目标 5.8% → want 580（+380）→ 旧码 300 / 新码 200（200 整倍向下取整）
+            # 目标 5.8% → want 580（+380）→ 挂 300（≥200，按 100 取整；不是整倍规则下的 200）
             r = e2.submit_target({"strategy_version": "a15b1", "reason": "A15b 加仓 380",
                                   "targets": [{"symbol": star, "weight": 0.058},
                                               {"symbol": main_sym, "weight": 0.5}]})
             buys = [(oid, e2.orders[oid]) for oid in r.get("orders", [])
                     if e2.orders[oid]["symbol"] == star and e2.orders[oid]["side"] == "buy"]
             out["A15b_order_qty"] = [o["qty"] for _, o in buys]
-            assert [o["qty"] for _, o in buys] == [200], ("star 买单应为 200（200 整倍向下取整，不是 300）", buys)
-            for t_ in ("09:40:00", "09:45:00", "09:50:00", "09:55:00", "10:00:00"):
-                e2.feed_bars([_a15_bar(star, day, t_, px0), _a15_bar(main_sym, day, t_, px0)])
-            q_after = e2.pos[star]["qty"]
-            sells = sql(e2.db, "SELECT count(*) FROM events WHERE type='ORDER_CREATED' AND "
-                               "json_extract(payload,'$.symbol')=? AND json_extract(payload,'$.side')='sell'", (star,))[0][0]
-            out["A15b_qty_after"] = q_after
-            out["A15b_sell_orders"] = sells
-            assert q_after == 400 and sells == 0, ("成交后应为 400、无卖单", q_after, sells)
-            # 目标 6.0% → want 600（+200）→ 新码从 400 挂 200 → 600 对齐 200 网格
-            r = e2.submit_target({"strategy_version": "a15b2", "reason": "A15b 对齐网格",
-                                  "targets": [{"symbol": star, "weight": 0.06},
-                                              {"symbol": main_sym, "weight": 0.5}]})
-            e2.feed_bars([_a15_bar(star, day, "10:05:00", px0), _a15_bar(main_sym, day, "10:05:00", px0)])
-            assert e2.pos[star]["qty"] == 600, e2.pos[star]
-            out["A15b_grid_aligned_qty"] = 600
-            # 对照：旧引擎同场景挂 300（非 200 整倍），成交后 500 偏离网格
-            if Old is not None:
-                with tempfile.TemporaryDirectory(prefix="intraday-a15b-old-") as td3:
-                    e3 = _a15_engine(Old, td3, cash=1_000_000.0)
+            assert [o["qty"] for _, o in buys] == [300], ("star 买单应为 300（≥200 按 100 取整）", buys)
+            e2.feed_bars([_a15_bar(star, day, "09:40:00", px0), _a15_bar(main_sym, day, "09:40:00", px0)])
+            assert e2.pos[star]["qty"] == 500, e2.pos[star]
+            n_ev0 = sql(e2.db, "SELECT count(*) FROM events")[0][0]
+            # 锯齿复核：目标在 450（−50）/ 650（+150）之间来回 10 根 bar → 不得有任何新单（买卖都不挂）
+            for i, w_ in enumerate([0.045, 0.065] * 5):
+                r = e2.submit_target({"strategy_version": f"a15b-zz{i}", "reason": "A15b 锯齿复核",
+                                      "targets": [{"symbol": star, "weight": w_},
+                                                  {"symbol": main_sym, "weight": 0.5}]})
+                e2.feed_bars([_a15_bar(star, day, f"09:{45 + i:02d}:00", px0), _a15_bar(main_sym, day, f"09:{45 + i:02d}:00", px0)])
+            n_new = sql(e2.db, "SELECT count(*) FROM events WHERE type IN "
+                               "('ORDER_CREATED','ORDER_FILLED','ORDER_PART','ORDER_EXPIRED','ORDER_CANCELED')")[0][0]
+            zz_new = sql(e2.db, "SELECT count(*) FROM events WHERE type IN "
+                                "('ORDER_CREATED','ORDER_FILLED','ORDER_PART','ORDER_EXPIRED','ORDER_CANCELED') "
+                                "AND id > (SELECT id FROM events WHERE type='TARGET_ACCEPTED' ORDER BY id DESC LIMIT 1 OFFSET 20)")[0][0]
+            out["A15b_zigzag_qty"] = e2.pos[star]["qty"]
+            out["A15b_zigzag_orders"] = zz_new
+            assert e2.pos[star]["qty"] == 500 and zz_new == 0, ("±100/±150 差分两侧都不应挂单（无锯齿）", e2.pos[star], zz_new)
+            # 对照：整倍版引擎（备份）同场景只挂 200，成交后 400（多欠配 100 股）
+            grid_src = sorted(glob.glob(str(BASE / "ops/backups/star-200revert-*/arena_engine.py")))
+            if grid_src:
+                Grid = _load_engine_cls_from(Path(grid_src[-1]))
+                with tempfile.TemporaryDirectory(prefix="intraday-a15b-grid-") as td3:
+                    e3 = _a15_engine(Grid, td3, cash=1_000_000.0)
                     for s_ in (star, main_sym):
                         e3.bars[s_] = {"symbol": s_, "ts": "2099-01-02", "open": px0, "high": px0,
                                        "low": px0, "close": px0, "volume": 1e6}
                         e3.prev_close[s_] = px0
                     e3.trading_day = "2099-01-02"
-                    e3.submit_target({"strategy_version": "a15b0", "reason": "A15b 旧引擎建仓",
+                    e3.submit_target({"strategy_version": "a15b0", "reason": "A15b 整倍版建仓",
                                       "targets": [{"symbol": star, "weight": 0.02, "declare": True},
                                                   {"symbol": main_sym, "weight": 0.5, "declare": True}]})
                     e3.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
-                    r3 = e3.submit_target({"strategy_version": "a15b1", "reason": "A15b 旧引擎加仓 380",
+                    r3 = e3.submit_target({"strategy_version": "a15b1", "reason": "A15b 整倍版加仓 380",
                                            "targets": [{"symbol": star, "weight": 0.058},
                                                        {"symbol": main_sym, "weight": 0.5}]})
                     q3 = [e3.orders[i]["qty"] for i in r3.get("orders", []) if e3.orders[i]["symbol"] == star]
-                    out["A15b_old_order_qty"] = q3
-                    assert q3 == [300], ("旧引擎应挂 300（复现非整倍）", q3)
-                    e3.feed_bars([_a15_bar(star, day, "09:45:00", px0)])
-                    assert e3.pos[star]["qty"] == 500, e3.pos[star]
-                    out["A15b_old_qty_after"] = 500
+                    out["A15b_grid_order_qty"] = q3
+                    e3.feed_bars([_a15_bar(star, day, "09:40:00", px0), _a15_bar(main_sym, day, "09:40:00", px0)])
+                    out["A15b_grid_qty_after"] = e3.pos[star]["qty"]
+                    assert q3 == [200] and e3.pos[star]["qty"] == 400, (q3, e3.pos[star])
                     e3.db.close()
             e2.db.close()
         # ---------- 3. 存量清理：人造一张旧式 100 股 star 买单 → 下一根 bar 按 star_min_lot 作废 ----------
@@ -1486,6 +1494,98 @@ def test_a17b_crash_window_catchup():
             K._ENG_CACHE.clear()
             K._ENG_CACHE.update(_c)
 
+
+def test_a19_eod_cancels_stale_redecide_orders():
+    """A19（司衡 2026-12-31 首个盘中日，d093 日线迟到）：收盘后同晚重决策（asof 仍=旧日）用旧日 marks 的
+    _diff_orders 挂出 valid_until=旧日T23:00 的死单；asof 推进到新日提交目标时，旧码直接 submit_target
+    （_diff_orders 不扣挂单）→ 旧日死单 + 新日差分单双份并存（生产母账本 55→107）。
+    修复：新决策日提交前 cancel_open_orders。锚：eod 提交后 open 单只剩新日那一份（valid_until=新日），
+    次日首 tick 成交量 == 按新日价差分的量（无超买），旧单以 owner_cancel 留事件。旧引擎（备份 core.py）对照复现双份。"""
+    D0, D1, D2 = "2099-01-05", "2099-01-06", "2099-01-07"
+    with tempfile.TemporaryDirectory(prefix="intraday-a19-") as td:
+        shutil.rmtree(td); os.makedirs(td, exist_ok=True)
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1_000_000.0
+        cfg_e["rebalance_tol_pct"] = 0.02
+        cfg_e["max_single_weight"] = 0.5
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        bar = lambda s, d, t, px, vol=5e6: {"symbol": s, "ts": f"{d}T{t}", "open": px, "high": px,
+                                            "low": px, "close": px, "volume": vol}
+        # D0 决策（marks=D0 收盘）→ D1 盘中建仓 → 15:00 收盘快照（当日单按 day 过期）
+        K.prime_close_bars(e, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+        prog = K.get_prog(e); prog.update({"last_bar_date": D0, "prev_day_equity": 1_000_000.0}); K.set_prog(e, prog)
+        ok, _ = K.submit_signal_targets(e, "sig_a19", D0, {"sh600000": 0.3}, allow_redecide=False)
+        assert ok
+        e.feed_bars([bar("sh600000", D1, "09:35:00", 10.2, vol=200000)])
+        r = e.feed_bars([bar("sh600000", D1, "15:00:00", 10.2, vol=0)])
+        assert r.get("snapshots") == 1 and e._day_closed == D1
+        prog = K.get_prog(e)
+        prog.update({"intraday_date": D1, "intraday_last_ts": f"{D1}T15:00:00",
+                     "intraday_done_date": D1, "intraday_fills": 1})
+        K.set_prog(e, prog)
+        pos_d1 = e.pos["sh600000"]["qty"]
+        # 同晚重决策（新信号入池 → 权重变）：asof 仍=D0，用 D0 marks 挂出 D0T23:00 死单
+        K.prime_close_bars(e, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+        ok, info = K.submit_signal_targets(e, "sig_a19", D0, {"sh600000": 0.32}, allow_redecide=True)
+        assert ok, info
+        stale = [o for o in e.orders.values() if o.get("state") == "open" and o["valid_until"].startswith(D0)]
+        assert len(stale) == 1 and stale[0]["qty"] > 0, stale
+        stale_qty = stale[0]["qty"]
+        # eod：asof 推进到 D1，提交 D1 目标（新代码应撤掉死单，只留 D1 差分单）
+        K.prime_close_bars(e, D1, [dict(bar("sh600000", D1, "15:00:00", 10.2), symbol="sh600000")])
+        ok, info = K.submit_signal_targets(e, "sig_a19", D1, {"sh600000": 0.32}, allow_redecide=False)
+        assert ok, info
+        opens = [o for o in e.orders.values() if o.get("state") in ("open", "pending")]
+        vu_days = {str(o["valid_until"])[:10] for o in opens}
+        n_cancel = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_CANCELED'")[0][0]
+        assert vu_days == {D1}, ("eod 提交后只应剩新决策日的差分单", [(o["qty"], o["valid_until"]) for o in opens])
+        assert n_cancel == 1, ("旧日死单应以 ORDER_CANCELED 留事件", n_cancel)
+        fresh_qty = sum(o["qty"] - o["filled"] for o in opens)
+        want_d1 = int(0.32 * e.equity() / 10.2)
+        assert fresh_qty <= want_d1 - pos_d1 + 100, (fresh_qty, want_d1 - pos_d1)
+        # 次日首 tick：只成交新单那份，不超买
+        r2 = e.feed_bars([bar("sh600000", D2, "09:35:00", 10.3)])
+        pos_d2 = e.pos["sh600000"]["qty"]
+        want_d2 = int(0.32 * e.equity() / 10.3)
+        assert pos_d2 <= want_d2 + 100 and pos_d2 >= pos_d1, (pos_d1, pos_d2, want_d2)
+        n_expired_ttl = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' "
+                                  "AND json_extract(payload,'$.reason')='ttl'")[0][0]
+        e.db.close()
+        out = {"A19_stale_qty": stale_qty, "A19_fresh_qty": fresh_qty, "A19_pos_d1": pos_d1,
+               "A19_pos_d2": pos_d2, "A19_want_d2": want_d2, "A19_canceled": n_cancel,
+               "A19_no_double_orders": True}
+        # 旧代码对照：从备份 core.py 取旧 submit_signal_targets，同一序列复现「双份 open 单」。
+        old_src = sorted(glob.glob(str(BASE / "ops/backups/eod-stale-orders-*/core.py")))
+        if old_src:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("core_old_a19", old_src[-1])
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with tempfile.TemporaryDirectory(prefix="intraday-a19-old-") as td2:
+                shutil.rmtree(td2); os.makedirs(td2, exist_ok=True)
+                (Path(td2) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+                eo = Engine(td2, cfg_e)
+                K.prime_close_bars(eo, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+                po = K.get_prog(eo); po.update({"last_bar_date": D0, "prev_day_equity": 1_000_000.0}); K.set_prog(eo, po)
+                mod.submit_signal_targets(eo, "sig_a19", D0, {"sh600000": 0.3}, allow_redecide=False)
+                eo.feed_bars([bar("sh600000", D1, "09:35:00", 10.2, vol=200000)])
+                eo.feed_bars([bar("sh600000", D1, "15:00:00", 10.2, vol=0)])
+                po = K.get_prog(eo)
+                po.update({"intraday_date": D1, "intraday_last_ts": f"{D1}T15:00:00",
+                           "intraday_done_date": D1, "intraday_fills": 1})
+                K.set_prog(eo, po)
+                K.prime_close_bars(eo, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+                mod.submit_signal_targets(eo, "sig_a19", D0, {"sh600000": 0.32}, allow_redecide=True)
+                K.prime_close_bars(eo, D1, [dict(bar("sh600000", D1, "15:00:00", 10.2), symbol="sh600000")])
+                mod.submit_signal_targets(eo, "sig_a19", D1, {"sh600000": 0.32}, allow_redecide=False)
+                opens_o = [o for o in eo.orders.values() if o.get("state") in ("open", "pending")]
+                out["A19_old_open_days"] = sorted({str(o["valid_until"])[:10] for o in opens_o})
+                out["A19_old_open_qty"] = sum(o["qty"] - o["filled"] for o in opens_o)
+                eo.db.close()
+                assert len(out["A19_old_open_days"]) == 2, ("旧码应复现双份（旧日死单+新日差分）", out)
+                out["A19_old_double_orders_reproduced"] = True
+        return out
 
 if __name__ == "__main__":
     main()

@@ -38,19 +38,29 @@ def _target_with_forced_buy(e, tp, eq, w_boost=0.05):
     2026-12-31 首盘后母账本已基本建满且当日买入 avail=0：纯减仓的 changed 目标按 T+1 约束合法 0 张单，
     此前测试靠科创板 100 股结构性卡单（a1de mail#995）凑出 open 单；修复后改用真实可成交的买单。"""
     tol = float(e.cfg.get("rebalance_tol_pct") or 0)
+    assert w_boost > tol + 0.005, (w_boost, tol)
+    eq = e.equity()
+    lot = int(e.cfg.get("lot_size") or 100)
     cands = []
     for s_, w_ in tp.items():
         if s_.startswith("sh68") or w_ <= 0:
             continue
         px = e.last_price(s_)
-        if px and px > 0:
+        if not px or px <= 0:
+            continue
+        w1 = round(w_ * (1 + w_boost), 8)
+        if w1 >= 0.10:
+            continue
+        # 首个交易日盘中已按当日价成交：按决策日 marks 重算的 want 可能已低于持仓（如 sh600010
+        # 持 151,600 > 8% 加仓后的 want），这种标的挂不出真实买单。只选「加仓后仍差 ≥ 1 手」的标的。
+        cur = int((e.pos.get(s_) or {}).get("qty") or 0)
+        delta_shares = int(round(w1 * eq / px)) - cur
+        if delta_shares >= lot and delta_shares * px > tol * (w1 * eq):
             cands.append((px, s_, w_))
-    assert cands, "no priced non-star symbol for forced buy"
+    assert cands, "no priced non-star symbol with a genuine forced-buy delta"
     px, sym, w0 = min(cands)
-    assert w_boost > tol + 0.005, (w_boost, tol)
     out = dict(tp)
     out[sym] = round(w0 * (1 + w_boost), 8)
-    assert out[sym] < 0.10, (sym, out[sym])
     return out, sym
 
 

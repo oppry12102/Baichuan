@@ -483,6 +483,13 @@ def submit_signal_targets(e, sid, asof, tp, allow_redecide=False):
                 e._persist_projection()
             return True, "unchanged_target:reconciled"
         cancel_open_orders(e)
+    if prog.get("last_decided_asof") != asof:
+        # 司衡 2026-12-31（首个盘中日，d093 日线迟到）：asof 推进到新决策日时，残留的 open 单只可能
+        # 来自「上一决策日收盘后」的重决策（盘中模式下 15:00 DAY_SNAPSHOT 已把当日单全部按 day 过期；
+        # 日线模式下 _on_day_close 同理）。它们按构造已是死单（valid_until=旧日 23:00，次日首 tick 必 ttl 过期），
+        # 但 _diff_orders 不扣减挂单 → 会再挂一份同量差分单，形成双份挂单（母账本 55→107）。
+        # 新决策日提交前统一撤掉，只留按新日 marks 差分出来的那一份。
+        cancel_open_orders(e)
     r = e.submit_target({
         "strategy_version": f"{sid}-{asof}-{int(time.time()) % 100000}" if allow_redecide else f"{sid}-{asof}",
         "reason": f"信号池 {asof} 目标组合（top {len(targets)}）",
