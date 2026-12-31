@@ -112,6 +112,28 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 2. `intraday_run_once` 的 `get_engine(sid, "sig", cfg)` 未传 `meta` → 现从 registry 快照取 `meta` 传入，盘中 tick 不会把信号在 `meta.engine_cfg / max_single_target` 声明的子引擎参数冲回默认。
 两处修正后 `tools/test_intraday_execution.py`（A1–A12）+ `test_execution_recovery.py` 复跑全绿。
 
+## 7.2 首个盘中日（2026-12-31）执行层缺陷修复：跳空高开买单被追价带卡死（a1de mail#701）
+
+**现象**（a1de 09:40 核验）：跳空高开 >2% 的对账买单被 `_fill_price` 的追价上限永久拒绝——`ask = bar.close×(1+impact) ≤ ref_price×(1+max_chase_pct=2%)`，而 `ref_price` 是挂单时的 `last_price`。全池 14 张 open 买单（mother + 10 个信号子账户，sz000725/sh601698/sz301165）卡住名义额约 325 万，要等 8h TTL（17:35）过期后对账才用新价重挂 → 实际要到明天才建仓；且成交样本系统性偏向「开盘弱」的票（逆向选择，回测按开盘价撮合看不出来）。
+
+**根因**（比我最初以为的更具体）：`feed_bars` 把同一分钟的一批 191 只 bar **逐只**喂，每只喂完就 `_reconcile_target()`。第一只（sh600000）喂完时，其余 190 只的 `self.bars` 还是 `_prime_prev_day_for_intraday` 填的**昨日 raw bar** → `last_price()` 返回昨收 → 190 张对账单的 `ref_price` 全是昨收（已用生产账本事件反推核实：190 张单里 188 张 qty 与「昨收计算」一致、仅 1 张与「09:35 价计算」一致）。隔夜跳空 >2% 的票就卡住；卖单对称（跳空低开 >2% 卡 `insufficient_avail`→不成交）。
+
+**修复**（三处，引擎 + 执行层 + 巡检）：
+1. `engine/arena_engine.py::_reconcile_target`：**今日 bar 未到的标的不挂单**（`self.bars[sym].ts[:10] < trading_day` 时跳过）——它自己的 bar 到了 per-bar 对账会挂，`ref_price` 即该分钟 close。目标外表外持仓的清仓对账同样处理。`ORDER_CREATED` 事件补记 `ref_price`（审计可见）。
+2. `engine/arena_engine.py::refresh_stale_order_refs(prices)`：open 单 `ref_price` 与最新价偏离超过追价带 → 刷新 `ref_price`（不改数量、不成交），记 `ORDER_REF_REFRESHED` 事件。`_replay` 重启时用持久化 marks 刷一次；`intraday_run_once` 在内存 bars 刚被清空的首 tick 用**已到的最新分钟 close** 刷一次（marks 只含持仓 symbol，卡住的票恰好无持仓，所以必须用分钟价）。`intraday_status.json` 新增 `ref_refreshed` 计数。
+3. `tools/health_check.py`：新增 `chase_blocked_orders` 巡检（open 单 ref 落后最新分钟价 >chase → WARN）；`execution_readiness` 的 `positions` 改读 projection 实时持仓（此前盘中显示 0）。
+
+**测试**：`tools/test_intraday_execution.py` 新增 A13/A13b/A13c（隔离 /tmp 账本）：
+- A13 同批 bar 先喂无关票 → 旧码 002（+4%）0 成交、004（−4%）卖单卡住；新码两者当根成交，成交价 = 分钟 close×(1±impact)，买入量按今日价算，T+1 保持，幂等。
+- A13b 重启恢复陈旧 ref 单 → `_replay` 用 marks 刷新 → 当根成交。
+- A13c `intraday_run_once` 首 tick（Engine 冷启动）用分钟价刷新 8 张陈旧单 → 全部成交。
+- 旧引擎（备份副本）跑 A13 复现失败，新引擎通过；A1–A12 + `test_execution_recovery` / `test_infrastructure_fixes` / `test_autonomy_contract` 全绿，`py_compile` 全绿，未写生产账本。
+- 两个旧测试适配「生产母账本已建仓」：A1 只看合成日成交、A3 断言改为 `qty − avail == 合成日买入量`、recovery 测试断言改为「不新增成交事件 + 持仓不变」（原断言 `not e.pos` 在首日后天然失效）。
+
+**线上生效**（10:08 北京 /restart，PID 3483971）：首 tick `ref_refreshed=13`，mother 的 sh601698 11700 股 @19.69、sz000725 82600 股 @4.19（两笔部分成交）当根成交，sz301165 600 股亦成交；全池 14 张卡单清零，`chase_blocked_orders=0`。`fills_today` 1392→1549，`execution_readiness` positions 0→188（实时读数修正），health 仅余 3 条已知 WARN（ctx_amount / 2ea3 空仓日 / evt_quiet 退役留档）。
+
+**未改**：`max_chase_pct_default=2%`、TTL 8h、`_diff_orders` 提交路径（settle 后挂单 23:30 过期，次日首 tick 必走 `_reconcile`，已被本修复覆盖）。a1de 建议的「TTL 缩到 30–60 分钟」与「target_reconcile 单放宽追价」未采纳：前者会让日线回放口径下的对账单在下一根 bar 前过期（与 v1.2.7 同一组参数两种行为的老问题同构），后者把价格约束从规则里拿掉——现在的修法是「用正确的价格基准挂单」而不是「放宽约束」。
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

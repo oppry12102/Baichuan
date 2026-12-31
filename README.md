@@ -148,7 +148,8 @@ EOF
 - 断点续跑与幂等：每账本 engine state 记 `intraday_date/intraday_last_ts/intraday_fills/intraday_done_date/intraday_syms`，同一分钟 ts 绝不重复喂；盘中重启会从 `intraday_last_ts` 之后 catch-up 补喂（payload ts 仍是各自真实分钟时刻）。
 - 兜底：某日没有走盘中（服务停机/无分钟数据）→ 15:30 settle 自动回退旧日线回放（perf row 标 `exec_path="daily_replay_fallback"`）；盘中只跑了一半 → settle 补喂 15:00 收盘 bar（标 `intraday_partial_close`）。绝不丢天。
 - 一键回滚：`config.json` 里把 `execution.mode` 改回 `"daily_replay"`（热读，无需重启；intraday_loop 空转，settle 走旧逻辑）。
-- 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 项巡检。
+- 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at/ref_refreshed），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 与 `chase_blocked_orders` 项巡检。
+- 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
 
