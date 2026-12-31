@@ -592,6 +592,13 @@ def fund_refresh_loop():
                 st = C.read_json(FR.REFRESH_STATE, {}) or {}
                 if st.get("last_date") != C.today_bj():
                     FR.refresh_all(force=True)
+                else:
+                    engine_st = C.read_json(os.path.join(K.STATE_DIR, "status.json"), {}) or {}
+                    settled = engine_st.get("last_settled_asof")
+                    # 日结后 universe 口径可能前进；同日再跑一次，refresh_one 原子幂等。
+                    if (settled == C.today_bj() and st.get("last_asof") != settled
+                            and not engine_st.get("running") and not RUN_STATE["busy"]):
+                        FR.refresh_all(force=True, asof=settled)
         except Exception as e:
             K.write_status(fund_refresh_error=str(e)[:120])
         time.sleep(300)

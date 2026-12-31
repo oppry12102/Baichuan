@@ -70,7 +70,7 @@ def refresh_one(sym, base_url):
     return res
 
 
-def refresh_all(force=False):
+def refresh_all(force=False, asof=None):
     if not RUNNING.acquire(blocking=False):
         return {"ok": False, "busy": True}
     try:
@@ -80,7 +80,9 @@ def refresh_all(force=False):
             return {"ok": True, "skipped": True}
         cfg = C.load_config()
         base_url = cfg["data"]["arena_data_url"]
-        asof = st.get("last_asof") or today
+        # 初次日更保留今日 universe；结算后可显式传已结算 asof 再刷一次。
+        # last_asof 是本次实际 universe 口径，不再永久沿用首次运行的旧日期。
+        asof = asof or st.get("last_asof") or today
         u = M.universe_asof(asof, cfg) or M.universe_asof("9999-12-31", cfg)
         t0 = time.time()
         out = []
