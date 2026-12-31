@@ -520,6 +520,7 @@ class Engine:
         out = {"bars": 0, "fills": 0, "circuit": None, "unfrozen": False,
                "snapshots": 0}
         last_bar = {}
+        close_day = None   # 本批出现过的、尚未关闭的 15:00 bar 所属交易日（批尾统一关闭）
         with self.lock:
             for bar in bars:
                 out["bars"] += 1
@@ -603,10 +604,8 @@ class Engine:
                             if o["symbol"] == sym and o["state"] == "open")
                 if after > before:
                     self._match_symbol(sym, bar, out)
-                if hms >= "15:00:00" and getattr(self, "_day_closed", None) != day:
-                    self._on_day_close(day)
-                    self._day_closed = day
-                    out["snapshots"] += 1
+                if hms >= "15:00:00":
+                    close_day = day
             if bars:
                 out["circuit"] = self._check_breakers()
                 self._check_stop_loss()
@@ -618,6 +617,16 @@ class Engine:
                 # 已成交的单不再撮合，本就不可成交的单仍不可成交。
                 for sym, b in last_bar.items():
                     self._match_symbol(sym, b, out)
+                # 日终关闭（司衡 2026-12-31，a1de mail#1202）：延后到本批全部 bar 撮合完、
+                # 批尾对账/补撮合之后再做。此前在**第一根** 15:00 bar 处就 _on_day_close：
+                # 同批后续 15:00 bar 仍在撮合/对账、批尾还再 _reconcile_target 补挂单 →
+                # DAY_SNAPSHOT 不是整日最终状态、结果依赖标的输入顺序，且批尾新挂的单躲过了
+                # _expire_orders(scope="day") 残留到次日。关闭后（含跨日重放时上一日的尾巴）
+                # 本批不再造任何单。
+                if close_day:
+                    self._on_day_close(close_day)
+                    self._day_closed = close_day
+                    out["snapshots"] += 1
                 self._persist_projection()
         return out
 

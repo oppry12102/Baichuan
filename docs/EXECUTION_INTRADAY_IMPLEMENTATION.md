@@ -196,6 +196,31 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 **上线证据**：11:43:29 /restart（午休，bars_fed=0 无新 bar，零风险窗口）→ PID 3600627；冷启动 41 账本各 1 条 BOOT，0 条 ORDER_REF_REFRESHED / ORDER_CREATED / ORDER_EXPIRED（与重启前一致：projection open 单为 0）；11:43:55 status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check execution_readiness OK（191/188/0）、chase_blocked 0、star_minlot 0、execution_mode OK。午后 13:05 首 tick 再核：errors=[]、fills 增长、无新 star_min_lot 过期、insufficient_avail 仍 4,446。
 
 
+### 7.6 15:00 收盘快照顺序缺陷（2026-12-31 11:52–12:10 北京，a1de mail#1202）
+
+**发现**（a1de 隔离合成复现，我方在临时账本上独立复现并扩大）：`Engine.feed_bars` 在**第一根** `hms>=15:00` 的 bar 处就 `_on_day_close`（清当日挂单 + `DAY_SNAPSHOT`），但同一批后续 15:00 bar 仍继续 `_match_symbol`/`_reconcile_target`，批尾还有一次全量 `_reconcile_target` + 补撮合。后果三条：
+1. `DAY_SNAPSHOT` 不是整日最终状态。两标的等权（sh600000 10→20、sz000001 10→5）同批喂入：旧引擎快照 equity=1,498,432，整批结束 equity=1,249,183，差 **−249,249**；sz000001 快照时 49,800 股、终值 124,600 股（快照后又买了 74,800 股）。
+2. 快照内容依赖同批输入顺序：sh 在前快照 1,498,432，sz 在前快照 749,742——相差 75 万，而终值相同。
+3. **a1de 没提到的一条**：批尾 `_reconcile_target` 新挂的单在 `_on_day_close` 之后产生，躲过 `_expire_orders(scope="day")`，**残留为 open 单到次日**（复现里 sz000001 buy 75,100 一直 open）。日线口径下这些单的 8h TTL 要到次日 23:00 才过期，次日首 tick 会先被当成 pend 阻止对账、再被 `_expire_orders(ttl)` 清掉。
+
+**生产影响评估**：12-30 及之前是日线回放，15:00 批之后没有任何事件（已核 mother 账本：DAY_SNAPSHOT 后 0 笔成交），`src/core.advance_engine_bars` 的 perf row 在整批 `feed_bars` 之后取 `e.equity()`，所以 **mother_curve/perf 一直是对的**；错的只是 `DAY_SNAPSHOT` 事件本身（a991 `/api/ledger` 的 snapshots 列表展示它）。今天是首个盘中日，15:00 批 = 191 只标的的 15:00 分钟 bar 同批喂入，若不修，首日快照会随机偏离、并残留 open 单到 1 月 2 日。
+
+**修复**（备份 `ops/backups/close-snapshot-fix-20261231T0358Z/`，commit 见 git log；`engine/arena_engine.py::feed_bars` 一处）：
+- 逐 bar 循环里 15:00 bar 不再触发关闭，只记 `close_day = day`；
+- 批尾：熔断/止损 → `_reconcile_target` → 补撮合 → **然后** `_on_day_close(close_day)` + `_day_closed = close_day` + `_persist_projection()`。
+- 跨日重放（一天一批以上，如 preview_backtest 的 open 批 + close 批）：open 批不含 15:00 bar，close 批才关，与原来一致；若有人把两天的 15:00 bar 塞进同一批，只关最后一天（与原行为一致，且本平台没有这种调用）。
+- `_on_day_close` 内部不变（清单 + 快照 + 清终态订单）。批尾关闭后到函数返回之间不再造单。
+
+**回归 A16**（`tools/test_intraday_execution.py::test_a16_close_snapshot_final`，锚可验证的不变量而不是快照数量）：
+- 新引擎：`snapshot.equity == final.equity`（1,249,182.65 逐位相等）、快照持仓 == 最终持仓、收盘后 0 张 open/pending、`DAY_SNAPSHOT` 之后 0 条事件、恰好 1 次快照；
+- 交换同批输入顺序：快照 equity 1,249,182.65 vs 1,249,177.90（差 4.75 元 = sz000001 一手 100 股 × 5 元 − 手续费尺度），持仓差 ≤1 手。**这个 ≤1 手的残余是逐 bar 对账的固有口径**：先到的 sh600000 在 sz000001 今日 bar 尚未到达时按组合权益差分卖出，等 sz 的 bar 到了权益已变，`want_qty` 差一手；下一根 bar/次日对账会按 tol 规则收敛。它不是快照缺陷，a1de 复现里 20 万级的差异才是。
+- 旧引擎对照（从 `ops/backups/close-snapshot-fix-*/arena_engine.py` 加载）：快照 1,498,432 ≠ 终值 1,249,183、残留 `sz000001 buy 75100`、快照后仍有事件 → 缺陷复现。
+
+**测试**：`test_intraday_execution` A1–A16（A2 仍恰好一次 DAY_SNAPSHOT 且 ts=15:00、A5 重启、A7 settle 衔接、A11 e2e、A12 半日盘中均不受影响）、`test_execution_recovery`、`test_infrastructure_fixes`、`test_autonomy_contract` 全绿；py_compile 全绿；未写生产账本。
+
+**上线证据**：12:04:03 午休 /restart（bars_fed=0，距 13:00 开盘 56 分钟、距 15:00 收盘批 2h56m）→ PID 3628345，engine_md5 `1533290e…`；冷启动 41 账本各 1 条 BOOT、0 条其他事件；status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check 仅 3 条已知 WARN（ctx_amount / 2ea3 合法空仓 / evt_quiet 退役留档），execution_readiness OK（191/188/0）。**15:00 实测待补**：收盘批后核 mother `DAY_SNAPSHOT` 为当日最后一条事件、equity 与 projection 一致、0 张 open 单、15:30 settle 的 perf row 与快照 equity 一致。
+
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

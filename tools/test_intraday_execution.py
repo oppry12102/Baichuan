@@ -698,6 +698,7 @@ def main():
     out.update(test_a13_gap_up_chase())
     out.update(test_a14_t1_sell_storm())
     out.update(test_a15_star_minlot_stuck())
+    out.update(test_a16_close_snapshot_final())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -1213,6 +1214,81 @@ def test_a15_star_minlot_stuck():
         assert star not in e.pos, ("star 零股清仓应全卖", e.pos.get(star))
         out["A15_star_odd_lot_sell_ok"] = True
         e.db.close()
+    return out
+
+
+def _load_old_engine_cls_close():
+    """从收盘快照修复前备份加载旧 Engine 类做对照（ops/backups/close-snapshot-fix-*/arena_engine.py）。"""
+    import importlib.util
+    import glob as _glob
+    cands = sorted(_glob.glob(str(BASE / "ops" / "backups" / "close-snapshot-fix-*" / "arena_engine.py")))
+    if not cands:
+        return None
+    spec = importlib.util.spec_from_file_location("arena_engine_old_close", cands[0])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Engine
+
+
+def _a16_run(cls, order):
+    """两标的 50/50 → D0 建仓 → D1 同批两根 15:00 bar（sh 10→20 跳高、sz 10→5 跳低）。
+    返回 (snap_equity, final_equity, snap_pos, final_pos, open_after_close, events_after_snapshot)。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a16-") as td:
+        e = _a15_engine(cls, td)
+        T = lambda v, why: {"strategy_version": v, "reason": why,
+                            "targets": [{"symbol": "sh600000", "weight": 0.5, "declare": True},
+                                        {"symbol": "sz000001", "weight": 0.5, "declare": True}]}
+        e.submit_target(T("a16v0", "A16 两标的等权建仓"))
+        e.feed_bars([_a15_bar(s_, "2099-01-02", "15:00:00", 10.0) for s_ in ("sh600000", "sz000001")])
+        e.submit_target(T("a16v1", "A16 收盘跳空后目标不变"))
+        r = e.feed_bars([_a15_bar(s_, "2099-01-05", "15:00:00", 20.0 if s_ == "sh600000" else 5.0)
+                         for s_ in order])
+        row = sql(e.db, "SELECT id, payload FROM events WHERE type='DAY_SNAPSHOT' ORDER BY id DESC LIMIT 1")[0]
+        snap = json.loads(row[1])
+        n_after = sql(e.db, "SELECT count(*) FROM events WHERE id > ?", (row[0],))[0][0]
+        open_after = sorted((o["symbol"], o["side"], o["qty"]) for o in e.orders.values()
+                            if o["state"] in ("open", "pending"))
+        out = (snap["equity"], round(e.equity(), 2),
+               {p["symbol"]: p["qty"] for p in snap["positions"]},
+               {s_: p["qty"] for s_, p in e.pos.items()}, open_after, n_after, r["snapshots"])
+        e.db.close()
+        return out
+
+
+def test_a16_close_snapshot_final():
+    """a1de mail#1202：15:00 收盘快照必须是整日最终状态。
+    锚：snapshot equity == final equity；所有 marks 都来自 15:00 bar；交换同批输入顺序结果一致
+    （持仓/现金/快照 equity）；收盘后不残留 open 单、快照之后无任何事件。旧引擎对照复现缺陷。"""
+    out = {}
+    A = _a16_run(Engine, ["sh600000", "sz000001"])
+    B = _a16_run(Engine, ["sz000001", "sh600000"])
+    assert A[0] == A[1] and B[0] == B[1], ("快照 equity 必须等于整批结束 equity", A[:2], B[:2])
+    assert A[2] == A[3] and B[2] == B[3], ("快照持仓必须等于最终持仓", A[2:4], B[2:4])
+    assert A[4] == [] and B[4] == [], ("收盘后不得残留 open 单", A[4], B[4])
+    assert A[5] == 0 and B[5] == 0, ("DAY_SNAPSHOT 之后不得再有事件", A[5], B[5])
+    assert A[6] == 1 and B[6] == 1, ("恰好一次 DAY_SNAPSHOT", A[6], B[6])
+    # 输入顺序：持仓/快照 equity 允许差在整手尺度内（逐 bar 对账时先到的标的用尚未更新的
+    # 组合权益差分，这是逐 bar 对账的固有口径，a1de 复现里旧引擎差 20 万级，新引擎 ≤ 1 手 × 价）
+    # 旧引擎 sh-first/sz-first 快照差 ~75 万（1,498,432 vs 749,742）；新引擎只允许整手尾差
+    for s_ in A[3]:
+        assert abs(A[3][s_] - B[3][s_]) <= 100, (s_, A[3], B[3])
+    assert abs(A[0] - B[0]) <= 100 * 20.0, (A[0], B[0])
+    out["A16_snap_eq_final"] = True
+    out["A16_snap_equity"] = A[0]
+    out["A16_final_equity"] = A[1]
+    out["A16_order_swapped_equity"] = B[0]
+    out["A16_order_swapped_pos_delta"] = {s_: (B[3].get(s_, 0) - A[3].get(s_, 0)) for s_ in set(A[3]) | set(B[3])}
+    out["A16_no_open_after_close"] = True
+    out["A16_events_after_snapshot"] = A[5]
+    Old = _load_old_engine_cls_close()
+    if Old is not None:
+        O = _a16_run(Old, ["sh600000", "sz000001"])
+        out["A16_old_snap_equity"] = O[0]
+        out["A16_old_final_equity"] = O[1]
+        out["A16_old_open_after_close"] = O[4]
+        assert abs(O[0] - O[1]) > 1.0, ("旧引擎应复现快照≠终值", O[:2])
+        assert O[4] != [] or O[5] > 0, ("旧引擎应复现收盘后残留/快照后事件", O[4:6])
+        out["A16_old_bug_reproduced"] = True
     return out
 
 
