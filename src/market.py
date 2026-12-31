@@ -250,7 +250,11 @@ def mkt_ready_probe(cfg=None, timeout=3):
 
 
 def sina_daily_from_minutes(sym, date):
-    """由新浪当日分钟缓存构造日线；必须有 15:00 末根才视为 EOD 参考。"""
+    """由新浪当日分钟缓存构造日线；必须有 15:00 末根才视为 EOD 参考。
+
+    聚合结果始终携带确认/校正元数据。没有 close_confirmed_at 的 15:00
+    末根只能标记为未确认参考，绝不能冒充已收敛的官方收盘。
+    """
     path = os.path.join(C.BASE, "cache", "minute", date, f"{sym.lower()}.json")
     doc = C.read_json(path, {}) or {}
     rows = [r for r in (doc.get("bars") or []) if str(r.get("ts", "")).startswith(date)]
@@ -270,6 +274,11 @@ def sina_daily_from_minutes(sym, date):
             "volume": (float(official_volume) if official_volume is not None
                          else sum(float(r.get("volume") or 0) for r in rows)),
             "minute_bars": len(rows), "minute_last_ts": rows[-1]["ts"],
+            "close_confirmed_at": doc.get("close_confirmed_at"),
+            "close_source": doc.get("close_source") or doc.get("source") or "sina",
+            "close_correction": correction or None,
+            "aggregate_quality": ("close_confirmed" if doc.get("close_confirmed_at")
+                                  else "unconfirmed_15:00"),
         })
         return _with_src(out, "sina")
     except (TypeError, ValueError, KeyError):
@@ -372,7 +381,7 @@ def _health_path(date=None):
     return os.path.join(C.BASE, "state", "sources_health.json")
 
 
-_HEALTH_LOCK = threading.Lock()
+_HEALTH_LOCK = threading.RLock()
 
 
 def write_sources_health(report):
@@ -495,6 +504,7 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
               "ready_reasons": reasons, "sources": src_health, "reconciliation": recon,
               "mkt_probe": {k: v for k, v in (probe or {}).items() if k != "token"},
               "selected_sources": _selected_sources(merged),
+              "cache_guard": old.get("cache_guard") or {},
               "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
               "audit_pending": [] if source == "d093" else ["d093"],
               "note": "候选源全量覆盖+新浪对账；d093 后台补审。历史账本/成交/净值不因晚到对账重写。"}
@@ -542,6 +552,7 @@ def refresh_source_audit(asof, cfg=None):
               "sources": src_health, "reconciliation": recon,
               "mkt_probe": old.get("mkt_probe") or {},
               "selected_sources": old.get("selected_sources") or {},
+              "cache_guard": old.get("cache_guard") or {},
               "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
               "audit_pending": [], "audit_completed_at": C.now_bj().isoformat(),
               "note": "三源分歧逐项记录；不静默覆盖、不回写历史账本。"}
@@ -556,7 +567,94 @@ def _save_fetch_log(log):
     C.atomic_write_json(os.path.join(C.BASE, "state", "bars_fetch_log.json"), log)
 
 
-def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, fetch_log=None):
+_CACHE_EVENT_LOCK = threading.Lock()
+
+
+def _merge_cache_bar(local, day, new_bar, at=None):
+    """合并一根日线并返回来源事件；日线官方值有权拒绝新浪降级覆盖。
+
+    这是写入前的第二道防线。正常补缺入口还会先查 local，确保只有本地与
+    mkt/d093 都缺失时才构造新浪聚合。官方源恢复后允许升级，并在 bar 与
+    独立 journal 中同时留下旧值，不做无痕换值。
+    """
+    old = local.get(day)
+    old_src = (old or {}).get("src")
+    new_src = (new_bar or {}).get("src")
+    at = at or C.now_bj().isoformat()
+    base = {"day": day, "at": at, "from_src": old_src, "to_src": new_src}
+    if old and old_src in ("mkt", "d093") and new_src == "sina":
+        return dict(base, kind="blocked_downgrade",
+                    reason="official_daily_bar_cannot_be_replaced_by_sina")
+    value = dict(new_bar)
+    # 同源后续刷新不能让既有升级凭据消失；只从条内保持，不在每次刷新重写 journal。
+    if old and old.get("source_upgraded") and old_src == new_src:
+        value["source_upgraded"] = old["source_upgraded"]
+    upgraded = bool(old and old_src == "sina" and new_src in ("mkt", "d093"))
+    if upgraded:
+        value["source_upgraded"] = {
+            "at": at, "from": old_src, "to": new_src,
+            "reason": "official_daily_replaced_sina_minute_aggregate",
+            "previous_close": old.get("close"), "previous_volume": old.get("volume"),
+            "previous_close_correction": old.get("close_correction"),
+        }
+    local[day] = value
+    kind = ("fill" if old is None else "source_upgrade" if upgraded
+            else "source_change" if old_src != new_src else "refresh")
+    event = dict(base, kind=kind)
+    if upgraded:
+        event.update(reason="official_daily_replaced_sina_minute_aggregate",
+                     previous_close=old.get("close"), previous_volume=old.get("volume"),
+                     close=value.get("close"), volume=value.get("volume"))
+    return event
+
+
+def _record_cache_events(events):
+    """追加紧凑来源 journal，并把 latest health 的来源图同步到真实缓存。"""
+    rows = [dict(e) for e in events if e.get("kind") != "refresh"]
+    if not rows:
+        return
+    path = os.path.join(C.BASE, "state", "bar_source_events.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _CACHE_EVENT_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            for event in rows:
+                f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    with _HEALTH_LOCK:
+        latest = C.read_json(_health_path(), {}) or {}
+        health_date = str(latest.get("date") or "")
+        selected = latest.get("selected_sources") or {}
+        applied = []
+        for event in rows:
+            day, sym = str(event.get("day") or ""), event.get("symbol")
+            if not sym or not day:
+                continue
+            # 未来函数检查可抓候选未来日，不得倒灌进最近就绪日的来源图；
+            # 保护/拒绝事件仍进 journal，但不篡改原 selected_sources。
+            if health_date and day > health_date:
+                continue
+            if event.get("kind") in ("fill", "source_upgrade", "source_change"):
+                selected.setdefault(sym, {})[day] = event.get("to_src")
+            applied.append(event)
+        if not applied:
+            return
+        latest["selected_sources"] = selected
+        counts = {}
+        for sources in selected.values():
+            src = sources.get(health_date)
+            if src:
+                counts[src] = counts.get(src, 0) + 1
+        guard = dict(latest.get("cache_guard") or {})
+        guard.update({"last_sync_at": C.now_bj().isoformat(),
+                      "last_batch_events": len(applied),
+                      "source_counts_on_health_date": counts,
+                      "journal": "state/bar_source_events.jsonl",
+                      "last_events": applied[-30:]})
+        latest["cache_guard"] = guard
+        write_sources_health(latest)
+
+
+def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, fetch_log=None,
+                       changes_sink=None):
     local = dict(load_local_bars(sym))
     flog = fetch_log if fetch_log is not None else _fetch_log()
     req_start = None
@@ -577,24 +675,56 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                 sym, req_start, end, cfg, timeout=float(cfg["data"].get("fetch_timeout_s", 6)),
                 include_d093=bool(cfg["data"].get("parallel_history_refresh", True)))
             src = summary["selected"]
-            # 两日线源都缺的日期才用新浪分钟聚合补缺；分歧绝不静默换值。
+            # 只有「本地无 + 两日线源本轮也无」才是真缺口。尤其不能因 mkt
+            # 单票瞬断，用未收敛的新浪 15:00 聚合覆盖本地官方 mkt/d093。
+            cache_events = []
+            sina_fills = []
+            now_iso = C.now_bj().isoformat()
             for day in sorted(set(raw.get("mkt", {})) | set(raw.get("d093", {})) | {end}):
-                if req_start <= day <= end and day not in new_bars:
-                    sb = sina_daily_from_minutes(sym, day)
-                    if sb:
-                        new_bars[day] = sb
+                if not (req_start <= day <= end) or day in new_bars:
+                    continue
+                old = local.get(day)
+                if old:
+                    if old.get("src") in ("mkt", "d093"):
+                        cache_events.append({
+                            "day": day, "at": now_iso, "kind": "protected_official",
+                            "from_src": old.get("src"), "to_src": old.get("src"),
+                            "reason": "local_official_kept_daily_sources_missing",
+                        })
+                    continue
+                sb = sina_daily_from_minutes(sym, day)
+                if sb:
+                    sb["cache_fill_reason"] = "local_mkt_d093_missing"
+                    sb["fallback_reason"] = (
+                        "sina_15:00_unconfirmed" if sb.get("aggregate_quality") != "close_confirmed"
+                        else "sina_minute_aggregate_close_confirmed")
+                    new_bars[day] = sb
+                    sina_fills.append(day)
             _LAST_FETCH[sym] = {"end": end, "raw": raw, "summary": summary}
             _FETCHED_TAIL.add((sym, end))
-            flog[sym] = {"end": end, "ts": time.time(), "src": src}
             if new_bars:
                 for k, v in new_bars.items():
                     if req_start <= k <= end:
-                        local[k] = v
+                        event = _merge_cache_bar(local, k, v, at=now_iso)
+                        if event.get("kind") != "refresh":
+                            cache_events.append(event)
                 keys = sorted(local.keys())
                 for i, k in enumerate(keys):
                     if i > 0:
                         local[k]["prev_close"] = local[keys[i - 1]]["close"]
                 save_local_bars(sym, local)
+            flog[sym] = {"end": end, "ts": time.time(), "src": src,
+                         "errors": summary.get("errors") or {},
+                         # 保留既有尾部 src；本批变更另在 cache_sources_delta 中可见。
+                         "cache_sources": {k: local[k].get("src") for k in sorted(new_bars)
+                                           if k in local},
+                         "cache_sources_delta": {str(e.get("day")): {
+                             "from": e.get("from_src"), "to": e.get("to_src"),
+                             "kind": e.get("kind")} for e in cache_events},
+                         "sina_fills": sina_fills,
+                         "cache_changes": cache_events}
+            if changes_sink is not None:
+                changes_sink[sym] = cache_events
     _LAST_FETCH.setdefault(sym, {"end": end, "raw": {}, "summary": {"selected": "local"}})
     return sym, local
 
@@ -605,11 +735,12 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True)
     out = {}
     workers = int(cfg["data"].get("fetch_workers", 24))
     flog = _fetch_log()
-    flog_lock = threading.Lock()
+    changes_by_sym = {}
 
     def _wrap(s):
         # 每线程内修改共享 flog dict 键（各线程操作不同 symbol 键，GIL 下安全）
-        return _update_one_symbol(s, need_start, end, cfg, force, allow_net, fetch_log=flog)
+        return _update_one_symbol(s, need_start, end, cfg, force, allow_net, fetch_log=flog,
+                                  changes_sink=changes_by_sym)
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for s, loc in ex.map(_wrap, syms):
@@ -620,6 +751,9 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True)
         if s in flog:
             disk_log[s] = flog[s]
     _save_fetch_log(disk_log)
+    events = [dict(event, symbol=sym) for sym, changes in changes_by_sym.items()
+              for event in changes]
+    _record_cache_events(events)
     return out
 
 

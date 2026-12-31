@@ -37,8 +37,9 @@ reconciliation 和 errors。`tools/health_check.py` 新增 `sources_readiness`�
 ```
 
 合并规则：日期并集；请求尾部/当日 mkt 优先，历史 d093 优先，两日线源都缺才由新浪完整分钟聚合补缺。
-分歧只写审计，不静默换值。旧无 `src` 缓存按 fetch log/当日来源迁移，已有 `src=sina` 永久保留。
-后台审计只读远端、写健康报告，不回写已结算账本。
+分歧只写审计，不静默换值。旧无 `src` 缓存按 fetch log/当日来源迁移；新浪只补本地与两日线源均无的真缺口，
+且永远不得覆盖已有的官方 mkt/d093；官方源恢复后允许升级并留痕（`source_upgraded` + `state/bar_source_events.jsonl`，
+`cache_guard` 同步反映实际缓存来源）。后台审计只读远端、写健康报告，不回写已结算账本。
 
 可选分钟备源：`mkt_minute_fallback=true`，用 `/minute_pool` 找池内标的；新浪请求失败、返回空、已有缓存缺槽或收盘槽缺失时查 mkt。已有新浪 ts 不覆盖，逐 bar 标 `src`，文档级 `sources_by_ts` 与 `mkt_filled_ts` 留痕。分钟池不是全 A 股，池外不能臆造备源。
 
@@ -71,3 +72,26 @@ reconciliation 和 errors。`tools/health_check.py` 新增 `sources_readiness`�
 - 12-31 已写历史 DAY_SNAPSHOT / fills / nav **不回改**。三源验收前后 mother_curve 恰 2 行，12-31 equity=50,207,024、nav=1.00414、fills=288、exec_path=intraday。
 - 测试：`tools/test_three_sources.py`（8 组无网络）、`test_close_confirmation.py`（A22）、`test_t1_rotation_defer.py`（A23）、`test_intraday_execution.py`（A1–A21）、`test_market_fallback.py`、`test_infrastructure_fixes.py`、`test_autonomy_contract.py`。
 - 所有账本测试使用 `/tmp` 临时目录或 SQLite 只读备份；不调用生产 `run_now` 验证代码。
+
+## 6. A24：新浪分钟聚合不得降级覆盖官方日线
+
+观澜 a1de mail#1936 复核发现：18:01 一轮尾部刷新在 mkt 单票缺尾时调用 `sina_daily_from_minutes`，
+并无条件覆盖本地已有的 src=mkt 当日 bar；66 只一度被改写，其中 50 只 close/volume 与官方值不同。
+这是 A22 同一数据病根的另一条入口（日线缓存层），且静默留痕矛盾。
+
+前向修复 `src/market.py`：
+
+1. `_update_one_symbol` 只在「本地无该日 + mkt/d093 本轮均无」才构造新浪聚合；本地已有 mkt/d093 时保留并记
+   `protected_official` 事件。
+2. `_merge_cache_bar` 作为第二道写入防线：拒绝官方日线被新浪覆盖；官方覆盖新浪时写
+   `source_upgraded={at,from,to,previous_close,previous_volume,...}`；同源后续刷新保留该凭据。
+3. 新浪聚合始终带 `aggregate_quality`（`close_confirmed` / `unconfirmed_15:00`）、`close_confirmed_at`、
+   `close_source`、`close_correction`，以及补缺时的 `cache_fill_reason`/`fallback_reason`，不再冒充已收敛官方值。
+4. `ensure_bars` 把非 refresh 变更写入 `state/bar_source_events.jsonl`，并同步 latest `sources_health.selected_sources`
+   与 `cache_guard.source_counts_on_health_date`；未来候选日不进最新就绪日视图。`bars_fetch_log` 另记
+   `cache_sources_delta`/`sina_fills`/`cache_changes`，禁止再用与实际缓存冲突的单一 `src`。
+5. 旧进程残留造成的 12-31 新浪缓存按上述受控升级恢复为官方 mkt（29 个曾回落标的逐根留旧值），
+   重载最新 `ctx` 并按正常 `settle(force, allow_redecide, notify=false)` 吸收；历史成交与 DAY_SNAPSHOT 不回写。
+
+隔离 `tools/test_sina_cache_guard.py`（无网络）：原事故 mkt 超时后 1568 保持 mkt 1568；真缺口才落新浪且标
+`unconfirmed_15:00`；mkt 恢复升级并保留旧值 1571/64426；同源刷新不抹掉升级凭据；health/journal 同步。
