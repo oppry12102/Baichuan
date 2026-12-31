@@ -283,3 +283,7 @@ sqlite3 state/ledgers/mother/ledger.db "select id,ts,type,substr(payload,1,160) 
 3. **日线备源补尾**：`fetch_remote` 原先把 d093 任意非空 rows 当成功，即使只到旧日也不查 mkt，导致 `complete_asof` 卡 12-30。现 d093 尾部 < end 时并查 mkt，按日期并集补缺、同日 d093 优先；完整覆盖时仍只访问主源。`tools/test_market_fallback.py` 全离线验证补尾、主源优先、完整单请求、纯备源与双空。
 
 **测试**：A1–A21 全绿（production_ledger_written=false）；execution_recovery、infrastructure、autonomy 全绿；`test_market_fallback.py` 全绿；py_compile/diff check 全绿。恢复测试把内部 `e.bars` 断言改为公开 `last_price()`，但保留不重复订单/目标、次日真实成交与现金守恒断言。
+
+**上线与日结证据**（commit c7df46a，16:36:52 重启，PID 4088470）：实拉 sh000300 得 `source=d093+mkt`、12-31 close=3985.7973；16:40 eod_auto 完成，耗时155.86s，46/46 active，error=None。mother_curve 恰2行，12-31 equity=50,207,024.00、nav=1.00414048、fills=288、exec_path=intraday；46个活跃信号 perf 各恰一行，5个新入池账本按既有 daily_replay_fallback 首日回放；母55张旧死单恰好 ORDER_CANCELED，未新增旧日成交/重复 DAY_SNAPSHOT；weights 和=1，peer 6/6 ok。health 仅2ea3合法空仓与evt_quiet退役留档两条已知WARN，bars fresh 0 stale、chase/star_minlot/target_churn全OK。
+
+**估值口径补充**：15:00 盘中 DAY_SNAPSHOT 固定使用当时分钟 close，历史不改；eod settle 在新日线到达后按官方日线 raw close 记 perf/projection，少量标的两源相差1–3个tick。二者是各自时刻/来源的独立快照，不应强求 projection.marks 永远等于15:00分钟价；重启防倒退保证的是「旧asof不能覆盖更新交易日估值」，不是冻结估值。
