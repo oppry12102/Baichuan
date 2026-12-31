@@ -570,7 +570,7 @@ def _save_fetch_log(log):
 _CACHE_EVENT_LOCK = threading.Lock()
 
 
-def _merge_cache_bar(local, day, new_bar, at=None):
+def _merge_cache_bar(local, day, new_bar, at=None, tail_day=False):
     """合并一根日线并返回来源事件；日线官方值有权拒绝新浪降级覆盖。
 
     这是写入前的第二道防线。正常补缺入口还会先查 local，确保只有本地与
@@ -597,10 +597,49 @@ def _merge_cache_bar(local, day, new_bar, at=None):
             "previous_close": old.get("close"), "previous_volume": old.get("volume"),
             "previous_close_correction": old.get("close_correction"),
         }
+    def _same(a, b):
+        if a is None and b is None:
+            return True
+        if a is None or b is None:
+            return False
+        try:
+            a, b = float(a), float(b)
+        except (TypeError, ValueError):
+            return a == b
+        return abs(a - b) <= max(1e-4, 1e-7 * max(abs(a), abs(b)))
+
+    same_vals = bool(old is not None and not upgraded and old_src != new_src
+                     and _same(old.get("close"), value.get("close"))
+                     and _same(old.get("volume"), value.get("volume")))
+    if same_vals and not (tail_day and old_src == "d093" and new_src == "mkt"):
+        # a1de mail#2002 残差3：mkt↔d093 同值换源（close/volume 实质相同，常见于 mkt 单票
+        # 瞬断时 d093 补上、下轮又切回）不是数据变化：保留原 bar 不动（src/amount 元数据
+        # 不被顶掉，mkt 优先），不写 journal、不刷 cache_guard.last_events（原 12-10 共 300
+        # 行逐只相同噪声），只在 fetch log 计 same_value_source_change 计数。
+        # 唯一例外：就绪日被 d093 顶替后 mkt 恢复 —— 走下面的受控升级回 mkt（留旧值）。
+        return dict(base, kind="same_value_source_change", same_value=True,
+                    previous_close=old.get("close"), close=value.get("close"),
+                    previous_volume=old.get("volume"), volume=value.get("volume"))
+    if same_vals and tail_day and old_src == "d093" and new_src == "mkt":
+        # 尾部（就绪日）mkt 恢复且数值相同：仍要落盘并留痕升级回 mkt（当日权威源要
+        # 反映实际缓存；d093 不带 amount，被 d093 顶替会让 ctx.amount 缺项）。
+        kind = "source_upgrade"
+        value["source_upgraded"] = {
+            "at": at, "from": old_src, "to": new_src,
+            "reason": "tail_day_source_preferred_upgrade",
+            "previous_close": old.get("close"), "previous_volume": old.get("volume"),
+        }
+        local[day] = value
+        return dict(base, kind=kind, reason="tail_day_source_preferred_upgrade",
+                    previous_close=old.get("close"), previous_volume=old.get("volume"),
+                    close=value.get("close"), volume=value.get("volume"))
     local[day] = value
     kind = ("fill" if old is None else "source_upgrade" if upgraded
             else "source_change" if old_src != new_src else "refresh")
     event = dict(base, kind=kind)
+    if kind == "source_change":
+        event.update(same_value=False, previous_close=old.get("close"), close=value.get("close"),
+                     previous_volume=old.get("volume"), volume=value.get("volume"))
     if upgraded:
         event.update(reason="official_daily_replaced_sina_minute_aggregate",
                      previous_close=old.get("close"), previous_volume=old.get("volume"),
@@ -610,15 +649,17 @@ def _merge_cache_bar(local, day, new_bar, at=None):
 
 def _record_cache_events(events):
     """追加紧凑来源 journal，并把 latest health 的来源图同步到真实缓存。"""
-    rows = [dict(e) for e in events if e.get("kind") != "refresh"]
-    if not rows:
+    same_value = [dict(e) for e in events if e.get("kind") == "same_value_source_change"]
+    rows = [dict(e) for e in events if e.get("kind") not in ("refresh", "same_value_source_change")]
+    if not rows and not same_value:
         return
     path = os.path.join(C.BASE, "state", "bar_source_events.jsonl")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with _CACHE_EVENT_LOCK:
-        with open(path, "a", encoding="utf-8") as f:
-            for event in rows:
-                f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    if rows:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with _CACHE_EVENT_LOCK:
+            with open(path, "a", encoding="utf-8") as f:
+                for event in rows:
+                    f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
     with _HEALTH_LOCK:
         latest = C.read_json(_health_path(), {}) or {}
         health_date = str(latest.get("date") or "")
@@ -635,7 +676,7 @@ def _record_cache_events(events):
             if event.get("kind") in ("fill", "source_upgrade", "source_change"):
                 selected.setdefault(sym, {})[day] = event.get("to_src")
             applied.append(event)
-        if not applied:
+        if not applied and not same_value:
             return
         latest["selected_sources"] = selected
         counts = {}
@@ -645,10 +686,16 @@ def _record_cache_events(events):
                 counts[src] = counts.get(src, 0) + 1
         guard = dict(latest.get("cache_guard") or {})
         guard.update({"last_sync_at": C.now_bj().isoformat(),
-                      "last_batch_events": len(applied),
+                      "last_batch_events": len(applied) + len(same_value),
                       "source_counts_on_health_date": counts,
                       "journal": "state/bar_source_events.jsonl",
                       "last_events": applied[-30:]})
+        if same_value:
+            guard["same_value_source_changes_total"] = int(
+                guard.get("same_value_source_changes_total") or 0) + len(same_value)
+            guard["last_same_value_source_change"] = {
+                "at": C.now_bj().isoformat(), "count": len(same_value),
+                "example": same_value[-1]}
         latest["cache_guard"] = guard
         write_sources_health(latest)
 
@@ -705,7 +752,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
             if new_bars:
                 for k, v in new_bars.items():
                     if req_start <= k <= end:
-                        event = _merge_cache_bar(local, k, v, at=now_iso)
+                        event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=(k == end))
                         if event.get("kind") != "refresh":
                             cache_events.append(event)
                 keys = sorted(local.keys())

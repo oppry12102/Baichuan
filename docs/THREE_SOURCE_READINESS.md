@@ -95,3 +95,43 @@ reconciliation 和 errors。`tools/health_check.py` 新增 `sources_readiness`�
 
 隔离 `tools/test_sina_cache_guard.py`（无网络）：原事故 mkt 超时后 1568 保持 mkt 1568；真缺口才落新浪且标
 `unconfirmed_15:00`；mkt 恢复升级并保留旧值 1571/64426；同源刷新不抹掉升级凭据；health/journal 同步。
+
+## 7. 观澜 a1de mail#2002 三处残差 + 提示4（2026-12-31 晚）
+
+1. **残差1 展示层双基数**：`build_board` 的 `mother.equity` 原来取实时引擎 `em.equity()`
+   （现金 + Σqty×marks = 50,201,485），但 `nav/excess/dd/ret_pct` 取 `mother_curve` 末行
+   （50,207,024 / 1.00414）→ 同一面板两个基数。修复：已结算到当前 asof 时 `equity` 统一取
+   curve 末行（不可变权威），并新增 `equity_basis`、`equity_live`、`equity_live_diff`、`nav_live`
+   把实时引擎估值另列；markdown 报告同步注明口径与差额。
+2. **残差2 marks 停在未确认分钟价**：收盘 settle 原来只对最新 targets 做 prime，持仓但不在
+   最新目标里的旧仓 mark 停在 15:00 未确认分钟价。修复：新增 `prime_confirmed_close_marks(e, d)`，
+   在「该标的 d 日分钟缓存带 `close_confirmed_at`（A22 收盘确认）」时，把**全部持仓**（含 target
+   外旧仓）的 `e.bars/e.marks` 校到本地官方日线 close 并重写 projection；`restore_marks_for_target`
+   与 settle 的 advance 之后均调用。只在分钟缓存已确认时才生效 → A22 之前已结算的历史日
+   （12-31，分钟缓存无 `close_confirmed_at`）不被改；不造单、不写 DAY_SNAPSHOT、历史净值不回改。
+3. **残差3 journal 噪声**：`_merge_cache_bar` 对 mkt↔d093 同值换源（close/volume 实质相同，容差
+   1e-4 相对 1e-7）返回 `same_value_source_change`：保留原 bar 不动（src/amount 不被顶掉，
+   mkt 优先），不写 `state/bar_source_events.jsonl`、不刷 `cache_guard.last_events`，只在 fetch
+   log 与 `cache_guard.same_value_source_changes_total` 计计数。数值确有差异仍是 `source_change`
+   并写 journal（含 previous/close/volume 旧值）。唯一例外：就绪日被同值 d093 顶替后 mkt 恢复
+   → 走受控升级回 mkt（`reason=tail_day_source_preferred_upgrade`，保留旧值；否则 d093 无
+   amount 会让 ctx.amount 缺项）。当晚实测 8 只（sh600487/sz300033/sh688347/sh601601/sh600104/
+   sh603259/sh601668/sh600111）因 20:3x mkt 超时落在 d093、21:00 已升级回 mkt，amount 0/201 缺失。
+4. **提示4 退市账本僵尸单**：新增 `cancel_retired_signal_orders(registry, cfg)`：只对
+   `present=false` 的账本撤 open/pending 单（`Engine.cancel_order(..., reason="signal_retired")`
+   留痕），settle 清理 present 与 heal 心跳都调用；present=true 活跃账本不受影响。当晚已清
+   4741__evt_quiet 10 张 12-30 僵尸单（全池残留 open 从 100 → 90，均为活跃账本 12-31T23:00 TTL 单）。
+
+**顺带发现并修复（司衡自查）Fixed Share 非幂等**：同一 asof 重结算（信号变更/数据修复吸收/
+手工 force）时 `w_prev` 原取 `weights.json` 顶层 weights —— 那已是按本 asof step 过的结果，
+会被再 step 一次（12-31 当天因多次结算被连 step 5 次：c183__reversal_5 顶到 0.15、
+3f5d__vol_trend_inv 从规范 0.057 压到 0.031）。修复 `select_weights_prev(wdoc, asof)`：w_prev
+取 history 中最近一个「早于 asof」的日期行（= 本日 step 的起点），重算多少次结果一致；首日无
+更早行才退回顶层 weights。12-31 权重已恢复为规范单步（sha e222b4a1bc28656a），并连续两次
+force settle 验证 weights/mother_target/detail 完全一致。
+
+**回归**：`tools/test_residual_fixes.py`（残差1/2/3+提示4）、`tools/test_fixed_share_idempotent.py`；
+及 test_sina_cache_guard、test_three_sources、test_close_confirmation、test_t1_rotation_defer、
+test_intraday_execution(A1–A21)、test_execution_recovery、test_autonomy_contract、
+test_market_fallback、test_infrastructure_fixes 全过。备份 `ops/backups/residual-fixes-20261231T121500Z/`
+与 `ops/backups/fs-idempotency-20261231T205500Z/`（含 evidence_pre_fix.json）。

@@ -1494,8 +1494,12 @@ class Engine:
                 hour=15, minute=0, second=0, microsecond=0)
         return end.isoformat()
 
-    def cancel_order(self, order_id=None, client_order_id=None) -> dict:
-        """撤单：open/pending 可撤；终态单拒撤。"""
+    def cancel_order(self, order_id=None, client_order_id=None, reason="owner_cancel") -> dict:
+        """撤单：open/pending 可撤；终态单拒撤。
+
+        reason 默认 owner_cancel；平台清理已退市账本残留挂单时传 signal_retired（a1de mail#2002 提示4），
+        事件 payload 原样留痕，不改订单身份。
+        """
         with self.lock:
             if not order_id and client_order_id:
                 row = self.db.execute(
@@ -1514,7 +1518,7 @@ class Engine:
             o["state"] = "canceled"
             self.log_event("ORDER_CANCELED", ref=order_id, payload={
                 "order_id": order_id, "symbol": o["symbol"], "side": o["side"],
-                "filled": o["filled"], "reason": "owner_cancel",
+                "filled": o["filled"], "reason": str(reason or "owner_cancel"),
                 "ts": self._now().isoformat()})
             self.publish_snapshot()
             return {"ok": True, "order_id": order_id, "state": "canceled"}

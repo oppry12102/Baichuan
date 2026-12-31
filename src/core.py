@@ -125,13 +125,90 @@ def set_prog(e, p):
     e.db.commit()
 
 
-def cancel_open_orders(e):
+def cancel_open_orders(e, reason="owner_cancel"):
     n = 0
     for oid, o in list(e.orders.items()):
         if o.get("state") in ("open", "pending"):
-            r = e.cancel_order(oid)
+            try:
+                r = e.cancel_order(oid, reason=reason)
+            except TypeError:
+                r = e.cancel_order(oid)
             if r.get("ok"):
                 n += 1
+    return n
+
+
+def cancel_retired_signal_orders(registry, cfg):
+    """已退市信号（present=false，已不在盘中喂价名单）的残留 open 单一次性清退。
+
+    a1de mail#2002 提示4：退市账本不再被 _intraday_engine_targets 喂 bar，其 12-30 挂的
+    open 买单既不会成交也不会 TTL 过期（TTL 只在喂 bar 时判），投影里长期挂僵尸单。
+    只对 present=false 的账本撤单（reason=signal_retired 留痕）；present=true 的活跃
+    账本不受影响。返回 {sid: n_canceled}。
+    """
+    out = {}
+    for sid, ent in sorted((registry or {}).items()):
+        if ent.get("present", True):
+            continue
+        path = os.path.join(LEDGERS_DIR, f"sig_{sid}", "ledger.db")
+        if not os.path.exists(path):
+            continue
+        try:
+            e = get_engine(sid, "sig", cfg, meta=ent.get("meta"))
+            open_n = sum(1 for o in e.orders.values() if o.get("state") in ("open", "pending"))
+            if not open_n:
+                continue
+            n = cancel_open_orders(e, reason="signal_retired")
+            if n:
+                out[sid] = n
+        except Exception as exc:  # noqa: BLE001
+            out[sid] = f"error: {type(exc).__name__}: {exc}"[:120]
+    return out
+
+
+def prime_confirmed_close_marks(e, d, cfg=None):
+    """收盘确认（A22）后的隔夜一致性：把**全部持仓**（含 target 之外的旧仓）的 mark 校正到官方 close。
+
+    a1de mail#2002 残差2：盘中 15:00 分钟价可能是未收口集合竞价；收盘 settle 只对 targets
+    做 prime，持仓但不在最新目标里的旧仓 mark 停在分钟价直到次日首根 bar。这里只在
+    「该标的 d 日分钟缓存带 close_confirmed_at」时才用本地官方日线（mkt/d093）close 校正，
+    所以 A22 之前已结算的历史日（如 12-31，分钟缓存无 close_confirmed_at）不受影响，
+    已写 DAY_SNAPSHOT 与净值不回改。只改内存 e.bars 的 close / e.marks 并重写可重建的
+    projection；不造单、不写快照。返回被校正的持仓数。
+    """
+    held = sorted(s for s, p in (e.pos or {}).items() if p.get("qty"))
+    if not held:
+        return 0
+    confirmed = [s for s in held
+                 if (MIN.close_confirmation_meta(d, s) or {}).get("close_confirmed_at")]
+    if not confirmed:
+        return 0
+    cfg = cfg or C.load_config()
+    try:
+        raw = M.ensure_bars(confirmed, d, d, cfg=cfg, allow_net=False)
+    except Exception:
+        return 0
+    n = 0
+    for s in confirmed:
+        c = ((raw.get(s) or {}).get(d) or {}).get("close")
+        if c is None:
+            continue
+        c = float(c)
+        cur_b = e.bars.get(s)
+        if cur_b is not None and abs(float(cur_b.get("close") or 0.0) - c) > 1e-9:
+            nb = dict(cur_b)
+            nb["close"] = c
+            e.bars[s] = nb
+            n += 1
+        elif abs(float(e.marks.get(s) or 0.0) - c) > 1e-9:
+            e.marks[s] = c
+            n += 1
+    if n:
+        try:
+            with e.lock:
+                e._persist_projection()
+        except Exception:
+            pass
     return n
 
 
@@ -148,14 +225,16 @@ def restore_marks_for_target(e, asof, target):
     closed = getattr(e, "_day_closed", None)
     syms = set((target or {}).keys())
     missing = [s for s in sorted(syms) if s not in e.bars]
-    if not missing:
-        return
-    raw_map = M.ensure_bars(missing, C.load_config()["data"]["history_start"],
-                            asof, cfg=C.load_config(), allow_net=False)
-    for sym in missing:
-        b = (raw_map.get(sym) or {}).get(asof)
-        if b:
-            prime_close_bars(e, asof, [dict(b, symbol=sym)])
+    if missing:
+        raw_map = M.ensure_bars(missing, C.load_config()["data"]["history_start"],
+                                asof, cfg=C.load_config(), allow_net=False)
+        for sym in missing:
+            b = (raw_map.get(sym) or {}).get(asof)
+            if b:
+                prime_close_bars(e, asof, [dict(b, symbol=sym)])
+    if closed and asof == closed:
+        # 已收盘当日：持仓（含目标外旧仓）若当日分钟缓存已收盘确认，marks 校到官方 close
+        prime_confirmed_close_marks(e, asof)
 
 
 def prime_close_bars(e, d, close_list):
@@ -523,6 +602,22 @@ def submit_signal_targets(e, sid, asof, tp, allow_redecide=False):
     return False, str(r.get("error")) + ":" + json.dumps(r, ensure_ascii=False)[:240]
 
 
+def select_weights_prev(wdoc, asof):
+    """Fixed Share 幂等：w_prev 取 history 中「最近一个早于 asof 的日期」的权重。
+
+    同一 asof 被重结算（信号变更 / 手工 force / 数据修复吸收）时，weights.json 顶层
+    weights 已经是「按本 asof step 过」的结果；若直接拿它做 w_prev 会把同一日的表现
+    奖励再 step 一遍（12-31 因此被连 step 5 次，权重偏离规范单步）。history 行是每日
+    收盘后权重，asof 前一日的行 = 本日 step 的起点，重算多少次都得到同一结果。
+    history 没有更早行（首日）才退回顶层 weights。
+    """
+    prev_hist = [h for h in ((wdoc or {}).get("history") or [])
+                 if h.get("date") and str(h["date"]) < str(asof) and h.get("weights")]
+    if prev_hist:
+        return max(prev_hist, key=lambda h: str(h["date"]))["weights"]
+    return (wdoc or {}).get("weights") or {}
+
+
 def compute_signals_fingerprint(signals_map, cfg):
     import hashlib
     h = hashlib.sha256()
@@ -604,6 +699,7 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         # 清理已删除信号（保留账本与历史，不再打分）
         for sid in list(registry.keys()):
             registry[sid]["present"] = sid in signals_map
+        retired_canceled = cancel_retired_signal_orders(registry, cfg)
 
         if changed_need_leak:
             write_status(running=True, phase="leak_check", n_leak=len(changed_need_leak))
@@ -685,6 +781,10 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         for sid in signals_map:
             e = get_engine(sid, "sig", cfg, meta=registry[sid].get("meta"))
             advance_engine_bars(e, sid, "sig", asof, tdates, panels, bench_close, cfg, perf_store)
+            if getattr(e, "_day_closed", None) == asof:
+                # 残差2（a1de mail#2002）：当日已收盘确认的旧仓 mark 校到官方 close
+                # （已在同靶心跳跳过 submit 的路径也覆盖）
+                prime_confirmed_close_marks(e, asof, cfg)
 
         # 新加入信号未提交目标前不算首日；给「已有目标但还没结算过」的信号补提交
         # 在 Fixed Share 计算前提交所有信号目标（W_target 来自今日信号目标持仓）
@@ -705,7 +805,13 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
 
         # 5) Fixed Share 资金权重更新（只对已跨过至少一个完整交易日的信号给表现奖励）
         write_status(running=True, phase="fixed_share")
-        w_prev = (C.read_json(WEIGHTS_P, {}) or {}).get("weights") or {}
+        # 幂等（司衡 2026-12-31 自查）：Fixed Share 每个 asof 只能 step 一次。同一 asof
+        # 被重结算（信号代码变更 / 手工 force / 数据修复吸收）时，w_prev 若读 weights.json
+        # 顶层 weights 就是「已经为本 asof step 过」的结果 → 会被再 step 一次，12-31 因此
+        # 被连 step 了 5 次（权重偏离规范单步至 2 位小数）。这里改为取 history 中
+        # 「最近一个早于 asof 的日期」的权重作为 w_prev（该日收盘后的权重 = 次日 step 的起点）；
+        # history 还没有更早行（首日）才退回顶层 weights。
+        w_prev = select_weights_prev(C.read_json(WEIGHTS_P, {}) or {}, asof)
         ex_rets = {}
         for sid in active_keys:
             rows = perf_store["perf"].get(sid, [])
@@ -735,6 +841,8 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         write_status(running=True, phase="mother_ledger")
         em = get_engine("mother", "mother", cfg)
         advance_engine_bars(em, "mother", "mother", asof, tdates, panels, bench_close, cfg, perf_store)
+        if getattr(em, "_day_closed", None) == asof:
+            prime_confirmed_close_marks(em, asof, cfg)
         # 确保母组合目标对应的行情 bar 已 prime（已在 advance_engine_bars 喂过 asof close，直接提交）
         targets_m = [{"symbol": s, "weight": w, "declare": True} for s, w in sorted(w_mother.items()) if w > 0]
         allow_zero = bool(cfg.get("mother", {}).get("allow_zero_target", True))
@@ -777,7 +885,7 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         write_status(running=False, phase="idle", last_settled_asof=asof, last_fingerprint=fp,
                      last_settle_ts=time.time(), last_settle_duration_s=round(time.time() - t_start, 2),
                      last_reason=reason, n_active=len(active_keys), n_signals=len(signals_map),
-                     n_leak=leak_now)
+                     n_leak=leak_now, retired_orders_canceled=retired_canceled)
         return {"ok": True, "asof": asof, "n_signals": len(signals_map), "n_active": len(active_keys),
                 "mother_nav": board["mother"]["nav"], "mother_excess_nav": board["mother"]["excess_nav"],
                 "mother_target_n": len(w_mother), "mother_submit": m_sub[1],
@@ -844,6 +952,18 @@ def build_board(asof, cfg, registry, perf_store, w_new, all_w_display, w_detail,
             [{"symbol": s, "qty": p["qty"], "price": em.last_price(s),
               "weight": round(em.position_weight(s), 5)} for s, p in em.pos.items() if p.get("qty")],
             key=lambda x: -x["weight"])
+    # a1de mail#2002 残差1：同一面板不能有两个权益基数。已结算到当前 asof 时，
+    # equity/nav/excess/dd/ret_pct 统一取 mother_curve 末行（不可变权威），实时引擎
+    # 估值（现金+Σqty×marks）只作为 equity_live 另列；两者不一致时明示差额。
+    curve_eq = m_last.get("equity")
+    curve_asof_ok = bool(m_last.get("date") == asof and curve_eq is not None)
+    equity_live = m_eq
+    equity = float(curve_eq) if curve_asof_ok else (m_eq if m_eq is not None else m_last.get("equity", cash_init))
+    equity_basis = ("mother_curve" if curve_asof_ok
+                    else ("engine_live" if m_eq is not None else "curve_fallback"))
+    equity_live_diff = (round(float(m_eq) - float(curve_eq), 2)
+                        if (curve_asof_ok and m_eq is not None) else None)
+    nav_live = (round(float(equity_live) / cash_init, 6) if equity_live is not None else None)
 
     sig_cards = []
     for sid, ent in sorted(registry.items()):
@@ -891,7 +1011,9 @@ def build_board(asof, cfg, registry, perf_store, w_new, all_w_display, w_detail,
         "asof": asof, "generated_at": now_s, "reason": reason,
         "mother": {
             "cash_initial": cash_init,
-            "equity": m_eq if m_eq is not None else m_last.get("equity", cash_init),
+            "equity": round(equity, 2), "equity_basis": equity_basis,
+            "equity_live": equity_live, "equity_live_diff": equity_live_diff,
+            "nav_live": nav_live,
             "cash": m_cash,
             "nav": m_last["nav"], "bench_nav": m_last["bench_nav"], "excess_nav": m_last["excess_nav"],
             "dd": m_last["dd"],
@@ -922,7 +1044,10 @@ def render_markdown(board):
         "",
         f"## 母组合（真撮合 · 初始 {m['cash_initial']/1e4:.0f} 万）",
         f"- 净值 **{m['nav']:.4f}**（{m['ret_pct']:+.2f}%） vs 沪深300 **{m['bench_nav']:.4f}**（{m['bench_ret_pct']:+.2f}%） | 相对净值 **{m['excess_nav']:.4f}**（{m['excess_ret_pct']:+.2f}%） | 最大回撤 {m['dd']*100:.2f}%",
-        f"- 权益 {m['equity']}，现金 {m['cash']}，股票仓位 {((m.get('pos_w') or 0)*100):.1f}%，持仓只数 {m['n_positions']}，挂单 {m['pending_orders']}",
+        f"- 权益 {m['equity']}（口径 {m.get('equity_basis')}"
+        + (f"；实时估值 {m.get('equity_live')}，差 {m.get('equity_live_diff')}"
+           if m.get('equity_live_diff') not in (None, 0) else "")
+        + f"），现金 {m['cash']}，股票仓位 {((m.get('pos_w') or 0)*100):.1f}%，持仓只数 {m['n_positions']}，挂单 {m['pending_orders']}",
         f"- 母目标已提交（{m['target_n']} 只）：`{m['submit_info']}`",
         "",
         "## 信号资金权重与前向表现（Fixed Share 连续分配，无 20 日硬门）",
@@ -1038,6 +1163,13 @@ def _heal_missing_open_orders_locked(cfg=None):
     cfg = cfg or C.load_config()
     registry = C.read_json(REGISTRY_P, {}) or {}
     healed = {}
+    # 提示4（a1de mail#2002）：已退市账本残留 open 单永不被喂价/TTL，静默清退留痕
+    try:
+        retired = cancel_retired_signal_orders(registry, cfg)
+        if retired:
+            healed["_retired_orders_canceled"] = retired
+    except Exception as exc:  # noqa: BLE001
+        healed["_retired_orders_canceled"] = f"error: {type(exc).__name__}: {exc}"[:120]
     # mother
     try:
         em = get_engine("mother", "mother", cfg)
