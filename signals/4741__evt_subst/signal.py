@@ -1,4 +1,4 @@
-"""事件实质性披露静默 × 事件极性（闻雷 4741，v2.1）。
+"""事件实质性披露静默 × 事件极性（闻雷 4741，v2.2 候选）。
 
 v1（4741__evt_quiet）把「公告条数」当作曝光度，但公告里大半是例行披露（董事会决议、股东大会
 通知、法律意见书、独立董事意见…），它们是合规文书，几乎不含信息，却让「公告条数」与真实
@@ -109,14 +109,17 @@ def factor(ctx):
         n_sub = 0
         n_all = 0
         for d, is_sub in ds:
+            if not (d < asof):
+                continue
             j = pos.get(d)
             if j is None:
                 j = bisect.bisect_left(idx, d)
-            if j < g:
-                if j >= g - W_ALL:
-                    n_all += 1
-                if j >= g - W_SUB and is_sub:
-                    n_sub += 1
+            if j > g:
+                continue
+            if j >= g - W_ALL:
+                n_all += 1
+            if j >= g - W_SUB and is_sub:
+                n_sub += 1
         seen = set()
         ev_score = 0.0
         for e in _events(s):
