@@ -338,3 +338,26 @@ G 对表仍按正常调度判隔夜多余，G2 另由回归覆盖强制覆盖/�
 回归：`tools/test_status_lifecycle.py`（H2 含 pool error 与 prev 确认、H3/H4/H5、waiting 清错、
 G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_execution` A1–A21 全 exit 0。
 备份 `ops/backups/status-lifecycle-<UTC>/`；只改状态可观测性与函数集合契约，不改撮合/结算/账本口径。
+
+## 14. health execution_mode 当日 idle 假绿：当前 tick 执行/抓取错误必须 WARN（a1de mail#2818 / #2839）
+
+- 背景：7ab801a 的 H2 已把本 tick 抓取失败落盘（`fetch.failed/errors`），但 health 只展示不消费；
+  core 捕获 `feed_bars`/ref refresh 异常后仍写 `phase=idle`、顶层 `error=None`，`errors` 非空 →
+  告警层仍判 OK（H6 `current_tick_exec_errors`、H7 `current_tick_fetch_failed` 两条假绿）。
+- 修复（仅 `tools/health_check.py`，不改 core/账本/调度）：
+  - 当日 idle（`intraday_status.date ∈ {asof, 今日北京}`、`phase=idle`、`mode=intraday`）且
+    `intraday_status.errors` 非空 → WARN + `current_tick_exec_errors=<n>`；
+  - 同日 idle 且 `fetch.failed>0` 或 `fetch.errors` 非空 → WARN +
+    `current_tick_fetch_failed=<n> current_tick_fetch_errors=<n>`；
+  - `mkt_pool_error` 不单独 WARN（禁 fetch 池/网络可达性会是噪音）：只在
+    `mkt_pool_candidates>0` 且 `failed>0` 时附加 `fetch_mkt_pool_error_context=1`；
+  - 「当前」口径把 `intraday_status.date == 今日北京`（盘前/盘中 asof 仍是上一交易日）也纳入，
+    否则 09:35–15:30 整段盘中执行错误会因 `date != asof` 假绿；
+  - `last_bar_ts_missing_same_day` 仅对 `phase=idle` 生效（waiting=无指数分钟的等待语义不误报）；
+  - 明细增加 `fetch_mkt_pool_candidates/fetch_mkt_pool_error`。
+- 回归：新 `tools/test_health_idle_errors.py`（clean=OK、旧瞬态=WARN、H6、H7、H7 仅 errors、
+  pool 单独不报、pool+failed 报、waiting 不误报、idle 无 last_bar、盘中今日日期的 H6）。
+  a1de 探针 `a22_health_idle_errors_probe.py --expect-fixed` rc=0（两 residual=false，正控制通过）。
+  原 16 个回归全 rc=0；compileall / git diff --check 过。
+- 01-04 验收 ⑰⑱ 保持不变：当日 `execution_mode.level` 必须结合 `errors/fetch_failed/fetch_errors`
+  判；`fetch.observed_at/fetch_at` 才对应本次观测。
