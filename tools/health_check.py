@@ -59,6 +59,21 @@ def check():
     d = _get(cfg["data"]["arena_data_url"].rstrip("/") + "/health")
     add("data_plane", OK if d.get("ok") else FAIL, d.get("name") or d.get("_error") or str(d)[:120])
 
+    # A2. 三源就绪与对账：pending/超阈是可见 WARN，不把后台慢源当致命 FAIL。
+    sh = C.read_json(os.path.join(BASE, "state", "sources_health.json"), {}) or {}
+    if sh:
+        srcs = sh.get("sources") or {}
+        summary = " ".join(f"{k}={v.get('covered')}/{v.get('universe')}" for k, v in srcs.items())
+        rec = sh.get("reconciliation") or {}
+        level = OK if sh.get("ready") else WARN
+        if sh.get("audit_pending"):
+            level = WARN
+        if rec.get("divergence_count"):
+            level = WARN
+        add("sources_readiness", level,
+            f"date={sh.get('date')} ready={sh.get('ready_asof')} source={sh.get('ready_source')} "
+            f"{summary} divergences={rec.get('divergence_count')} pending={sh.get('audit_pending')}")
+
     # B. 行情新鲜度
     u = M.universe_asof(asof, cfg)
     idx = cfg["universe"]["index_symbol"]

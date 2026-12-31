@@ -119,12 +119,17 @@ def _fetch_em(sym, date, scale, timeout, retries):
 def fetch_minutes(sym, date, scale=5, timeout=10.0, retries=2, source="sina"):
     """拉取单标的某日分钟 bar（升序）。返回 (bars, source_used, error)。"""
     sym = sym.lower()
-    order = ["sina", "eastmoney"] if source != "eastmoney" else ["eastmoney", "sina"]
+    if source == "mkt":
+        order = ["mkt"]
+    else:
+        order = ["sina", "eastmoney"] if source != "eastmoney" else ["eastmoney", "sina"]
     errs = []
     for src in order:
         try:
             if src == "sina":
                 bars, err = _fetch_sina(sym, date, scale, timeout, retries)
+            elif src == "mkt":
+                bars, err = _fetch_mkt(sym, date, scale, timeout, retries)
             else:
                 bars, err = _fetch_em(sym, date, scale, timeout, retries)
         except Exception as e:  # noqa: BLE001
@@ -132,9 +137,164 @@ def fetch_minutes(sym, date, scale=5, timeout=10.0, retries=2, source="sina"):
         if err:
             errs.append(f"{src}:{err}")
             continue
-        return (bars or []), src, None
+        if not bars:
+            errs.append(f"{src}:empty_{date}")
+            continue
+        return bars, src, None
     return None, None, "; ".join(errs)[:300]
 
+
+
+def _mkt_symbol(sym):
+    if sym[:2] not in ("sh", "sz", "bj") or len(sym) != 8:
+        raise ValueError(f"unknown symbol: {sym}")
+    return f"{sym[2:]}.{sym[:2].upper()}"
+
+
+def _fetch_mkt(sym, date, scale, timeout, retries):
+    cfg = C.load_config()
+    base = cfg["data"]["mkt_url"].rsplit("/kline/daily", 1)[0]
+    q = urllib.parse.urlencode({"symbol": _mkt_symbol(sym), "interval": int(scale),
+                                "date": date, "limit": 300,
+                                "token": C.load_tokens().get("mkt", "")})
+    j, err = _http_json(base + "/kline/minute?" + q, timeout, retries)
+    if err:
+        return None, err
+    ded = {}
+    for r in (j or {}).get("rows") or []:
+        raw_ts = str(r.get("ts") or "")
+        if not raw_ts.startswith(date):
+            continue
+        try:
+            hms = raw_ts[11:19] if len(raw_ts) >= 19 else raw_ts[11:16] + ":00"
+            ts = date + "T" + hms
+            ded[ts] = {"ts": ts, "open": float(r["open"]), "high": float(r["high"]),
+                       "low": float(r["low"]), "close": float(r["close"]),
+                       "volume": float(r.get("volume") or 0)}
+        except (TypeError, ValueError, KeyError):
+            continue
+    return [ded[k] for k in sorted(ded)], None
+
+
+def _parse_mkt_pool(doc, date, scale):
+    """接受 v0.29 rows/items/symbols 等列表包装，返回可补槽标的集合。"""
+    rows = doc.get("rows") or doc.get("items") or doc.get("symbols") or doc.get("pool") or []
+    if isinstance(rows, dict):
+        rows = [{"symbol": k, **(v if isinstance(v, dict) else {})} for k, v in rows.items()]
+    out = set()
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        raw = str(r.get("symbol") or r.get("sym") or r.get("code") or "").lower().replace(".", "")
+        if len(raw) == 8 and raw[:2] in ("sh", "sz", "bj"):
+            sym = raw
+        elif len(raw) == 8 and raw[-2:] in ("sh", "sz", "bj"):
+            sym = raw[-2:] + raw[:6]
+        else:
+            continue
+        iv = r.get(str(scale), r.get("intervals", {}).get(str(scale)) if isinstance(r.get("intervals"), dict) else None)
+        if isinstance(iv, dict):
+            last = str(iv.get("last_ts") or iv.get("last_update_at") or "")
+            if last.startswith(date):
+                out.add(sym)
+        elif iv:
+            out.add(sym)
+    return out
+
+
+def mkt_minute_candidates(symbols, date, scale, timeout=3, retries=0):
+    """分钟池探测失败时保守允许单票备源，由 date/15:00 实际行决定可用性。"""
+    cfg = C.load_config()
+    base = cfg["data"]["mkt_url"].rsplit("/kline/daily", 1)[0]
+    q = urllib.parse.urlencode({"token": C.load_tokens().get("mkt", "")})
+    j, err = _http_json(base + "/minute_pool?" + q, timeout, retries)
+    if err:
+        return set(str(s).lower() for s in symbols), err
+    pool = _parse_mkt_pool(j, date, scale)
+    return pool & set(str(s).lower() for s in symbols), None
+
+
+def _merge_sina_mkt(sina, mkt):
+    """新浪已有槽不覆盖；mkt 只补缺失 ts，来源逐槽可审计。"""
+    sm = {str(b.get("ts")): dict(b, src="sina") for b in (sina or [])}
+    filled = []
+    for b in mkt or []:
+        ts = str(b.get("ts"))
+        if ts not in sm:
+            sm[ts] = dict(b, src="mkt")
+            filled.append(ts)
+    return [sm[k] for k in sorted(sm)], filled
+
+
+def close_confirmation_meta(date, sym):
+    doc = C.read_json(cache_path(date, sym), {}) or {}
+    return {"close_confirmed_at": doc.get("close_confirmed_at"),
+            "close_source": doc.get("close_source") or doc.get("source"),
+            "close_correction": doc.get("close_correction")}
+
+
+def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
+                          workers=4, daily_map=None):
+    """15:05+ 收盘确认：重抓新浪末根；仍异常时用 mkt 官方日线校正。
+
+    原始值写入 close_correction，绝不无痕覆盖。返回全部已确认末根，
+    corrections 单独标出需同 ts 校正者；已日切账本由 _day_closed 门挡住。
+    """
+    out, corrections, meta = {}, {}, {"confirmed": 0, "failed": 0, "sources": {}}
+    def _one(sym):
+        bars, src, err = fetch_minutes(sym, date, scale=scale, timeout=timeout,
+                                       retries=retries, source="sina")
+        if bars is None:
+            cached = read_cached(date, sym) or []
+            bars, src = list(cached), "cache"
+        if not bars:
+            return sym, None, {"error": err or "no_minutes"}
+        last = bars[-1]
+        if str(last.get("ts")) != date + "T15:00:00":
+            return sym, None, {"error": "missing_15:00"}
+        confirmed = dict(last)
+        confirmed["src"] = "sina"
+        correction = None
+        official = (daily_map or {}).get(sym, {}).get(date)
+        if official and official.get("close") is not None:
+            c0, c1 = float(last["close"]), float(official["close"])
+            if abs(c1 - c0) > max(.011, .0005 * abs(c1)):
+                correction = {"symbol": sym, "date": date, "raw_sina_close": c0,
+                              "official_close": c1, "official_source": official.get("src", "mkt"),
+                              "raw_sina_volume": float(last.get("volume") or 0),
+                              "official_volume": float(official.get("volume") or 0),
+                              "reason": "sina_15:00_unsettled_auction"}
+                confirmed.update(close=c1, src=official.get("src") or "mkt")
+        return sym, confirmed, correction
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for sym, last, correction in ex.map(_one, sorted(set(symbols))):
+            if last is None:
+                meta["failed"] += 1
+                continue
+            meta["confirmed"] += 1
+            src = last.get("src") or "sina"
+            meta["sources"][src] = meta["sources"].get(src, 0) + 1
+            out[sym] = last
+            if correction:
+                corrections[sym] = correction
+            # 即使无需校正也更新抓取时刻与来源；bars 的历史槽不覆盖。
+            doc = C.read_json(cache_path(date, sym), {}) or {}
+            cached = {str(b.get("ts")): dict(b) for b in doc.get("bars") or []}
+            if str(last["ts"]) in cached:
+                merged = dict(cached[str(last["ts"])])
+                merged.update(last)
+                cached[str(last["ts"])] = merged
+            else:
+                cached[str(last["ts"])] = last
+            doc.update({"symbol": sym, "date": date, "scale": int(scale),
+                        "bars": [cached[k] for k in sorted(cached)],
+                        "close_confirmed_at": C.now_bj().isoformat(),
+                        "close_source": last.get("src") or "sina"})
+            if correction:
+                doc["close_correction"] = correction
+            C.atomic_write_json(cache_path(date, sym), doc)
+    meta["corrections"] = corrections
+    return out, meta
 
 def read_cached(date, sym):
     d = C.read_json(cache_path(date, sym), None)
@@ -182,27 +342,52 @@ def load_minutes(symbols, date, scale=5, allow_net=True, force_refresh=False,
         return s, bars, src, err
 
     nw = max(1, int(workers))
+    mkt_pool = set()
+    mkt_probe_error = None
+    if todo:
+        ex_cfg = C.load_config().get("execution", {})
+        if ex_cfg.get("mkt_minute_fallback", True):
+            mkt_pool, mkt_probe_error = mkt_minute_candidates(todo, date, scale, timeout=3, retries=0)
     with ThreadPoolExecutor(max_workers=nw) as ex:
         for s, bars, src, err in ex.map(_one, todo):
             if bars is None:
-                failed += 1
-                errors[s] = err or "fetch_failed"
-                cached = read_cached(date, s)
-                if cached is not None:
-                    out[s] = [x for x in cached if str(x.get("ts", "")).startswith(date)]
-                continue
+                if s in mkt_pool:
+                    mb, me = _fetch_mkt(s, date, scale, timeout, retries)
+                    if mb:
+                        bars, src, err = mb, "mkt", None
+                if bars is None:
+                    failed += 1
+                    errors[s] = err or "fetch_failed"
+                    cached = read_cached(date, s)
+                    if cached is not None:
+                        out[s] = [x for x in cached if str(x.get("ts", "")).startswith(date)]
+                    continue
+            filled = []
+            cached_before = read_cached(date, s) or []
+            # 拉网路径 cached_before 通常为空；以收盘末根或已有缓存的槽位缺口为准。
+            missing_slot = any(str(b.get("ts")) not in {str(x.get("ts")) for x in bars}
+                               for b in cached_before)
+            close_missing = (bool(need_min_ts and str(need_min_ts)[11:19] >= "15:00:00")
+                             and (not bars or str(bars[-1].get("ts")) < str(need_min_ts)))
+            if src == "sina" and s in mkt_pool and (missing_slot or close_missing):
+                mb, me = _fetch_mkt(s, date, scale, timeout, 0)
+                if mb:
+                    bars, filled = _merge_sina_mkt(bars, mb)
             fetched += 1
             sources[src] = sources.get(src, 0) + 1
             out[s] = bars
             try:
                 C.atomic_write_json(cache_path(date, s), {
                     "symbol": s, "date": date, "scale": int(scale), "source": src,
+                    "sources_by_ts": {b["ts"]: b.get("src", src) for b in bars},
+                    "mkt_filled_ts": filled,
                     "fetched_at": C.now_bj().isoformat(),
                     "bars": bars})
             except Exception as e:  # noqa: BLE001
                 errors[s] = f"cache_write:{type(e).__name__}: {e}"[:120]
     return out, {"fetched": fetched, "failed": failed, "sources": sources,
-                 "errors": errors, "mode": "net"}
+                 "errors": errors, "mode": "net", "mkt_pool_candidates": len(mkt_pool),
+                 "mkt_pool_error": mkt_probe_error}
 
 
 def validate_against_daily(date, syms=None):

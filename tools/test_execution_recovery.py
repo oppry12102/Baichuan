@@ -89,13 +89,23 @@ def main():
         ok1, info1 = K.submit_signal_targets(e, "mother", asof, forced, allow_redecide=True)
         n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
         created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
-        if n1 == 0:
-            # 加仓 5% 仍在 tol_pct(2%) 之上但可能被整手/最低手数吃掉：再抬到 8%
-            forced, _add_sym0 = _target_with_forced_buy(e, target, e.equity(), w_boost=0.08)
-            ok1, info1 = K.submit_signal_targets(e, "mother", asof, forced, allow_redecide=True)
-            n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
-            created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
-        assert ok1 and n1 > 0, (ok1, info1, n1)
+        # A23：生产副本已收盘，新目标只受理不挂死单。先明确验证 defer，
+        # 再在临时副本注入一张遗留 open 单，继续验证原测试的冷重启恢复语义。
+        assert ok1 and n1 == 0, (ok1, info1, n1)
+        last_accepted = json.loads(e.db.execute(
+            "SELECT payload FROM events WHERE type='TARGET_ACCEPTED' ORDER BY id DESC LIMIT 1").fetchone()[0])
+        assert last_accepted.get("deferred_next_open"), last_accepted
+        add_sym = _add_sym0
+        oid = "ord-recovery-a23"
+        px = e.last_price(add_sym)
+        e.orders[oid] = {"order_id": oid, "target_id": e.current_target["target_id"],
+                         "symbol": add_sym, "side": "buy", "qty": 100, "filled": 0,
+                         "state": "open", "urgency": "intraday", "ref_price": px,
+                         "max_chase_pct": None, "valid_until": "2099-01-05T18:00:00",
+                         "sector": None}
+        e.log_event("ORDER_CREATED", ref=oid, payload=dict(e.orders[oid], reason="test_legacy_open_order"))
+        e._persist_projection()
+        n1 = 1
         target = forced
         before_targets += 1
         before_accepted += 1
@@ -123,6 +133,16 @@ def main():
         ok_change, info_change = K.submit_signal_targets(e, "mother", asof, changed, allow_redecide=False)
         assert ok_change, info_change
         assert str(info_change).startswith("tgt-"), ("changed target must be re-submitted, not early-returned", info_change)
+        # A23 收盘不挂新单；注入新目标的遗留买单以验证后续替换/重启。
+        if not [o for o in e.orders.values() if o.get("state") == "open"]:
+            oid2 = "ord-recovery-a23-change"
+            px2 = e.last_price(add_sym)
+            e.orders[oid2] = {"order_id": oid2, "target_id": e.current_target["target_id"],
+                              "symbol": add_sym, "side": "buy", "qty": 100, "filled": 0,
+                              "state": "open", "urgency": "intraday", "ref_price": px2,
+                              "max_chase_pct": None, "valid_until": "2099-01-05T18:00:00", "sector": None}
+            e.log_event("ORDER_CREATED", ref=oid2, payload=dict(e.orders[oid2], reason="test_legacy_open_order"))
+            e._persist_projection()
         current_ids = {o.get("target_id") for o in e.orders.values()
                        if o.get("state") in ("open", "pending")}
         # 2026-12-31 首盘后（司衡，a1de mail#995）：当日买入 avail=0，减仓按 T+1 约束合法不挂卖单；
@@ -139,6 +159,16 @@ def main():
         restored, _ = _target_with_forced_buy(e, target, e.equity())
         ok_restore, info_restore = K.submit_signal_targets(e, "mother", asof, restored, allow_redecide=False)
         assert ok_restore, info_restore
+        if not [o for o in e.orders.values() if o.get("state") == "open"]:
+            oid3 = "ord-recovery-a23-restored"
+            add3 = _add_sym0
+            px3 = e.last_price(add3)
+            e.orders[oid3] = {"order_id": oid3, "target_id": e.current_target["target_id"],
+                              "symbol": add3, "side": "buy", "qty": 100, "filled": 0,
+                              "state": "open", "urgency": "intraday", "ref_price": px3,
+                              "max_chase_pct": None, "valid_until": "2099-01-05T18:00:00", "sector": None}
+            e.log_event("ORDER_CREATED", ref=oid3, payload=dict(e.orders[oid3], reason="test_legacy_open_order"))
+            e._persist_projection()
         target = restored
         # Changed-target calls are expected to append two genuine decision targets.
         before_targets += 2

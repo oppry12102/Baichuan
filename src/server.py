@@ -31,6 +31,8 @@ import market as M
 
 RUN_LOCK = threading.Lock()
 RUN_STATE = {"busy": False, "last_result": None, "started_at": None}
+SOURCE_AUDIT_STATE = {"running": False, "asof": None}
+SOURCE_AUDIT_LOCK = threading.Lock()
 
 
 def ensure_web_token():
@@ -81,6 +83,28 @@ def do_settle_async(asof=None, force=True, allow_redecide=True, notify=False, re
     return {"ok": True, "started": True, "hint": "加 ?wait=1 可同步等待结果"}
 
 
+def start_source_audit_if_needed(asof, cfg):
+    """仅在结算完成后单飞启动完整三源审计；不阻塞 scheduler/settle。"""
+    health = C.read_json(os.path.join(K.STATE_DIR, "sources_health.json"), {}) or {}
+    if health.get("ready_asof") != asof or not health.get("audit_pending"):
+        return False
+    with SOURCE_AUDIT_LOCK:
+        if SOURCE_AUDIT_STATE["running"]:
+            return False
+        SOURCE_AUDIT_STATE.update(running=True, asof=asof)
+    def _audit():
+        try:
+            M.refresh_source_audit(asof, cfg)
+            K.write_status(sources_audit_error=None)
+        except Exception as exc:
+            K.write_status(sources_audit_error=f"{type(exc).__name__}: {exc}"[:200])
+        finally:
+            with SOURCE_AUDIT_LOCK:
+                SOURCE_AUDIT_STATE.update(running=False, asof=None)
+    threading.Thread(target=_audit, daemon=True, name=f"sources-audit-{asof}").start()
+    return True
+
+
 def scheduler_loop():
     while True:
         try:
@@ -111,6 +135,10 @@ def scheduler_loop():
                         if fp != st.get("last_fingerprint") and (time.time() - last_ts) >= cooldown:
                             do_settle_async(asof=asof, force=True, allow_redecide=True,
                                             notify=True, reason="signal_or_cfg_change", wait=False)
+                    # 此刻若 RUN_STATE 不忙，说明新日结算已完成（或无需结算），
+                    # 才允许慢速 d093 审计；忙时等下一轮，绝不在结算刚启动时抢跑。
+                    if not RUN_STATE["busy"]:
+                        start_source_audit_if_needed(asof, cfg)
         except Exception as e:
             K.write_status(scheduler_error=f"{type(e).__name__}: {e}")
         time.sleep(poll)
@@ -428,6 +456,7 @@ class Handler(BaseHTTPRequestHandler):
             st["last_async_result"] = RUN_STATE["last_result"]
             st["intraday"] = C.read_json(K.INTRADAY_STATUS_P, {}) or {}
             st["execution_mode"] = K._intraday_cfg(C.load_config())["mode"]
+            st["sources_health"] = C.read_json(os.path.join(K.STATE_DIR, "sources_health.json"), {}) or {}
             self._json({"ok": True, "status": st, "asof": st.get("last_settled_asof")})
             return
         if u.path in WEB_PATHS or u.path == "/status":

@@ -723,6 +723,12 @@ class Engine:
         不处理目标外持仓清仓（那只在提交新目标时做一次）。frozen 时不动作。"""
         if not self.current_target or self.frozen:
             return
+        # 已收盘日不自动差分（A23）：目标 submit/心跳/heal 共用此防线。
+        # 新交易日首根 bar 的 _on_new_trading_day 会把 trading_day 推进并解冻，
+        # 随后 feed_bars 内再次调用本函数，按真实价恢复执行。
+        if (getattr(self, "_day_closed", None)
+                and self.trading_day == self._day_closed):
+            return
         eq = self.equity()
         if eq <= 0:
             return
@@ -1149,7 +1155,16 @@ class Engine:
                  json.dumps(record, ensure_ascii=False)))
             self.db.commit()
             self.current_target = record
-            orders, suppressed = self._diff_orders(record)
+            # 已收盘日只受理目标，不生成必于当晚 TTL 过期的差分单（司衡 A23）。
+            # 下一交易日首根 bar 的 _on_new_trading_day 先解冻 T+1，再由既有
+            # _reconcile_target 按当时真实价格创建订单。TARGET_ACCEPTED 仍是权威
+            # 目标事件，orders=[] + deferred_next_open 明示不是漏下单。
+            defer_orders = bool(getattr(self, "_day_closed", None)
+                                and self.trading_day == self._day_closed)
+            if defer_orders:
+                orders, suppressed = [], []
+            else:
+                orders, suppressed = self._diff_orders(record)
             self.log_event("TARGET_ACCEPTED", ref=tid, payload={
                 "target_id": tid,
                 "strategy_version": tgt["strategy_version"],
@@ -1157,11 +1172,14 @@ class Engine:
                 "ts": ts, "orders": [o["order_id"] for o in orders],
                 **({"targets_fingerprint": record["targets_fingerprint"]}
                    if record.get("targets_fingerprint") else {}),
+                **({"deferred_next_open": True, "defer_reason": "closed_day_t1_rotation"}
+                   if defer_orders else {}),
                 "buys_suppressed": suppressed})
             self.publish_snapshot()
             resp = {"ok": True, "target_id": tid, "accepted_at": ts,
                     "orders": [o["order_id"] for o in orders],
-                    "note": "差分订单已挂出，随行情撮合；不提交即维持本目标"}
+                    "note": ("目标已受理；已收盘日不挂死单，下一交易日解冻后按实时价差分"
+                             if defer_orders else "差分订单已挂出，随行情撮合；不提交即维持本目标")}
             if suppressed:
                 resp["buys_suppressed"] = suppressed
                 resp["note"] = ("目标已受理，但停新开仓中（总回撤冻结或日亏熔断当日）："

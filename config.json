@@ -50,7 +50,18 @@
     "d093_url": "http://43.163.222.19:8600/api/v1/kline",
     "mkt_url": "http://49.232.26.253:8604/kline/daily",
     "history_start": "2017-01-01",
-    "fetch_workers": 24
+    "fetch_workers": 24,
+    "readiness": {
+      "coverage_min": 0.98,
+      "sina_reference_min": 0.9,
+      "price_rel_tolerance": 0.005,
+      "price_abs_floor": 0.02,
+      "volume_rel_tolerance": 0.1,
+      "divergence_ratio_max": 0.02,
+      "retry_seconds": 300
+    },
+    "fetch_timeout_s": 6,
+    "parallel_history_refresh": true
   },
   "schedule": {
     "poll_seconds": 45,
@@ -73,6 +84,8 @@
     "fetch_workers": 4,
     "fetch_timeout_s": 10,
     "fetch_retries": 2,
-    "source": "sina"
+    "source": "sina",
+    "mkt_minute_fallback": true,
+    "close_confirm_hms": "15:05:00"
   }
 }

@@ -1109,6 +1109,8 @@ def _intraday_cfg(cfg):
         "fetch_timeout_s": float(ex.get("fetch_timeout_s") or 10.0),
         "fetch_retries": int(ex.get("fetch_retries") or 2),
         "source": str(ex.get("source") or "sina"),
+        "close_confirm_hms": str(ex.get("close_confirm_hms") or "15:05:00"),
+        "mkt_minute_fallback": bool(ex.get("mkt_minute_fallback", True)),
     }
 
 
@@ -1346,6 +1348,24 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 timeout=ex["fetch_timeout_s"], retries=ex["fetch_retries"],
                 source=ex["source"], need_min_ts=need_min_ts)
 
+        # 15:00 集合竞价未收口时不日切；15:05+ 重抓新浪末根并用 mkt 官方 close 校正。
+        close_confirmed = (date < now.strftime("%Y-%m-%d") or cur_hms0 >= ex["close_confirm_hms"])
+        close_corrections = {}
+        if close_confirmed and need_min_ts and need_min_ts[11:19] >= "15:00:00":
+            close_syms = sorted(need_syms)
+            if minutes_override is None:
+                daily_map = M.ensure_bars(close_syms, date, date, cfg=cfg, allow_net=True)
+                corrected, close_meta = MIN.refresh_close_minutes(
+                    close_syms, date, scale=ex["bar_minutes"], timeout=ex["fetch_timeout_s"],
+                    retries=ex["fetch_retries"], workers=ex["fetch_workers"], daily_map=daily_map)
+                # 返回值含所有重抓末根；只有 close_correction 非空才允许同 ts 重喂。
+                close_corrections = {s: b for s, b in corrected.items()
+                                     if (close_meta.get("corrections") or {}).get(s)}
+                fmeta["close_confirmation"] = close_meta
+                for sym, last in corrected.items():
+                    rows = [b for b in (mmap.get(sym) or []) if b.get("ts") != last.get("ts")]
+                    rows.append(last)
+                    mmap[sym] = sorted(rows, key=lambda b: str(b.get("ts")))
         union_syms = sorted(need_syms)
         # 3) 每个账本按分钟 ts 顺序喂 (ts > intraday_last_ts 且 <= 当前已完成最新分钟)
         cur_hms = now.strftime("%H:%M:%S")
@@ -1367,7 +1387,10 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                         continue
                     if ts[11:19] > cur_hms:
                         continue
-                    if last_ts and ts <= last_ts:
+                    if last_ts and ts <= last_ts and not (close_confirmed and s in close_corrections
+                                                          and ts[11:19] >= "15:00:00"):
+                        continue
+                    if ts[11:19] >= "15:00:00" and not close_confirmed:
                         continue
                     by_ts.setdefault(ts, []).append((s, mb))
             if not by_ts:
@@ -1449,5 +1472,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                                   fills_today=res["total_fills_today"],
                                   engines=len(res["engines"]), errors=res["errors"][:5],
                                   fetch=fmeta,
-                                  ref_refreshed=int(res.get("ref_refreshed") or 0) or None)
+                                  ref_refreshed=int(res.get("ref_refreshed") or 0) or None,
+                                  close_confirmed=close_confirmed,
+                                  close_corrections=len(close_corrections))
         return res

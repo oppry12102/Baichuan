@@ -155,6 +155,8 @@ EOF
 - asof 推进到新决策日时撤销上一决策日**收盘后**重决策残留的 open 单（2026-12-31 修）：盘中模式 15:00 快照已把当日单全部过期，收盘后同晚重决策（日线迟到时信号入池/改 meta）用旧日 marks 挂出的 `valid_until=旧日 23:00` 死单，此前会在新日 eod 提交时与 `_diff_orders` 的新差分单并存成双份（母账本 55→107）；现在新日提交前统一撤掉（`ORDER_CANCELED owner_cancel`），只留按新日 marks 差分出的那一份。
 - 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 - 收盘日切在批尾（2026-12-31 修，a1de mail#1202）：`feed_bars` 把 15:00 及之后的 bar 全部撮合/对账、批尾补撮合做完之后才统一 `_on_day_close`（清当日挂单 + 写 `DAY_SNAPSHOT`），因此 **`DAY_SNAPSHOT` 事件 = 整日最终状态**（equity/持仓与批尾 projection 一致），且同批 bar 的输入顺序不再影响快照；收盘后不残留 open 单。此前在第一根 15:00 bar 处就关闭，同批后续 15:00 bar 仍在成交、批尾对账还会补挂单——快照 equity 可偏离终值数十万、且新挂单躲过日切清场残留到次日。读日终净值请用 `DAY_SNAPSHOT` 或 perf row（两者一致），不要用批内 `CONFIG snap-*`。回归：`tools/test_intraday_execution.py` A16（含旧引擎对照）。
+- 15:00 末根收盘确认（2026-12-31 A22，a1de mail#1786）：正常实时路径 15:05 前不日切；15:05 重抓新浪末根，未收敛集合竞价价按 mkt 官方 close 校正，缓存保留原值与校正原因。已关闭日仍不可重放，历史快照不回改。
+- 已收盘换仓延后差分（2026-12-31 A23，a1de mail#1786）：收盘后只保存权威目标（`deferred_next_open=true`），不挂当晚会过期的超现金买单；次日首根 bar 先 T+1 解冻，再按真实分钟价对账卖出/买入。
 - 已收盘日重放幂等（2026-12-31 修，a1de mail#1259）：`feed_bars` 对 `day <= _day_closed` 的 bar 直接跳过（不撮合/不对账/不快照，返回值 `skipped_closed` 计数）。覆盖崩溃窗口（`DAY_SNAPSHOT` 已写、`intraday_last_ts` 未落盘 → 重启后同一批 15:00 bar 再喂）与 `POST /bars` 直连重放；跨日同批（preview/回放）两天各写 1 条 `DAY_SNAPSHOT`。回归：A17（原样/变价重放 + 旧引擎对照）、A17b（真实 `intraday_run_once` 崩溃窗口端到端）、A18（跨日同批）。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
@@ -262,7 +264,7 @@ EOF
 ### 每日基本面缓存自更新
 
 平台每天北京时间 **16:05** 后自动通过独立的 `stock-live-data.service`（东财/巨潮公开接口）刷新 `cache/val/`、`cache/forecast/`、`cache/fundamentals/` 自有缓存（不再依赖老赛场的 `9500` 或任何人手工预拉）。
-行情主源为远端 `d093`（`43.163.222.19:8600`），备腿 `mkt`（`49.232.26.253:8604`），token 在平台 `config_tokens.json`（0600，平台读取；如更新行情源 token 直接改该文件）。自 2026-12-31 16:36 起，d093 非空但尾部未覆盖请求 `end` 时并查 mkt，按日期并集补缺（同日 d093 优先）；完整覆盖时不额外访问备源。这样主源旧数据不会把 `complete_asof` 永久卡住。
+行情三源为远端 `d093`、`mkt` 与新浪分钟，token 在平台 `config_tokens.json`（0600，不入库）。自 2026-12-31 三源升级起，`complete_asof` 按候选日的 universe 覆盖率与新浪收盘对账放行：mkt 合格即结算，d093 晚到只后台补审；失败 5 分钟退避。统一 `cache/bars` 每根带 `src/sources`，当日 mkt 优先、历史 d093 优先、缺格新浪补，分歧写 `state/sources_health.json`（`/status.sources_health` 可看），不静默覆盖、不回写历史账本。分钟缺槽可用 mkt 分钟池备源；15:00 末根 15:05 后确认，必要时按 mkt 官方 close 校正并保留原值。详见 `docs/THREE_SOURCE_READINESS.md` 与 A22/A23。
 
 ---
 

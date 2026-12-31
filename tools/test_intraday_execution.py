@@ -846,8 +846,12 @@ def _a13c_intraday_ref_refresh():
         _c0 = sqlite3.connect(str(led / "ledger.db"))
         _pr = json.loads(_c0.execute("select v from state where k='projection'").fetchone()[0])
         _c0.close()
+        # 重启 ref 刷新需要可用估值；新标的尚未 prime 分钟价时 last_price=None，
+        # 引擎正确地不臆造刷新价。A13c 夹具只选已有持仓/估值买单。
+        _marks = _pr.get("marks") or {}
         _open_syms = sorted({o["symbol"] for o in (_pr.get("orders") or {}).values()
                              if o.get("state") in ("open", "pending") and o.get("side") == "buy"
+                             and o["symbol"] in _marks
                              and not o["symbol"].startswith(("sh688", "sz30"))})
         if _open_syms:
             syms = _open_syms[:3]
@@ -1513,7 +1517,10 @@ def test_a19_eod_cancels_stale_redecide_orders():
         cfg_e["rebalance_tol_pct"] = 0.02
         cfg_e["max_single_weight"] = 0.5
         (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
-        e = Engine(td, cfg_e)
+        # A23 后新 Engine 已不产生死单；用备份旧 Engine 构造历史遗留场景。
+        legacy_paths = sorted(glob.glob(str(BASE / "ops/backups/three-sources-*/arena_engine.py")))
+        LegacyEngine = _load_engine_cls_from(legacy_paths[0]) if legacy_paths else Engine
+        e = LegacyEngine(td, cfg_e)
         bar = lambda s, d, t, px, vol=5e6: {"symbol": s, "ts": f"{d}T{t}", "open": px, "high": px,
                                             "low": px, "close": px, "volume": vol}
         # D0 决策（marks=D0 收盘）→ D1 盘中建仓 → 15:00 收盘快照（当日单按 day 过期）
@@ -1538,19 +1545,22 @@ def test_a19_eod_cancels_stale_redecide_orders():
         stale = [o for o in e.orders.values() if o.get("state") == "open" and o["valid_until"].startswith(D0)]
         assert len(stale) == 1 and stale[0]["qty"] > 0, stale
         stale_qty = stale[0]["qty"]
-        # eod：asof 推进到 D1，提交 D1 目标（新代码应撤掉死单，只留 D1 差分单）
+        # 模拟平台升级重启：遗留死单由 projection 保留，新 Engine 接管 defer 行为。
+        e.db.close()
+        e = Engine(td, cfg_e)
+        # eod：asof 推进到 D1。A23 起收盘提交不再生成新死单；
+        # A19 仍须撤销旧代码留下的 D0 死单，目标延后到 D2 首根真实价执行。
         K.prime_close_bars(e, D1, [dict(bar("sh600000", D1, "15:00:00", 10.2), symbol="sh600000")])
         ok, info = K.submit_signal_targets(e, "sig_a19", D1, {"sh600000": 0.32}, allow_redecide=False)
         assert ok, info
         opens = [o for o in e.orders.values() if o.get("state") in ("open", "pending")]
         vu_days = {str(o["valid_until"])[:10] for o in opens}
         n_cancel = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_CANCELED'")[0][0]
-        assert vu_days == {D1}, ("eod 提交后只应剩新决策日的差分单", [(o["qty"], o["valid_until"]) for o in opens])
+        assert not opens, ("A23 收盘后不挂新单", [(o["qty"], o["valid_until"]) for o in opens])
         assert n_cancel == 1, ("旧日死单应以 ORDER_CANCELED 留事件", n_cancel)
-        fresh_qty = sum(o["qty"] - o["filled"] for o in opens)
+        fresh_qty = 0
         want_d1 = int(0.32 * e.equity() / 10.2)
-        assert fresh_qty <= want_d1 - pos_d1 + 100, (fresh_qty, want_d1 - pos_d1)
-        # 次日首 tick：只成交新单那份，不超买
+        # 次日首 tick：只对账现行目标这一份，无旧死单超买。
         r2 = e.feed_bars([bar("sh600000", D2, "09:35:00", 10.3)])
         pos_d2 = e.pos["sh600000"]["qty"]
         want_d2 = int(0.32 * e.equity() / 10.3)
@@ -1571,7 +1581,11 @@ def test_a19_eod_cancels_stale_redecide_orders():
             with tempfile.TemporaryDirectory(prefix="intraday-a19-old-") as td2:
                 shutil.rmtree(td2); os.makedirs(td2, exist_ok=True)
                 (Path(td2) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
-                eo = Engine(td2, cfg_e)
+                old_engine_src = sorted(glob.glob(str(BASE / "ops/backups/three-sources-*/arena_engine.py")))
+                OldEngine = Engine
+                if old_engine_src:
+                    OldEngine = _load_engine_cls_from(old_engine_src[0])
+                eo = OldEngine(td2, cfg_e)
                 K.prime_close_bars(eo, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
                 po = K.get_prog(eo); po.update({"last_bar_date": D0, "prev_day_equity": 1_000_000.0}); K.set_prog(eo, po)
                 mod.submit_signal_targets(eo, "sig_a19", D0, {"sh600000": 0.3}, allow_redecide=False)

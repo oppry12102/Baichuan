@@ -16,6 +16,7 @@ def raw(day, close, preclose=None):
 def run(primary_rows, secondary_rows, end=D1):
     calls = []
     def fake_urlopen(url, timeout=0):
+        url = url.full_url if hasattr(url, "full_url") else url
         calls.append(url)
         body = {"data": primary_rows} if "offline-d093" in url else {"rows": secondary_rows}
         class R:
@@ -35,13 +36,15 @@ def main():
     # 主源缺尾、备源有 D1：并集、prev_close 链正确。
     b, src, calls = run([raw(D0, 3950.52)], [raw(D1, 3985.7973, 3950.52), raw(D0, 3950.52)])
     assert src == "d093+mkt" and sorted(b) == [D0, D1] and len(calls) == 2
+    assert b[D0]["src"] == "d093" and b[D1]["src"] == "mkt"
     assert b[D1]["close"] == 3985.7973 and b[D1]["prev_close"] == 3950.52
     # 重叠同日不同价：d093 优先，不被备源覆盖。
     b2, src2, _ = run([raw(D0, 111)], [raw(D0, 999), raw(D1, 122)])
     assert b2[D0]["close"] == 111 and b2[D1]["close"] == 122
-    # 主源已覆盖 end：只访问一次，保持原快速路径。
-    b3, src3, calls3 = run([raw(D0, 111), raw(D1, 122)], [], end=D1)
-    assert src3 == "d093" and sorted(b3) == [D0, D1] and len(calls3) == 1
+    # 新路径并行取两源：当日 mkt 优先；历史重叠仍 d093。
+    b3, src3, calls3 = run([raw(D0, 111), raw(D1, 122)], [raw(D1, 123)], end=D1)
+    assert src3 == "d093+mkt" and sorted(b3) == [D0, D1] and len(calls3) == 2
+    assert b3[D0]["src"] == "d093" and b3[D1]["src"] == "mkt" and b3[D1]["close"] == 123
     # 主源空：纯备源；两源均空：none。
     b4, src4, _ = run([], [raw(D1, 122)])
     assert src4 == "mkt" and list(b4) == [D1]
@@ -49,7 +52,7 @@ def main():
     assert src5 == "none" and not b5
     print(json.dumps({"ok": True, "network_access": False, "source": src,
                       "dates": sorted(b), "d093_priority": b2[D0]["close"],
-                      "complete_primary_single_fetch": len(calls3)}, ensure_ascii=False))
+                      "parallel_both_sources": len(calls3)}, ensure_ascii=False))
 
 if __name__ == "__main__":
     main()

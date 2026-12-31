@@ -4,7 +4,8 @@
 
 原则：
 - 自有按标的→{date: bar} 字典缓存（cache/bars/<sym>.json），原子写；绝不信任文件名日期。
-- 主源 d093 直连（limit=10000 防截尾），备腿 mkt（注意 mkt rows 可能乱序，一律按 ts 排序）；
+- 三源统一缓存：当日 mkt 优先、历史 d093 优先、缺格新浪分钟聚合补；
+  每根 bar 带 src 与 sources={price,volume}，三源分歧写 state/sources_health.json；
   本地已有且覆盖到目标日时只做增量尾部重叠 12 天更新，同一 (symbol, end) 进程内只拉一次
   （停牌股不会反复打远端）。
 - 公司行动用 arena_actions 官方实现：本地 cache/actions 多表合并（validated 优先），
@@ -39,6 +40,7 @@ _BARS_STAT = {}           # sym -> (mtime_ns, size), external-writer invalidatio
 _VAL_CACHE = {}           # sym -> (dates_list, pe_list, mcap_list)
 _VAL_STAT = {}            # sym -> (mtime_ns, size), refresh-aware valuation cache
 _FETCHED_TAIL = set()     # (sym, end) 本进程已拉过尾部
+_LAST_FETCH = {}          # sym -> {end, raw, summary}，仅供当轮三源对账
 
 
 def split_symbol(symbol):
@@ -118,13 +120,18 @@ def _norm_rows(rows, start, end):
     return out
 
 
-def fetch_remote(sym, start, end, cfg=None, timeout=20):
-    """按日期并集取 d093 + mkt，重叠日期 d093 优先。
+def _http_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "stock-live/three-sources"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-    d093 返回非空但最后一根仍早于 end 时，不能把它当成功直接返回：供应商当天
-    发布会迟到，而 mkt 可能已经有新日线（2026-12-31 16:29 实测）。只有尾部有缺口
-    才访问备源；d093 完整覆盖时与原路径相同。两源同日的 OHLC 若不同，仍保留 d093。
-    """
+
+def _mkt_symbol(sym):
+    market, code = split_symbol(sym)
+    return f"{code}.{market.upper()}"
+
+
+def _source_urls(sym, start, end, cfg=None, token=None):
     cfg = cfg or C.load_config()
     toks = C.load_tokens()
     mkt, code = split_symbol(sym)
@@ -132,42 +139,414 @@ def fetch_remote(sym, start, end, cfg=None, timeout=20):
         "market": mkt, "code": code, "freq": "1d", "start": start, "end": end,
         "limit": 10000, "token": toks.get("d093", ""),
     })
-    url = cfg["data"]["d093_url"] + "?" + q
+    q2 = urllib.parse.urlencode({
+        "symbol": f"{code}.{mkt.upper()}", "start": start, "end": end,
+        "limit": 10000, "token": toks.get("mkt", "") if token is None else token,
+    })
+    return (cfg["data"]["d093_url"] + "?" + q,
+            cfg["data"]["mkt_url"] + "?" + q2)
+
+
+def _with_src(bar, src):
+    return dict(bar, src=src, sources={"price": src, "volume": src})
+
+
+def _merge_source_maps(primary, secondary, primary_name, secondary_name, end):
+    """日期并集；当日/尾部 primary 优先，更早历史 secondary 优先。"""
+    merged = {}
+    for day in sorted(set(primary) | set(secondary)):
+        if day in primary and (day == end or day not in secondary):
+            merged[day] = _with_src(primary[day], primary_name)
+        elif day in secondary:
+            merged[day] = _with_src(secondary[day], secondary_name)
+        else:
+            merged[day] = _with_src(primary[day], primary_name)
+    return merged
+
+
+def fetch_remote_pair(sym, start, end, cfg=None, timeout=20, include_d093=True):
+    """并行抓两日线源；当日 mkt、历史 d093，缺口留给新浪补。
+
+    include_d093=False 是 mkt 就绪快路：不让慢源网络等待阻塞今日结算；
+    调用方应随后用后台 refresh_source_audit 完成三源对账。
+    """
+    cfg = cfg or C.load_config()
+    u1, u2 = _source_urls(sym, start, end, cfg)
+    jobs = [("mkt", u2)] + ([("d093", u1)] if include_d093 else [])
+    raw = {"d093": {}, "mkt": {}}
+    errors = {}
+    def _one(src, url):
+        try:
+            j = _http_json(url, timeout)
+            rows = j.get("data") if src == "d093" else j.get("rows")
+            return src, _norm_rows(rows or [], start, end), None
+        except Exception as exc:
+            return src, {}, f"{type(exc).__name__}: {exc}"[:180]
+    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        for src, bars, err in ex.map(lambda a: _one(*a), jobs):
+            raw[src] = bars
+            if err:
+                errors[src] = err
+    merged = _merge_source_maps(raw["mkt"], raw["d093"], "mkt", "d093", end)
+    used = sorted({b["src"] for b in merged.values()})
+    summary = {"selected": "+".join(used) if used else "none", "errors": errors,
+               "dates": {k: sorted(v) for k, v in raw.items()}}
+    return merged, summary, raw
+
+def fetch_remote_legacy(sym, start, end, cfg=None, timeout=20):
+    """旧双源实现：仅供离线回归与特殊历史诊断，不是生产更新路径。"""
+    cfg = cfg or C.load_config()
+    u1, u2 = _source_urls(sym, start, end, cfg)
     primary = {}
     for attempt in (1, 2):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                j = json.loads(resp.read().decode("utf-8"))
-            primary = _norm_rows(j.get("data") or [], start, end)
+            primary = _norm_rows(_http_json(u1, timeout).get("data") or [], start, end)
             if primary:
                 break
         except Exception:
             time.sleep(0.4 * attempt)
-    # 最新一根 == end 才视为尾部完整。end 是节假日时也会查备源并集，随后 complete_asof
-    # 仍按真实交易日取 max，不会虚构交易日。
     if primary and max(primary) >= end:
         return primary, "d093"
-
-    q2 = urllib.parse.urlencode({
-        "symbol": f"{code}.{mkt.upper()}", "start": start, "end": end,
-        "limit": 10000, "token": toks.get("mkt", ""),
-    })
-    secondary = {}
     try:
-        with urllib.request.urlopen(cfg["data"]["mkt_url"] + "?" + q2, timeout=timeout) as resp:
-            j = json.loads(resp.read().decode("utf-8"))
-        secondary = _norm_rows(j.get("rows") or [], start, end)
+        secondary = _norm_rows(_http_json(u2, timeout).get("rows") or [], start, end)
     except Exception:
-        pass
+        secondary = {}
     if secondary:
         merged = dict(secondary)
-        merged.update(primary)       # 同日 d093 优先；缺尾由 mkt 补齐
-        src = "d093+mkt" if primary else "mkt"
-        return merged, src
-    if primary:
-        return primary, "d093"
-    return {}, "none"
+        merged.update(primary)
+        return merged, ("d093+mkt" if primary else "mkt")
+    return (primary, "d093") if primary else ({}, "none")
 
+
+def fetch_remote(sym, start, end, cfg=None, timeout=20):
+    """统一三源缓存的远端入口；分歧由 refresh_source_audit 留痕。"""
+    bars, summary, _ = fetch_remote_pair(sym, start, end, cfg=cfg, timeout=timeout)
+    return bars, summary["selected"]
+
+
+def fetch_daily_source(sym, start, end, source, cfg=None, timeout=12):
+    """抓单一来源，保留 last_update_at/eod_batch_at 等来源元数据。"""
+    cfg = cfg or C.load_config()
+    u1, u2 = _source_urls(sym, start, end, cfg)
+    url = u1 if source == "d093" else u2
+    j = _http_json(url, timeout)
+    rows = j.get("data") if source == "d093" else j.get("rows")
+    return _norm_rows(rows or [], start, end), {
+        "last_update_at": j.get("last_update_at"), "n": j.get("n"),
+        "fetched_at": C.now_bj().isoformat(),
+    }
+
+
+def mkt_ready_probe(cfg=None, timeout=3):
+    """mkt v0.29 /ready 轻量正门；绝不把 stats 非陈旧等同于 universe 覆盖。"""
+    cfg = cfg or C.load_config()
+    base = cfg["data"]["mkt_url"].rsplit("/kline/daily", 1)[0]
+    q = urllib.parse.urlencode({"token": C.load_tokens().get("mkt", "")})
+    try:
+        j = _http_json(base + "/ready?" + q, timeout)
+        return dict(j, ok=bool(j.get("ready") and not j.get("stale")), error=None)
+    except Exception as exc:
+        return {"ready": False, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:180]}
+
+
+def sina_daily_from_minutes(sym, date):
+    """由新浪当日分钟缓存构造日线；必须有 15:00 末根才视为 EOD 参考。"""
+    path = os.path.join(C.BASE, "cache", "minute", date, f"{sym.lower()}.json")
+    doc = C.read_json(path, {}) or {}
+    rows = [r for r in (doc.get("bars") or []) if str(r.get("ts", "")).startswith(date)]
+    rows.sort(key=lambda r: str(r.get("ts", "")))
+    if not rows or str(rows[-1].get("ts", ""))[11:19] != "15:00:00":
+        return None
+    try:
+        out = _norm_rows(rows, date, date).get(date)
+        if not out:
+            return None
+        correction = doc.get("close_correction") or {}
+        official_volume = correction.get("official_volume")
+        out.update({
+            "open": float(rows[0]["open"]), "close": float(rows[-1]["close"]),
+            "high": max(float(r["high"]) for r in rows),
+            "low": min(float(r["low"]) for r in rows),
+            "volume": (float(official_volume) if official_volume is not None
+                         else sum(float(r.get("volume") or 0) for r in rows)),
+            "minute_bars": len(rows), "minute_last_ts": rows[-1]["ts"],
+        })
+        return _with_src(out, "sina")
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def _readiness_cfg(cfg):
+    return (cfg or C.load_config()).get("data", {}).get("readiness", {}) or {}
+
+
+def _diff(a, b):
+    a, b = float(a or 0), float(b or 0)
+    return abs(a - b), (abs(a - b) / abs(b) if b else (0.0 if a == 0 else None))
+
+
+def reconcile_three_sources(date, symbols, observations, cfg=None):
+    """纯函数三源对账。observations[sym][src][date] = 未复权日线。
+
+    价格与成交量分歧都逐项留痕；只有 primary_source 对新浪超阈会阻塞该源，
+    其它源间分歧照样可见，不会在选择高优先级源时被静默吞掉。
+    """
+    rc = _readiness_cfg(cfg)
+    price_rel = float(rc.get("price_rel_tolerance", 0.005))
+    price_floor = float(rc.get("price_abs_floor", 0.02))
+    volume_rel = float(rc.get("volume_rel_tolerance", 0.10))
+    symbols = sorted(set(symbols))
+    n = len(symbols)
+    coverage = {src: 0 for src in ("mkt", "d093", "sina")}
+    missing = {src: [] for src in coverage}
+    divergences = []
+    source_stats = {src: {"compared": 0, "failed": 0, "max_price_rel_diff": 0.0,
+                          "max_volume_rel_diff": 0.0} for src in ("mkt", "d093")}
+    pair_counts = {}
+    for sym in symbols:
+        obs = observations.get(sym) or {}
+        bars = {src: ((obs.get(src) or {}).get(date)) for src in coverage}
+        for src, bar in bars.items():
+            if bar:
+                coverage[src] += 1
+            else:
+                missing[src].append(sym)
+        for left, right in (("mkt", "sina"), ("d093", "sina"), ("mkt", "d093")):
+            a, b = bars.get(left), bars.get(right)
+            if not a or not b:
+                continue
+            pair = f"{left}:{right}"
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+            failed_fields = []
+            for field in ("close", "volume"):
+                av, bv = a.get(field), b.get(field)
+                if av is None or bv is None:
+                    continue
+                absolute, relative = _diff(av, bv)
+                threshold = ((max(price_floor, price_rel * abs(float(bv)))
+                              if field == "close" else volume_rel * abs(float(bv))))
+                # 低价股允许 2 分钱；量判据用相对差，零成交量只在两者都零时通过。
+                failed = (relative is None or absolute > threshold + 1e-12)
+                if right == "sina" and left in source_stats:
+                    stat = source_stats[left]
+                    if field == "close" and relative is not None:
+                        stat["max_price_rel_diff"] = max(stat["max_price_rel_diff"], relative)
+                    if field == "volume" and relative is not None:
+                        stat["max_volume_rel_diff"] = max(stat["max_volume_rel_diff"], relative)
+                    if failed:
+                        failed_fields.append(field)
+                if failed:
+                    divergences.append({
+                        "symbol": sym, "pair": pair, "field": field,
+                        left: av, right: bv, "abs_diff": absolute, "rel_diff": relative,
+                        "abs_tolerance": threshold,
+                    })
+            if right == "sina" and left in source_stats:
+                source_stats[left]["compared"] += 1
+                if failed_fields:
+                    source_stats[left]["failed"] += 1
+    max_div_ratio = float(rc.get("divergence_ratio_max", 0.02))
+    ref_min = float(rc.get("sina_reference_min", 0.90))
+    ref_coverage = coverage["sina"] / n if n else 0.0
+    for src, stat in source_stats.items():
+        compared = stat["compared"]
+        stat["coverage"] = coverage[src] / n if n else 0.0
+        stat["pass_ratio"] = ((compared - stat["failed"]) / compared) if compared else 0.0
+        stat["ok"] = bool(compared and ref_coverage >= ref_min
+                          and stat["failed"] / compared < max_div_ratio)
+    return {
+        "date": date, "symbols": n, "reference": "sina_15:00",
+        "reference_coverage": ref_coverage, "reference_min": ref_min,
+        "coverage": {k: (v / n if n else 0.0) for k, v in coverage.items()},
+        "covered": coverage, "missing": missing, "pair_compared": pair_counts,
+        "source_reconciliation": source_stats,
+        "thresholds": {"price_rel": price_rel, "price_abs_floor": price_floor,
+                       "volume_rel": volume_rel, "divergence_ratio_max": max_div_ratio},
+        "divergence_count": len(divergences), "divergences": divergences,
+    }
+
+
+def _health_path(date=None):
+    if date:
+        return os.path.join(C.BASE, "state", "sources_health", f"{date}.json")
+    return os.path.join(C.BASE, "state", "sources_health.json")
+
+
+_HEALTH_LOCK = threading.Lock()
+
+
+def write_sources_health(report):
+    report = dict(report, updated_at=C.now_bj().isoformat())
+    with _HEALTH_LOCK:
+        # 每日档案永远保留；latest 只能向前推进，旧日后台审计不得盖掉新日。
+        if report.get("date"):
+            C.atomic_write_json(_health_path(report["date"]), report)
+        latest = C.read_json(_health_path(), {}) or {}
+        if not latest.get("date") or str(report.get("date") or "") >= str(latest.get("date")):
+            C.atomic_write_json(_health_path(), report)
+    return report
+
+
+def _selected_sources(merged):
+    return {s: {d: b.get("src") for d, b in bars.items()} for s, bars in merged.items()}
+
+
+def _base_health(asof, symbols, observations, cfg, probe=None):
+    recon = reconcile_three_sources(asof, symbols, observations, cfg)
+    min_cov = float(_readiness_cfg(cfg).get("coverage_min", 0.98))
+    now_iso = C.now_bj().isoformat()
+    out = {}
+    for src in ("mkt", "d093", "sina"):
+        stat = recon["source_reconciliation"].get(src)
+        out[src] = {
+            "source": src, "date": asof if recon["covered"][src] else None,
+            "eod_batch_at": ((probe or {}).get("daily_eod_batch_at") if src == "mkt" else None),
+            "coverage": recon["coverage"][src], "covered": recon["covered"][src],
+            "universe": len(symbols),
+            "ok": (recon["coverage"][src] >= min_cov if src == "sina"
+                   else bool(stat and stat["ok"] and recon["coverage"][src] >= min_cov)),
+            "last_check": now_iso, "reconciliation": stat,
+            "missing": recon["missing"][src],
+        }
+    return recon, out
+
+
+def _migrate_legacy_sources(sym, bars, end, cfg):
+    """旧缓存无 src：当日 amount 非空按 mkt，旧日默认 d093；显式 sina 保留。"""
+    flog = _fetch_log().get(sym, {})
+    if str(flog.get("src") or "") == "sina":
+        default = "sina"
+    else:
+        default = None
+    changed = False
+    for day, bar in bars.items():
+        if bar.get("src") in ("mkt", "d093", "sina"):
+            bar["sources"] = {"price": bar["src"], "volume": bar["src"]}
+            continue
+        src = default or ("mkt" if day == end else "d093")
+        bar.update(_with_src(bar, src))
+        changed = True
+    if changed:
+        save_local_bars(sym, bars)
+    return bars
+
+
+def assess_ready_source(source, asof, cfg=None, probe=None):
+    """候选源全量核验：mkt 快路 + d093 独立路，均以新浪为参考。
+
+    mkt 探针批次未变时可复用同源缓存；批次变化或首次检查必须全量重抓，
+    防止「/ready 新鲜、universe 却是旧尾」假阳性。d093 不拿缓存虚增覆盖。
+    """
+    cfg = cfg or C.load_config()
+    symbols = all_universe_symbols(asof, cfg)
+    start = (datetime.strptime(asof, "%Y-%m-%d") - timedelta(days=12)).strftime("%Y-%m-%d")
+    syms = sorted(set(symbols) | {cfg["universe"]["index_symbol"]})
+    old = C.read_json(_health_path(), {}) or {}
+    same_batch = bool(source == "mkt" and probe and old.get("ready_asof") == asof
+                      and (old.get("mkt_probe") or {}).get("daily_eod_batch_at")
+                      == probe.get("daily_eod_batch_at"))
+    raw_by_sym, merged, todo = {}, {}, []
+    for sym in syms:
+        local = dict(load_local_bars(sym))
+        local = _migrate_legacy_sources(sym, local, asof, cfg)
+        merged[sym] = local
+        if source == "d093" or not same_batch or asof not in local:
+            todo.append(sym)
+    def _one(sym):
+        return sym, fetch_remote_pair(sym, start, asof, cfg,
+                                      timeout=float(cfg["data"].get("fetch_timeout_s", 6)),
+                                      include_d093=(source == "d093"))
+    if todo:
+        with ThreadPoolExecutor(max_workers=int(cfg["data"].get("fetch_workers", 24))) as ex:
+            for sym, (bars, summary, raw) in ex.map(_one, todo):
+                raw_by_sym[sym] = raw
+                merged[sym].update(bars)
+                _LAST_FETCH[sym] = {"end": asof, "raw": raw, "summary": summary}
+        for sym in todo:
+            if merged[sym] != load_local_bars(sym):
+                save_local_bars(sym, merged[sym])
+    observations = {}
+    for sym in symbols:
+        raw = raw_by_sym.get(sym) or {}
+        local_today = merged.get(sym, {}).get(asof)
+        # 同批次复用只认 mkt 显式来源；不同批次已全量重抓，旧缓存不得顶缺。
+        mkt_today = ({asof: local_today} if same_batch and local_today
+                     and local_today.get("src") == "mkt" else raw.get("mkt") or {})
+        d093_today = raw.get("d093") or {}
+        sina = sina_daily_from_minutes(sym, asof)
+        observations[sym] = {"mkt": mkt_today, "d093": d093_today,
+                             "sina": {asof: sina} if sina else {}}
+    recon, src_health = _base_health(asof, symbols, observations, cfg, probe)
+    min_cov = float(_readiness_cfg(cfg).get("coverage_min", 0.98))
+    idx = cfg["universe"]["index_symbol"]
+    cov = recon["coverage"].get(source, 0.0)
+    stat = recon["source_reconciliation"].get(source, {})
+    idx_ok = asof in ((observations.get(idx) or {}).get(source) or {})
+    ready = bool(cov >= min_cov and idx_ok and stat.get("ok"))
+    reasons = []
+    if cov < min_cov:
+        reasons.append(f"{source}_coverage={cov:.4f}<{min_cov:.4f}")
+    if not idx_ok:
+        reasons.append(f"{source}_missing_index={idx}")
+    if not stat.get("ok"):
+        reasons.append(f"{source}_sina_reconciliation_failed")
+    report = {"version": 1, "date": asof, "ready": ready,
+              "ready_source": source if ready else None, "ready_asof": asof if ready else None,
+              "ready_reasons": reasons, "sources": src_health, "reconciliation": recon,
+              "mkt_probe": {k: v for k, v in (probe or {}).items() if k != "token"},
+              "selected_sources": _selected_sources(merged),
+              "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
+              "audit_pending": [] if source == "d093" else ["d093"],
+              "note": "候选源全量覆盖+新浪对账；d093 后台补审。历史账本/成交/净值不因晚到对账重写。"}
+    write_sources_health(report)
+    info = {"dates": sorted(merged.get(idx) or {}), "bars": merged.get(idx) or {},
+            "source": source if ready else "not_ready", "readiness": report}
+    return ready, info
+
+def refresh_source_audit(asof, cfg=None):
+    """结算后的完整三源审计：独立并行抓 mkt/d093，不改已结算账本。"""
+    cfg = cfg or C.load_config()
+    symbols = all_universe_symbols(asof, cfg)
+    start = (datetime.strptime(asof, "%Y-%m-%d") - timedelta(days=12)).strftime("%Y-%m-%d")
+    observations = {}
+    summaries = {}
+    def _one(sym):
+        try:
+            bars, summary, raw = fetch_remote_pair(
+                sym, start, asof, cfg, timeout=float(cfg["data"].get("fetch_timeout_s", 6)))
+            return sym, raw, summary
+        except Exception as exc:
+            return sym, {"mkt": {}, "d093": {}}, {"error": str(exc)[:180]}
+    with ThreadPoolExecutor(max_workers=int(cfg["data"].get("fetch_workers", 24))) as ex:
+        for sym, raw, summary in ex.map(_one, symbols):
+            sina = sina_daily_from_minutes(sym, asof)
+            raw["sina"] = {asof: sina} if sina else {}
+            observations[sym] = raw
+            summaries[sym] = summary
+    recon, src_health = _base_health(asof, symbols, observations, cfg)
+    source_errors = {src: sorted({(summaries.get(s) or {}).get("errors", {}).get(src)
+                                 for s in symbols
+                                 if (summaries.get(s) or {}).get("errors", {}).get(src)})
+                     for src in ("mkt", "d093")}
+    for src, errors in source_errors.items():
+        src_health[src]["errors"] = errors[:8]
+        src_health[src]["error_symbols"] = sum(1 for s in symbols
+                                               if (summaries.get(s) or {}).get("errors", {}).get(src))
+    old = C.read_json(_health_path(), {}) or {}
+    # 保留实际放行凭据，后台审计失败不会 retroactively 改写成未就绪。
+    ready = old.get("ready_asof") == asof
+    report = {"version": 1, "date": asof, "ready": ready,
+              "ready_source": old.get("ready_source") if ready else None,
+              "ready_asof": asof if ready else None,
+              "ready_reasons": old.get("ready_reasons") or [],
+              "sources": src_health, "reconciliation": recon,
+              "mkt_probe": old.get("mkt_probe") or {},
+              "selected_sources": old.get("selected_sources") or {},
+              "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
+              "audit_pending": [], "audit_completed_at": C.now_bj().isoformat(),
+              "note": "三源分歧逐项记录；不静默覆盖、不回写历史账本。"}
+    write_sources_health(report)
+    return report
 
 def _fetch_log():
     return C.read_json(os.path.join(C.BASE, "state", "bars_fetch_log.json"), {}) or {}
@@ -194,7 +573,17 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
         (time.time() - float(flog.get(sym, {}).get("ts", 0))) < 12 * 3600
     if req_start and allow_net and not (already_logged and not force):
         if force or (sym, end) not in _FETCHED_TAIL:
-            new_bars, src = fetch_remote(sym, req_start, end, cfg)
+            new_bars, summary, raw = fetch_remote_pair(
+                sym, req_start, end, cfg, timeout=float(cfg["data"].get("fetch_timeout_s", 6)),
+                include_d093=bool(cfg["data"].get("parallel_history_refresh", True)))
+            src = summary["selected"]
+            # 两日线源都缺的日期才用新浪分钟聚合补缺；分歧绝不静默换值。
+            for day in sorted(set(raw.get("mkt", {})) | set(raw.get("d093", {})) | {end}):
+                if req_start <= day <= end and day not in new_bars:
+                    sb = sina_daily_from_minutes(sym, day)
+                    if sb:
+                        new_bars[day] = sb
+            _LAST_FETCH[sym] = {"end": end, "raw": raw, "summary": summary}
             _FETCHED_TAIL.add((sym, end))
             flog[sym] = {"end": end, "ts": time.time(), "src": src}
             if new_bars:
@@ -206,6 +595,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                     if i > 0:
                         local[k]["prev_close"] = local[keys[i - 1]]["close"]
                 save_local_bars(sym, local)
+    _LAST_FETCH.setdefault(sym, {"end": end, "raw": {}, "summary": {"selected": "local"}})
     return sym, local
 
 
@@ -233,30 +623,64 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True)
     return out
 
 
-def latest_index_info(cfg=None):
-    """直接查远端沪深300最近 25 天日线（不依赖本地缓存新鲜度），返回 {dates, bars, source}。"""
+def latest_index_info(cfg=None, quick_probe=None):
+    """mkt/d093 并行读取指数近期日线，历史 d093、最新 mkt 优先。"""
     cfg = cfg or C.load_config()
     today = C.today_bj()
     start = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=40)).strftime("%Y-%m-%d")
-    bars, src = fetch_remote("sh000300", start, today, cfg, timeout=12)
+    bars, summary, raw = fetch_remote_pair("sh000300", start, today, cfg, timeout=6, include_d093=False)
     if not bars:
         loc = load_local_bars("sh000300")
         keys = sorted(k for k in loc if k <= today)
         bars = {k: loc[k] for k in keys[-30:]}
-        src = "local_cache"
-    return {"dates": sorted(bars.keys()), "bars": bars, "source": src}
+        summary = {"selected": "local_cache", "errors": {}}
+    return {"dates": sorted(bars), "bars": bars, "source": summary.get("selected"),
+            "raw": raw, "source_errors": summary.get("errors") or {},
+            "mkt_probe": quick_probe}
 
 
-def complete_asof(cfg=None):
-    """最近已收盘完整交易日：d < 今日，或 d == 今日且北京时间 >= eod_ready_hms。"""
+def _cached_asof_readiness(asof):
+    doc = C.read_json(_health_path(), {}) or {}
+    return doc if doc.get("ready") and doc.get("ready_asof") == asof else None
+
+
+def complete_asof(cfg=None, now=None, readiness=True):
+    """返回最近可结算交易日；候选 asof 必须过覆盖率与三源对账。"""
     cfg = cfg or C.load_config()
-    info = latest_index_info(cfg)
-    today = C.today_bj()
-    hms = C.now_bj().strftime("%H:%M:%S")
-    ready = cfg["schedule"].get("eod_ready_hms", "15:30:00")
-    comp = [d for d in info["dates"] if d < today or (d == today and hms >= ready)]
-    return (max(comp) if comp else None), info
-
+    now = now or C.now_bj()
+    today = now.strftime("%Y-%m-%d")
+    hms = now.strftime("%H:%M:%S")
+    ready_hms = cfg["schedule"].get("eod_ready_hms", "15:30:00")
+    rc = _readiness_cfg(cfg)
+    today_window = hms >= ready_hms
+    backoff = max(60, int(rc.get("retry_seconds", 300)))
+    last = C.read_json(_health_path(), {}) or {}
+    if today_window and last.get("date") == today and not last.get("ready"):
+        try:
+            last_check = datetime.fromisoformat(str(last.get("updated_at")))
+            if (C.now_bj() - last_check).total_seconds() < backoff:
+                info = latest_index_info(cfg)
+                comp = [d for d in info["dates"] if d < today]
+                return (max(comp) if comp else None), info
+        except (TypeError, ValueError):
+            pass
+    probe = mkt_ready_probe(cfg) if readiness and today_window else None
+    info = latest_index_info(cfg, quick_probe=probe)
+    candidates = [d for d in info["dates"]
+                  if d < today or (d == today and today_window)]
+    if not candidates:
+        return None, info
+    latest = max(candidates)
+    if readiness:
+        cached = _cached_asof_readiness(latest)
+        if cached:
+            return latest, {"dates": info["dates"], "bars": info["bars"],
+                            "source": cached.get("ready_source"), "readiness": cached}
+        for source in ("mkt", "d093"):
+            ok, full = assess_ready_source(source, latest, cfg, probe=probe)
+            if ok:
+                return latest, full
+    return latest, info
 
 def universe_asof(asof, cfg=None):
     """点时成分宇宙：cache/membership.json 中 ≤ asof 最近一期快照；缺失回退公开市值接口。"""

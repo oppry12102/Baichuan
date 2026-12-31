@@ -52,14 +52,19 @@ DEFAULTS = {
     "data": {"arena_data_url": "http://127.0.0.1:9560",
              "d093_url": "http://43.163.222.19:8600/api/v1/kline",
              "mkt_url": "http://49.232.26.253:8604/kline/daily",
-             "history_start": "2017-01-01", "fetch_workers": 24},
+             "history_start": "2017-01-01", "fetch_workers": 24, "fetch_timeout_s": 6,
+             "parallel_history_refresh": True, "readiness": {"coverage_min": 0.98, "sina_reference_min": 0.90,
+                           "price_rel_tolerance": 0.005, "price_abs_floor": 0.02,
+                           "volume_rel_tolerance": 0.10, "divergence_ratio_max": 0.02,
+                           "retry_seconds": 300}},
     "schedule": {"poll_seconds": 45, "eod_ready_hms": "15:30:00", "peer_report": True,
                  "peer_report_max_chars": 6500},
     "web": {"bind": "0.0.0.0", "port": 8625},
     "control": {"bind": "127.0.0.1", "port": 9535},
     "execution": {"mode": "daily_replay", "bar_minutes": 5, "poll_seconds": 20,
                   "fetch_workers": 4, "fetch_timeout_s": 10, "fetch_retries": 2,
-                  "source": "sina"},
+                  "source": "sina", "mkt_minute_fallback": True,
+                  "close_confirm_hms": "15:05:00"},
 }
 
 
