@@ -380,9 +380,14 @@ def check():
             if stale_diag:
                 lvl = WARN
                 detail += " stale_transient_diagnostics=" + ",".join(stale_diag)
-        # a1de mail#2818 H6/H7：当日 idle 的「本 tick 真执行异常 / 本 tick 抓取失败」
-        # 不得因 phase=idle 与 error 顶层为空就假绿。waiting（无指数分钟）按等待语义另列。
-        if same_day_idle:
+        # a1de mail#2818 H6/H7 + mail#2872 H8/H8b：当日 idle/waiting 的
+        # 「本 tick 真执行异常 / 本 tick 个股抓取失败」都不得因 phase 非 error、
+        # 顶层 error 为空就假绿。core 新 waiting 会清 errors 并写当前 index_gate fetch；
+        # 这里仍消费旧版本/异常路径留下的 waiting 错误作防御。waiting 的正常
+        # note/index_error 不 WARN，个股抓取失败才 WARN。
+        same_day_active = (mode == "intraday" and ist_current
+                           and str(ist.get("phase")) in {"idle", "waiting"})
+        if same_day_active:
             ist_errs = ist.get("errors") or []
             fetch_failed = int(fm.get("failed") or 0)
             fetch_errs = fm.get("errors") or {}

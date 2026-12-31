@@ -1501,18 +1501,37 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 scale=ex["bar_minutes"], timeout=ex["fetch_timeout_s"],
                 retries=ex["fetch_retries"], source=ex["source"])
             if not idx_bars:
+                # H8（a1de mail#2872）：waiting 本 tick 只做了指数闸探测，未跑个股抓取
+                # 或任何账本引擎。fetch 必须描述这次真实探测，不能保留上一 tick 的
+                # observed_at / failed / errors 冒充当前观测；指数暂无分钟由独立的
+                # note/index_error 表达，不伪装成一次个股抓取失败（clean waiting=OK）。
+                gate_fetch = {"fetched": 0, "failed": 0, "sources": {}, "errors": {},
+                              "mode": "index_gate",
+                              "index_symbol": cfg["universe"].get("index_symbol", "sh000300"),
+                              "index_source": idx_src,
+                              "index_error": (idx_err or "")[:160],
+                              "observed_at": now.isoformat(), "fetch_at": now.isoformat()}
                 res = {"date": date, "skipped": "no_index_minutes",
                        "index_error": (idx_err or "")[:160], "engines": {},
-                       "bars_fed": 0, "fills": 0, "errors": [],
-                       "fetch": {"fetched": 0, "failed": 0, "sources": {}, "errors": {}},
+                       "bars_fed": 0, "fills": 0, "errors": [], "fetch": gate_fetch,
                        "skipped_done": [], "total_fills_today": None}
                 if write_status:
-                    # waiting 也是当前 tick 的完整瞬态诊断：清掉上一次执行异常；
-                    # 后续成功 tick 会反向清掉这里的 note/index_error（mail#2780 H4/H5）。
+                    # 与主路径一致，瞬态 errors 只描述本 tick；waiting 未跑引擎所以显式
+                    # 清空。历史收盘确认仅以 prev_* 留档，不与当前指数闸观测混成一份。
+                    prev = C.read_json(INTRADAY_STATUS_P, {}) or {}
+                    fetch_now = dict(gate_fetch)
+                    if prev.get("date") == date:
+                        prev_fetch = prev.get("fetch") or {}
+                        for key in ("close_confirmation", "close_confirmation_summary"):
+                            if key in prev_fetch:
+                                fetch_now["prev_" + key] = prev_fetch[key]
+                            elif "prev_" + key in prev_fetch:
+                                fetch_now["prev_" + key] = prev_fetch["prev_" + key]
                     write_intraday_status(date=date, phase="waiting", error=None,
                                           note="index minutes not available yet",
                                           index_error=(idx_err or "")[:160],
-                                          empty_tick=True, fetch_skipped="no_index_minutes")
+                                          empty_tick=True, fetch_skipped="no_index_minutes",
+                                          errors=[], fetch=fetch_now)
                 return res
             mmap, fmeta = MIN.load_minutes(
                 sorted(need_syms), date, scale=ex["bar_minutes"], allow_net=allow_net,

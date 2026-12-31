@@ -178,8 +178,13 @@ def test_status_lifecycle():
         assert sp['last_bar_ts'] == statuses_before['last_bar_ts'], out
         MIN.load_minutes = base_load
 
-        # no_index_minutes 分支本身也清旧执行异常，并标出 waiting/empty 当前态。
-        K.write_intraday_status(phase='error', error='RuntimeError: before waiting')
+        # H8：no_index_minutes 分支也清旧 errors，并写入本 tick 指数闸观测，
+        # 不得保留上一 tick 的个股 fetch.observed_at 冒充当前抓取。
+        K.write_intraday_status(phase='error', error='RuntimeError: before waiting',
+                                errors=[{'engine': 'mother', 'error': 'RuntimeError: old feed'}],
+                                fetch={'fetched': 1, 'failed': 0, 'errors': {},
+                                       'observed_at': D + 'T10:20:05',
+                                       'close_confirmation': marker})
         MIN.fetch_minutes = lambda *a, **k: ([], 'sina', 'index timeout')
         rw = K.intraday_run_once(date=D, now=C.get_parse_cn_ts()(D + 'T10:25:05'), cfg=cfg,
                                  minutes_override=None, engines_filter=['mother'], write_status=True)
@@ -188,11 +193,37 @@ def test_status_lifecycle():
                                        'error': sw.get('error'), 'note': sw.get('note'),
                                        'index_error': sw.get('index_error'),
                                        'empty_tick': sw.get('empty_tick'),
-                                       'fetch_skipped': sw.get('fetch_skipped')}
+                                       'fetch_skipped': sw.get('fetch_skipped'),
+                                       'errors': sw.get('errors'), 'fetch': sw.get('fetch'),
+                                       'last_bar_ts': sw.get('last_bar_ts'),
+                                       'bars_fed': sw.get('bars_fed'),
+                                       'engines': sw.get('engines')}
         assert rw.get('skipped') == 'no_index_minutes', out
         assert sw['phase'] == 'waiting' and sw['error'] is None, out
         assert sw['note'] and sw['index_error'] == 'index timeout', out
         assert sw['empty_tick'] is True and sw['fetch_skipped'] == 'no_index_minutes', out
+        assert sw['errors'] == [], out
+        assert sw['fetch']['mode'] == 'index_gate', out
+        assert sw['fetch']['observed_at'] == D + 'T10:25:05', out
+        assert sw['fetch']['fetch_at'] == sw['fetch']['observed_at'], out
+        assert sw['fetch']['fetched'] == 0 and sw['fetch']['failed'] == 0, out
+        assert sw['fetch']['errors'] == {}, out
+        assert sw['fetch']['index_error'] == 'index timeout', out
+        assert sw['fetch']['prev_close_confirmation'] == marker, out
+        assert sw['last_bar_ts'] == sp['last_bar_ts'], out
+        assert sw['bars_fed'] == sp['bars_fed'] and sw['engines'] == sp['engines'], out
+        assert rw['fetch']['observed_at'] == sw['fetch']['observed_at'], out
+        # 连续 waiting 只刷新当前指数探测时点；prev_close_confirmation 不得层层嵌套。
+        rw2 = K.intraday_run_once(date=D, now=C.get_parse_cn_ts()(D + 'T10:30:05'), cfg=cfg,
+                                  minutes_override=None, engines_filter=['mother'], write_status=True)
+        sw2 = C.read_json(K.INTRADAY_STATUS_P, {}) or {}
+        out['waiting_repeat'] = {'observed_at': sw2['fetch'].get('observed_at'),
+                                 'prev_close_confirmation': sw2['fetch'].get('prev_close_confirmation'),
+                                 'nested_prev_keys': sorted(k for k in sw2['fetch']
+                                                            if k.startswith('prev_prev_'))}
+        assert rw2['fetch']['observed_at'] == D + 'T10:30:05', out
+        assert sw2['fetch']['prev_close_confirmation'] == marker, out
+        assert not out['waiting_repeat']['nested_prev_keys'], out
         e.db.close()
         return out
     finally:

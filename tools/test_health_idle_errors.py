@@ -1,10 +1,13 @@
-"""health execution_mode 当日 idle 的当前 tick 执行/抓取错误不得假绿（a1de mail#2818 H6/H7）。
+"""health execution_mode 当日 idle/waiting 的当前 tick 执行/抓取错误不得假绿。
+
+a1de mail#2818 H6/H7 + mail#2872 H8/H8b。
 
 隔离 tempdir、stub HTTP、零生产读写。覆盖：
   H6 当日 idle 但 intraday_status.errors 非空（feed_bars/ref refresh 异常）→ WARN；
   H7 当日 idle 但 fetch.failed>0 / fetch.errors 非空 → WARN；
   H7b mkt_pool_error 只在 mkt_pool_candidates>0 且 failed>0 时作补充诊断，不单独 WARN；
-  正控制：clean idle=OK；旧 error 文本=WARN；waiting（无指数分钟）不因等待语义误 WARN；
+  H8 当日 waiting 但 errors 非空 / fetch.failed/errors 非空（旧 core 残留）→ WARN；
+  正控制：clean idle=OK；旧 error 文本=WARN；clean waiting（无指数分钟）不误 WARN；
   盘中窗口（intraday_status.date=今日、asof=上一交易日）同样生效。
 """
 
@@ -110,6 +113,17 @@ def test_health_idle_errors():
         'waiting_no_index': {'phase': 'waiting', 'note': 'index minutes not available yet',
                              'index_error': 'index timeout', 'empty_tick': True,
                              'fetch_skipped': 'no_index_minutes', 'errors': [], 'last_bar_ts': None},
+        'H8_waiting_exec_errors': {'phase': 'waiting', 'note': 'index minutes not available yet',
+                                   'index_error': 'index timeout', 'empty_tick': True,
+                                   'fetch_skipped': 'no_index_minutes',
+                                   'errors': [{'engine': 'mother', 'ts': D + 'T09:35:00',
+                                               'error': 'RuntimeError: feed failed'}]},
+        'H8b_waiting_fetch_failed': {'phase': 'waiting', 'note': 'index minutes not available yet',
+                                     'index_error': 'index timeout', 'empty_tick': True,
+                                     'fetch_skipped': 'no_index_minutes',
+                                     'fetch': {'fetched': 0, 'failed': 2,
+                                               'errors': {'sh600000': 'timeout'},
+                                               'observed_at': D + 'T09:40:05'}},
         'idle_no_last_bar': {'last_bar_ts': None},
     }
     out = run_statuses(cases)
@@ -122,6 +136,8 @@ def test_health_idle_errors():
     assert lv['pool_error_alone_noise'] == 'OK', out
     assert lv['pool_error_with_fail'] == 'WARN' and 'fetch_mkt_pool_error_context=1' in out['pool_error_with_fail']['detail'], out
     assert lv['waiting_no_index'] == 'OK', out
+    assert lv['H8_waiting_exec_errors'] == 'WARN' and 'current_tick_exec_errors=1' in out['H8_waiting_exec_errors']['detail'], out
+    assert lv['H8b_waiting_fetch_failed'] == 'WARN' and 'current_tick_fetch_failed=2' in out['H8b_waiting_fetch_failed']['detail'], out
     assert lv['idle_no_last_bar'] == 'WARN' and 'last_bar_ts_missing_same_day' in out['idle_no_last_bar']['detail'], out
 
     # 盘中窗口：asof 仍是上一交易日，intraday_status.date=今日 → H6/H7 同样必须 WARN。

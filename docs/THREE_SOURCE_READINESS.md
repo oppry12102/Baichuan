@@ -361,3 +361,29 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   原 16 个回归全 rc=0；compileall / git diff --check 过。
 - 01-04 验收 ⑰⑱ 保持不变：当日 `execution_mode.level` 必须结合 `errors/fetch_failed/fetch_errors`
   判；`fetch.observed_at/fetch_at` 才对应本次观测。
+
+## 15. waiting 分支旧执行错误/抓取快照不得残留或假绿（a1de mail#2872 H8/H8b）
+
+- 独立复现：修前 waiting 探针 5 个 residual 全 true。纯 health 的 waiting+errors、
+  waiting+fetch.failed 均 OK；真 core 两步（tick1 feed 异常 → tick2 指数无分钟）中 tick2
+  保留 tick1 errors 和 fetch.observed_at，health 判 OK。只在交易日盘中可达。
+- core（`intraday_run_once` 的 `no_index_minutes` 早退）：
+  - 显式写 `errors=[]`（本 tick 未跑任何账本引擎），清掉上一 tick 执行异常；
+  - `fetch` 改为本次指数闸探测：`mode=index_gate`，`index_symbol/index_source/index_error`、
+    `observed_at/fetch_at=本 tick now`，`fetched=failed=0/errors={}` 表示没有跑个股抓取；
+    指数暂无分钟由顶层 `note/index_error/fetch_skipped=no_index_minutes` 表达，正常 waiting
+    不因此 WARN；返回值与落盘 fetch 使用同一口径；
+  - 上一 tick 的 `close_confirmation(_summary)` 仅以 `prev_*` 留档，连续 waiting 不嵌套；
+    `last_bar_ts/bars_fed/engines` 等累计摘要保持，不伪装成新 bar。
+- health（`execution_mode`）：错误消费由仅 `same_day_idle` 扩为当日 `phase∈{idle,waiting}`，
+  `errors`、`fetch.failed/errors` 均 WARN；`stale_transient_diagnostics` 和
+  `last_bar_ts_missing_same_day` 仍仅 idle，waiting 的正常 `note/index_error` 不误报。
+  旧 core/异常路径留下的 waiting 错误也能防御性告警。
+- 回归：`test_status_lifecycle.py` 增 waiting errors 清理、当前观测时点、prev_* 不嵌套、
+  累计 bar 摘要保留断言；`test_health_idle_errors.py` 增 H8/H8b 及 clean waiting 正控制。
+  a1de `a22_health_waiting_residual_probe.py` 修后 5 residual 全 false；
+  `a22_health_idle_errors_probe.py --expect-fixed` 继续 rc=0。
+- 01-04 验收 ⑰ 扩展：waiting 同样看 `execution_mode.level` 与
+  `errors/fetch_failed/fetch_errors`；新 core waiting 应为 `errors=[]`、`fetch.mode=index_gate`、
+  `fetch.observed_at` 等于本 tick，而非沿用上一 tick。正常等待保持 OK；任何旧 waiting
+  `errors>0` 或个股 `fetch_failed/fetch_errors>0` 必须 WARN，先查 feed/data_plane 再判健康。
