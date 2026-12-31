@@ -275,3 +275,34 @@ done_date==date 走快路，`prime_confirmed_close_marks` 要求分钟缓存有 
 close_unconfirmed、重抓恢复后正常走 intraday 且失败戳清除；E+settle 官方补喂 676.58/11.58 +
 exec_path=intraday_partial_close）。原 13 个回归（含 test_intraday_execution A1–A21）全 exit 0。
 备份 `ops/backups/close-confirm-de-<UTC>/`。
+
+## 12. F/G/H 三条残留：loop int(list) TypeError / 隔夜 intraday_syms 泄漏 / 空 tick 冲 intraday_status（a1de mail#2718）
+
+- **F（最要紧，一行）**：`res["close_unconfirmed"]` 自 a6b24d0 起是 **标的清单 list**（sorted），
+  `src/server.py` `intraday_loop` 仍 `int(r.get("close_unconfirmed") or 0)` → 15:05 若有任一未确认
+  → `TypeError` 被外层 except 吞 → ① `write_intraday_status(phase="error")` 过夜（settle 不写
+  intraday_status）→ health `execution_mode` WARN、看板 error；② `close_retry` 节流设不上 → 每
+  poll 20s 全量重抓 ~198 只；③ `done_slot` 设不上 → 15:05→15:30 一直转。
+  修：`server.py` 按 list 取 `len(...)`（兼容 int 计数）；`core.intraday_run_once` 另给
+  `res["close_unconfirmed_n"]` 计数，消费方别 `int()`。
+- **G（与 E 判据耦合，一行）**：`core._intraday_ledger_symbols` 的 `prog["intraday_syms"]` 兜底不判
+  `prog.intraday_date == date` → 新交易日首 tick 的 `need_syms` 含上一日独有标的（12-31 mother
+  intraday_syms=191 vs 188 持仓 + 3 只目标外 sh688256/sh688801/sh688808）；E 判据（syms 全集）
+  下这些**陈旧**标的任一 15:05 失败 → 整个账本 15:00 批整日推迟 → settle 无正当理由走
+  `intraday_partial_close`（exec_path 错标）。
+  修：`_intraday_ledger_symbols(e, prog, date=None)`：`date` 给了就只在 `prog.intraday_date == date`
+  时兜底；两参旧调用只在「现行目标为空（目标未重放）」时才兜底。
+- **H（D 同族，可读性）**：同日空 tick（本 tick 无 bar 喂入：全账本 skipped_done / 供应端暂无新 bar /
+  15:00 批推迟）不再覆盖上一 tick 的摘要：`last_bar_ts` 取「当日 prog intraday_last_ts ∪ 本 tick
+  engines ∪ 上一 tick 值」最大值；`bars_fed/engines/fills_tick` 保留上一 tick；`fetch` 只在
+  本 tick 有 `close_confirmation/close_confirmation_summary/fetch.fetched>0` 时覆盖；
+  `empty_tick=true`、`fetch_skipped` 留痕。跨日或不空 tick 行为不变。
+- 探针复核（a1de 三探针 copy 到 workspace/tmp 改路径跑）：loop as_is 1 未确认 → 25 次调用 / 0 error
+  / 每分钟一次；0 未确认 → 1 次 / 0 error；stale intraday_syms D2 → [sh600000]（same-day 仍兜底）；
+  empty tick → last_bar_ts 仍 `T15:00:00`、bars_fed=1、engines=1、fetch.close_confirmation 保留、
+  close_confirmation 文件 n_confirmed=1 不动。
+- 回归：新 `tools/test_close_confirm_fgh.py`（F 节流+0 error；G 次日不泄漏 + 同日保兜底；H 空 tick 保摘要）；
+  原 14 个回归含 test_intraday_execution A1–A21 全 exit 0。备份 `ops/backups/close-confirm-fgh-<UTC>/`。
+- **01-04 验收增补（a1de ⑪⑫⑬）**：⑪ 15:05 后 `intraday_status.phase` 不得为 `error`，
+  `updated_at/last_bar_ts` 不因空 tick 变 null；⑫ 若当日 `close_unconfirmed` 非空过 →
+  `intraday_run_once` 调用数 ≈25（60s 节流）不是 75；⑬ `intraday_syms` 与当日 targets∪positions 对表无多余。

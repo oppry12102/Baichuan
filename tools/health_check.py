@@ -361,6 +361,10 @@ def check():
         lvl = OK
         if mode == "intraday" and str(ist.get("phase")) == "error":
             lvl = WARN
+        # a1de mail#2718 H：当日 intraday_status 的 last_bar_ts 被空 tick 冲成 None → WARN
+        if (mode == "intraday" and ist.get("date") == asof and not ist.get("last_bar_ts")):
+            lvl = WARN
+            detail += " last_bar_ts_missing_same_day"
         add("execution_mode", lvl, detail)
     except Exception as e:
         add("execution_mode", WARN, f"{type(e).__name__}: {e}")

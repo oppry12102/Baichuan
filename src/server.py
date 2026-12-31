@@ -187,7 +187,11 @@ def intraday_loop():
                     n_eng = len(r.get("engines") or {})
                     all_done = (not r.get("skipped") and n_eng > 0
                                 and len(r.get("skipped_done") or []) >= n_eng and not errs)
-                    cu = int(r.get("close_unconfirmed") or 0)
+                    # a1de mail#2718 F：core.intraday_run_once 的 res["close_unconfirmed"] 是
+                    # 标的清单 list（sorted），不是计数；int(list) 会 TypeError 被外层 except 吞 →
+                    # phase 停 error 过夜 / close_retry 节流设不上（每 20s 全量重抓）/ done_slot 设不上。
+                    cu_val = r.get("close_unconfirmed") or []
+                    cu = len(cu_val) if isinstance(cu_val, (list, tuple, set)) else int(cu_val)
                     late = (slot[11:19] >= "15:00:00"
                             and now.strftime("%H:%M:%S") >= "15:05:00")
                     if late:

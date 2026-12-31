@@ -1303,8 +1303,8 @@ def _bar_slot_hms(cur_hms, minutes):
     return f"{bm // 60:02d}:{bm % 60:02d}:00"
 
 
-def _intraday_ledger_symbols(e, prog):
-    """该账本当日需要喂的标的：现行目标 ∪ 持仓 ∪ 未结挂单。"""
+def _intraday_ledger_symbols(e, prog, date=None):
+    """该账本当日需要喂的标的：现行目标 ∪ 持仓 ∪ 未结挂单（+ 当日 prog 兜底）。"""
     syms = set()
     cur = getattr(e, "current_target", None) or {}
     for t in cur.get("targets") or []:
@@ -1314,9 +1314,19 @@ def _intraday_ledger_symbols(e, prog):
     for o in (e.orders or {}).values():
         if o.get("state") in ("open", "pending"):
             syms.add(str(o.get("symbol")).lower())
-    # 若盘中重启后目标未重放（不应发生），用 prog 里记录的相关标的兜底
-    for s in prog.get("intraday_syms") or []:
-        syms.add(str(s).lower())
+    # 若盘中重启后目标未重放（不应发生），用 prog 里记录的相关标的兜底。
+    # a1de mail#2718 G：只认「当日」的 intraday_syms（prog.intraday_date == date）——
+    # 否则新交易日首 tick 会把上一日独有标的带进 need_syms：① 每 tick 多抓陈旧标的分钟；
+    # ② deferred 判据是账本 syms 全集 → 陈旧标的任一未确认就整日推迟 15:00 批 →
+    # settle 无正当理由走 intraday_partial_close（exec_path 错标）。
+    if date is None:
+        # 兼容旧的两参调用：只在「现行目标为空（目标未重放）」时才兜底
+        use_fb = not (cur.get("targets"))
+    else:
+        use_fb = (prog.get("intraday_date") == date)
+    if use_fb:
+        for s in prog.get("intraday_syms") or []:
+            syms.add(str(s).lower())
     return sorted(syms)
 
 
@@ -1465,7 +1475,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
             if prog.get("intraday_done_date") == date and not force_catchup:
                 engs[key] = (e, prog, [])
                 continue
-            syms = _intraday_ledger_symbols(e, prog)
+            syms = _intraday_ledger_symbols(e, prog, date=date)
             if symbols_override is not None:
                 syms = [s for s in syms if s in set(symbols_override)]
             engs[key] = (e, prog, syms)
@@ -1670,17 +1680,45 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
         res["close_unconfirmed"] = sorted(
             s for s in (need_syms if close_confirmed_syms is not None else set())
             if s not in (close_confirmed_syms or set()))
+        # a1de mail#2718 F：消费方（server.intraday_loop）要的是计数，单独给，别再 int(list)
+        res["close_unconfirmed_n"] = len(res["close_unconfirmed"])
         if write_status:
-            write_intraday_status(date=date, phase="idle",
-                                  last_bar_ts=max([v.get("last_ts") or "" for v in res["engines"].values()] or [""]) or None,
-                                  bars_fed=res["bars_fed"], fills_tick=res["fills"],
-                                  fills_today=res["total_fills_today"],
-                                  engines=len(res["engines"]), errors=res["errors"][:5],
-                                  fetch=fmeta,
-                                  ref_refreshed=int(res.get("ref_refreshed") or 0) or None,
-                                  close_confirmed=close_confirmed,
-                                  close_corrections=len(close_corrections),
-                                  close_unconfirmed=len(res["close_unconfirmed"]),
-                                  close_unconfirmed_syms=res["close_unconfirmed"][:20],
-                                  close_deferred=res["close_deferred"])
+            # a1de mail#2718 H：空 tick（本 tick 没有喂入任何 bar —— 全部账本 skipped_done、
+            # 或供应端暂无新 bar / 15:00 批推迟）不得把上一 tick 成功写入的摘要冲掉：
+            # 旧代码把 res["engines"] 只含本 tick 经手账本 → last_bar_ts=None、engines=0、
+            # bars_fed=0、fetch.close_confirmation 整条消失（而冒烟文件仍在）→
+            # health execution_mode last_bar_ts=None、看板「最新分钟 bar -」。
+            prev = C.read_json(INTRADAY_STATUS_P, {}) or {}
+            same_day = (prev.get("date") == date)
+            fed_keys = [k for k, v in res["engines"].items() if (v.get("fed_ts") or 0) > 0]
+            # 当日各账本 prog 的 last_ts（含 skipped_done / 推迟的账本）里的最大值
+            prog_ts = [get_prog(e).get("intraday_last_ts") or "" for e, _, _ in engs.values()
+                       if get_prog(e).get("intraday_date") == date]
+            cand = prog_ts + ([v.get("last_ts") or "" for v in res["engines"].values()])
+            if same_day:
+                cand.append(prev.get("last_bar_ts") or "")
+            kw = dict(date=date, phase="idle",
+                      last_bar_ts=max(cand or [""]) or None if (fed_keys or same_day) else None,
+                      fills_today=res["total_fills_today"],
+                      errors=res["errors"][:5],
+                      close_confirmed=close_confirmed,
+                      close_corrections=len(close_corrections),
+                      close_unconfirmed=len(res["close_unconfirmed"]),
+                      close_unconfirmed_syms=res["close_unconfirmed"][:20],
+                      close_deferred=res["close_deferred"])
+            fetch_meaningful = bool(fmeta.get("close_confirmation")
+                                    or fmeta.get("close_confirmation_summary")
+                                    or int(fmeta.get("fetched") or 0))
+            if fed_keys or not same_day:
+                kw.update(bars_fed=res["bars_fed"], fills_tick=res["fills"],
+                          engines=len(res["engines"]), fetch=fmeta,
+                          ref_refreshed=int(res.get("ref_refreshed") or 0) or None)
+            else:
+                # 同日内空 tick：last_bar_ts/bars_fed/engines 保留上一 tick 的值；
+                # fetch 若本 tick 真抓到了东西（如 15:05 确认汇总）才覆盖。
+                kw["empty_tick"] = True
+                kw["fetch_skipped"] = fmeta.get("close_confirmation_skipped")
+                if fetch_meaningful:
+                    kw["fetch"] = fmeta
+            write_intraday_status(**kw)
         return res
