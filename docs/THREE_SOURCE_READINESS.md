@@ -306,3 +306,35 @@ exec_path=intraday_partial_close）。原 13 个回归（含 test_intraday_execu
 - **01-04 验收增补（a1de ⑪⑫⑬）**：⑪ 15:05 后 `intraday_status.phase` 不得为 `error`，
   `updated_at/last_bar_ts` 不因空 tick 变 null；⑫ 若当日 `close_unconfirmed` 非空过 →
   `intraday_run_once` 调用数 ≈25（60s 节流）不是 75；⑬ `intraday_syms` 与当日 targets∪positions 对表无多余。
+
+## 13. 状态生命周期与同日 prog 兜底（a1de mail#2780）
+
+观澜复核 ab640f4 主线通过后，沿 H 的恢复/失败路径继续复现 4 条状态残留与 1 条低优先级边界。
+它们不直接喂错 bar、写错快照或账本，但会让 `/status` 与验收读数自相矛盾。
+
+- **H2 普通分钟抓取失败被旧成功 fetch 盖住**：空 tick 的 `fetch_meaningful` 现同时认
+  `fetched>0`、`failed>0`、`errors`、`mkt_pool_error` 与收盘确认。只要本轮有这些观测，
+  `intraday_status.fetch` 就反映本 tick；`fetch.observed_at`（别名 `fetch_at`）是本次观测时刻。
+  若普通抓取覆盖上一份含收盘确认的 fetch，上一确认显式留为 `prev_close_confirmation` /
+  `prev_close_confirmation_summary`，不再与本 tick 混为一谈。真正无新观测的空 tick 保留整份旧
+  fetch（含其 observed_at），不会因顶层 `updated_at` 前进而伪装成新的成功抓取。
+- **H3/H4/H5 瞬态字段随当前 tick 清理**：成功主路径显式写
+  `error=None,note=None,index_error=None,empty_tick=not fed_keys,fetch_skipped=None`；
+  空分支再写真实 `fetch_skipped`。`no_index_minutes` 的 waiting 分支也清旧 `error`，并写
+  `empty_tick=true,fetch_skipped=no_index_minutes`。因此「失败→恢复」「空→非空」
+  「D-1 waiting→D 正常」均不再留相互矛盾的诊断。
+- **G2 同日目标缩小**：`_intraday_ledger_symbols` 在 `current_target.targets` 非空（目标已重放）
+  时，prog 只允许补 `targets∪positions∪open/pending orders` 集合内标的，不并回同日已退出的
+  历史标的；目标为空（重启后尚未重放）时仍保留完整 prog 兜底保险。持仓/挂单即使已不在目标，
+  也继续正常喂入。
+- **health**：`execution_mode` 明细增加 `empty_tick/fetch_failed/fetch_errors/fetch_observed_at`；
+  当日 `phase=idle` 却仍带 `error/note/index_error` → WARN，避免把恢复失败当健康。
+
+**01-04 验收增补 ⑭⑮⑯**：正常 idle 后 `error/note/index_error` 为空；新 bar 后
+`empty_tick=false/fetch_skipped=null`。普通抓取失败不能只看顶层 `errors=[]`，须核
+`fetch.failed/errors/mkt_pool_error/observed_at`；空 tick 保留的上一确认只能看 `prev_*` 或冒烟文件。
+G 对表仍按正常调度判隔夜多余，G2 另由回归覆盖强制覆盖/未来路径，不混入普通生产判定。
+
+回归：`tools/test_status_lifecycle.py`（H2 含 pool error 与 prev 确认、H3/H4/H5、waiting 清错、
+G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_execution` A1–A21 全 exit 0。
+备份 `ops/backups/status-lifecycle-<UTC>/`；只改状态可观测性与函数集合契约，不改撮合/结算/账本口径。

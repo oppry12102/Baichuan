@@ -354,13 +354,24 @@ def check():
         ist = C.read_json(os.path.join(BASE, "state", "intraday_status.json"), {}) or {}
         mr = (C.read_json(os.path.join(BASE, "state", "mother_curve.json"), []) or [])
         last_path = mr[-1].get("exec_path") if mr else None
+        fm = ist.get("fetch") or {}
         detail = (f"mode={mode} bar_minutes={ex.get('bar_minutes', 5)} "
                   f"last_curve_exec_path={last_path} intraday_phase={ist.get('phase')} "
                   f"intraday_date={ist.get('date')} last_bar_ts={ist.get('last_bar_ts')} "
-                  f"fills_today={ist.get('fills_today')} errors={len(ist.get('errors') or [])}")
+                  f"fills_today={ist.get('fills_today')} errors={len(ist.get('errors') or [])} "
+                  f"empty_tick={ist.get('empty_tick')} fetch_failed={fm.get('failed')} "
+                  f"fetch_errors={len(fm.get('errors') or {})} "
+                  f"fetch_observed_at={fm.get('observed_at')}")
         lvl = OK
         if mode == "intraday" and str(ist.get("phase")) == "error":
             lvl = WARN
+        # a1de mail#2780 H4/H5：正常 phase 不得与历史异常/等待诊断并存。
+        # 只看当日，避免历史日留档影响当前交易日健康结论。
+        if mode == "intraday" and ist.get("date") == asof and str(ist.get("phase")) == "idle":
+            stale_diag = [k for k in ("error", "note", "index_error") if ist.get(k)]
+            if stale_diag:
+                lvl = WARN
+                detail += " stale_transient_diagnostics=" + ",".join(stale_diag)
         # a1de mail#2718 H：当日 intraday_status 的 last_bar_ts 被空 tick 冲成 None → WARN
         if (mode == "intraday" and ist.get("date") == asof and not ist.get("last_bar_ts")):
             lvl = WARN

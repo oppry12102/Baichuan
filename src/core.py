@@ -1325,8 +1325,16 @@ def _intraday_ledger_symbols(e, prog, date=None):
     else:
         use_fb = (prog.get("intraday_date") == date)
     if use_fb:
-        for s in prog.get("intraday_syms") or []:
-            syms.add(str(s).lower())
+        fb = [str(s).lower() for s in (prog.get("intraday_syms") or [])]
+        if cur.get("targets"):
+            # a1de mail#2780 G2：目标已经重放时，prog 只是当日执行进度的历史快照，
+            # 不能把同日已退出且已无持仓/挂单的古早标的再并回来。prog 只允许补
+            # 「现行目标 ∪ 持仓 ∪ 未结挂单」集合内的标的（实际上就是幂等交集）。
+            # 真正需要完整兜底的是 current_target.targets 为空（重启后目标尚未重放）
+            # 的恢复路径；此时保留原有保险，避免漏喂旧仓/挂单。
+            fb = [s for s in fb if s in syms]
+        for s in fb:
+            syms.add(s)
     return sorted(syms)
 
 
@@ -1499,9 +1507,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                        "fetch": {"fetched": 0, "failed": 0, "sources": {}, "errors": {}},
                        "skipped_done": [], "total_fills_today": None}
                 if write_status:
-                    write_intraday_status(date=date, phase="waiting",
+                    # waiting 也是当前 tick 的完整瞬态诊断：清掉上一次执行异常；
+                    # 后续成功 tick 会反向清掉这里的 note/index_error（mail#2780 H4/H5）。
+                    write_intraday_status(date=date, phase="waiting", error=None,
                                           note="index minutes not available yet",
-                                          index_error=(idx_err or "")[:160])
+                                          index_error=(idx_err or "")[:160],
+                                          empty_tick=True, fetch_skipped="no_index_minutes")
                 return res
             mmap, fmeta = MIN.load_minutes(
                 sorted(need_syms), date, scale=ex["bar_minutes"], allow_net=allow_net,
@@ -1697,7 +1708,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
             cand = prog_ts + ([v.get("last_ts") or "" for v in res["engines"].values()])
             if same_day:
                 cand.append(prev.get("last_bar_ts") or "")
-            kw = dict(date=date, phase="idle",
+            # error/note/index_error/empty_tick/fetch_skipped 都描述「本 tick」，不是
+            # 永久累计字段（a1de mail#2780 H3/H4/H5）。write_intraday_status 是 update
+            # 合并，因此成功主路径必须显式清空；否则 phase=idle 会与旧 RuntimeError 或
+            # 上一交易日 no_index_minutes 并存，恢复后的 empty_tick=true 也永不清。
+            kw = dict(date=date, phase="idle", error=None, note=None, index_error=None,
+                      empty_tick=not bool(fed_keys), fetch_skipped=None,
                       last_bar_ts=max(cand or [""]) or None if (fed_keys or same_day) else None,
                       fills_today=res["total_fills_today"],
                       errors=res["errors"][:5],
@@ -1706,19 +1722,31 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                       close_unconfirmed=len(res["close_unconfirmed"]),
                       close_unconfirmed_syms=res["close_unconfirmed"][:20],
                       close_deferred=res["close_deferred"])
+            # H2：普通分钟抓取失败也必须是 meaningful。空 tick 仍可保留上一根 bar 和
+            # 历史收盘确认摘要，但不得用上一 tick failed=0/errors={} 冒充本次观测。
             fetch_meaningful = bool(fmeta.get("close_confirmation")
                                     or fmeta.get("close_confirmation_summary")
-                                    or int(fmeta.get("fetched") or 0))
+                                    or int(fmeta.get("fetched") or 0)
+                                    or int(fmeta.get("failed") or 0)
+                                    or fmeta.get("errors") or fmeta.get("mkt_pool_error"))
+            # observed_at 跟随 fetch 快照一起保留/替换；真正无新观测的空 tick 不会
+            # 仅因 updated_at 前进而伪装成一次新的成功抓取。
+            fetch_now = dict(fmeta, observed_at=now.isoformat(), fetch_at=now.isoformat())
+            if same_day and fetch_meaningful:
+                prev_fetch = prev.get("fetch") or {}
+                for key in ("close_confirmation", "close_confirmation_summary"):
+                    if key not in fetch_now and key in prev_fetch:
+                        fetch_now["prev_" + key] = prev_fetch[key]
             if fed_keys or not same_day:
                 kw.update(bars_fed=res["bars_fed"], fills_tick=res["fills"],
-                          engines=len(res["engines"]), fetch=fmeta,
+                          engines=len(res["engines"]), fetch=fetch_now,
                           ref_refreshed=int(res.get("ref_refreshed") or 0) or None)
             else:
                 # 同日内空 tick：last_bar_ts/bars_fed/engines 保留上一 tick 的值；
-                # fetch 若本 tick 真抓到了东西（如 15:05 确认汇总）才覆盖。
-                kw["empty_tick"] = True
+                # fetch 有本次成功/失败观测或 15:05 确认汇总时才覆盖。若因普通抓取
+                # 失败而覆盖，上一收盘确认以 prev_* 显式留档，不与本 tick 混为一谈。
                 kw["fetch_skipped"] = fmeta.get("close_confirmation_skipped")
                 if fetch_meaningful:
-                    kw["fetch"] = fmeta
+                    kw["fetch"] = fetch_now
             write_intraday_status(**kw)
         return res

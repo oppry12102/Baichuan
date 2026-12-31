@@ -10,6 +10,8 @@
      == date）→ 新交易日首 tick 不再带上一日独有标的进 need_syms（防 15:05 无端整日推迟）。
   H. core.intraday_run_once 写 intraday_status：同日空 tick（本 tick 无 bar 喂入）不得把
      上一 tick 的 last_bar_ts/bars_fed/engines/fetch 冲掉。
+  后续（mail#2780 G2）：目标已重放时同日 prog 也不并回已退出标的；完整兜底只留给
+  current_target.targets 为空的目标未重放恢复路径。
 """
 import json
 import os
@@ -180,11 +182,20 @@ def test_g():
         out = {"G_D2_ledger_symbols": syms, "G_stale_symbol_leaked": B in syms,
                "G_true_symbols": [A]}
         assert B not in syms and syms == [A], out
-        # 同日（intraday_date == D）仍兜底
+        # 同日目标已重放：mail#2780 G2 后不再并回已退出 B。
         p = K.get_prog(e); p["intraday_date"] = D; K.set_prog(e, p)
         syms_same = K._intraday_ledger_symbols(e, K.get_prog(e), date=D)
-        out["G_same_day_fallback_keeps"] = B in syms_same
-        assert B in syms_same, out
+        out["G_same_day_replayed_excludes_stale"] = B not in syms_same
+        assert B not in syms_same and syms_same == [A], out
+        # 目标未重放（cur.targets 空）才启用完整 prog 恢复保险，B 不得漏喂。
+        target_saved = e.current_target
+        try:
+            e.current_target = {"targets": []}
+            syms_unreplayed = K._intraday_ledger_symbols(e, K.get_prog(e), date=D)
+            out["G_same_day_unreplayed_fallback_keeps"] = B in syms_unreplayed
+            assert B in syms_unreplayed, out
+        finally:
+            e.current_target = target_saved
         e.db.close()
         return out
     finally:
