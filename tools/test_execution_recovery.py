@@ -162,9 +162,11 @@ def main():
         # fill the remaining delta at the synthetic open.
         bars = []
         for sym in sorted(target):
-            b = e.bars.get(sym)
-            assert b and b.get("close"), f"missing restored close mark for {sym}"
-            px = float(b["close"])
+            # 公开估值契约，而非要求 restore 把旧 asof 日线重新塞进 e.bars。
+            # A21 起已收盘持仓优先最后 DAY_SNAPSHOT 价，新标的才用 asof 决策价 fallback。
+            px = e.last_price(sym)
+            assert px and px > 0, f"missing restored close mark for {sym}"
+            px = float(px)
             bars.append({"symbol": sym, "ts": "2099-01-04T09:30:00", "open": px,
                          "high": px, "low": px, "close": px, "volume": 100000000.0,
                          "prev_close": px})

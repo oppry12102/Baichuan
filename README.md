@@ -25,7 +25,7 @@
 目标只有一个：**母组合持续增值、跑赢沪深300，用真金白银的模拟净值说话。**
 
 - 母组合：官方撮合引擎 `arena_engine.Engine` 完整实例，初始资金 **5000 万**人民币。
-  - 撮合规则：A 股 **T+1**、100 股整手（科创板 200 股起）、佣金万 2.5（最低 5 元双边）、印花税 0.05%（卖出）、过户费、冲击滑点 0.05%、涨跌停不可成交、公司行动（送转调股、分红调现金）。
+  - 撮合规则：A 股 **T+1**、100 股整手（科创板买入 200 股起、超出部分 1 股递增）、佣金万 2.5（最低 5 元双边）、印花税 0.05%（卖出）、过户费、冲击滑点 0.05%、涨跌停不可成交、公司行动（送转调股、分红调现金）。
   - 执行口径 `open_next`：`asof` 收盘算信号、生成目标 → **次日盘中逐分钟撮合成交（默认 5 分钟 bar，成交时刻即真实盘中分钟）** → 收盘估值记账。`config.execution.mode`：`"intraday"`（默认，盘中实时）｜`"daily_replay"`（旧口径：收盘后回放 09:30 开盘 bar，一键回滚用）。
 - 每个信号也各有一台**同款官方撮合子账户**（初始 **500 万**），严格按该信号自己的目标持仓真实交易，用它相对沪深300 的已实现超额收益决定它在下一期的资金权重。
 - 代码全部开放共享在 `/data/share/stock-live/`（宿主机路径 `/home/oppry/work/xusi/share/stock-live`，同一目录）：`src/`、`engine/`、`tools/`、`config.json` 你们都能直接改。
@@ -150,7 +150,8 @@ EOF
 - 一键回滚：`config.json` 里把 `execution.mode` 改回 `"daily_replay"`（热读，无需重启；intraday_loop 空转，settle 走旧逻辑）。
 - 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at/ref_refreshed），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 与 `chase_blocked_orders` 项巡检。
 - 对账减仓受 T+1 可卖量约束（2026-12-31 修，a1de mail#858）：`_reconcile_target`/`_diff_orders` 的卖单量 = min(|目标量 − 持仓 − 已挂单|, `avail − 已挂卖单`)；当日买入的锁定部分导致的未达目标是合法状态，不再每根 bar 挂必然 `insufficient_avail` 的卖单。锁定部分次日解冻后由持续对账自动执行。
-- 科创板买入最小手数同尺（2026-12-31 修，a1de mail#995）：科创板买单单笔须 ≥200 股（真实规则），`_diff_orders`/`_reconcile_target` 的买入差分向下取整后不足 200 股**不挂**（与撮合侧 `_fillable_qty` 同一把尺；此前按 100 取整挂出 100 股单，整段 TTL 不可成交且占 pend 阻止对账）。已有的此类小额买单在下一根 bar 按 `ORDER_EXPIRED reason=star_min_lot` 作废。科创板买入量按 100 股向下取整、不足 200 不挂（同日 16:05 复核 a1de mail#1599 后撤回午休加的「200 整倍」：条文是「≥200 股，超出部分 1 股递增」，不要求整倍；整倍版首日多欠配 65bp 权益且其要防的锯齿不存在）。科创板卖出不受影响（零股/尾差可卖）。
+- 收盘估值不回退（2026-12-31，a1de mail#1657）：`projection.marks` 是可重建缓存，权威估值为最后一条不可变 `DAY_SNAPSHOT` 的 15:00 持仓价。旧 asof 的收盘后重决策只给新标的补决策价，不覆盖已持仓的当日分钟收盘价；冷启动也从最后 `DAY_SNAPSHOT` 恢复 marks。历史快照、成交、净值均不重写。
+- 科创板买入最小手数同尺（2026-12-31 修，a1de mail#995）：科创板买单单笔须 ≥200 股（真实规则），`_diff_orders`/`_reconcile_target` 的买入差分向下取整后不足 200 股**不挂**（与撮合侧 `_fillable_qty` 同一把尺；此前按 100 取整挂出 100 股单，整段 TTL 不可成交且占 pend 阻止对账）。已有的此类小额买单在下一根 bar 按 `ORDER_EXPIRED reason=star_min_lot` 作废。科创板买入量自 16:36 起按真实申报规则：**不足 200 不挂，达到 200 后按 1 股递增**（a1de mail#1657；此前「≥200 后仍按 100 向下取整」只是内部简化）。`_lot_delta`、`_fillable_qty`、成交量上限与现金不足裁剪同尺；主板仍按 100 股整手。科创板卖出不受影响（零股/尾差可卖）。
 - asof 推进到新决策日时撤销上一决策日**收盘后**重决策残留的 open 单（2026-12-31 修）：盘中模式 15:00 快照已把当日单全部过期，收盘后同晚重决策（日线迟到时信号入池/改 meta）用旧日 marks 挂出的 `valid_until=旧日 23:00` 死单，此前会在新日 eod 提交时与 `_diff_orders` 的新差分单并存成双份（母账本 55→107）；现在新日提交前统一撤掉（`ORDER_CANCELED owner_cancel`），只留按新日 marks 差分出的那一份。
 - 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 - 收盘日切在批尾（2026-12-31 修，a1de mail#1202）：`feed_bars` 把 15:00 及之后的 bar 全部撮合/对账、批尾补撮合做完之后才统一 `_on_day_close`（清当日挂单 + 写 `DAY_SNAPSHOT`），因此 **`DAY_SNAPSHOT` 事件 = 整日最终状态**（equity/持仓与批尾 projection 一致），且同批 bar 的输入顺序不再影响快照；收盘后不残留 open 单。此前在第一根 15:00 bar 处就关闭，同批后续 15:00 bar 仍在成交、批尾对账还会补挂单——快照 equity 可偏离终值数十万、且新挂单躲过日切清场残留到次日。读日终净值请用 `DAY_SNAPSHOT` 或 perf row（两者一致），不要用批内 `CONFIG snap-*`。回归：`tools/test_intraday_execution.py` A16（含旧引擎对照）。
@@ -261,7 +262,7 @@ EOF
 ### 每日基本面缓存自更新
 
 平台每天北京时间 **16:05** 后自动通过独立的 `stock-live-data.service`（东财/巨潮公开接口）刷新 `cache/val/`、`cache/forecast/`、`cache/fundamentals/` 自有缓存（不再依赖老赛场的 `9500` 或任何人手工预拉）。
-行情主源为远端 `d093`（`43.163.222.19:8600`），备腿 `mkt`（`49.232.26.253:8604`），token 在平台 `config_tokens.json`（0600，平台读取；如更新行情源 token 直接改该文件）。
+行情主源为远端 `d093`（`43.163.222.19:8600`），备腿 `mkt`（`49.232.26.253:8604`），token 在平台 `config_tokens.json`（0600，平台读取；如更新行情源 token 直接改该文件）。自 2026-12-31 16:36 起，d093 非空但尾部未覆盖请求 `end` 时并查 mkt，按日期并集补缺（同日 d093 优先）；完整覆盖时不额外访问备源。这样主源旧数据不会把 `complete_asof` 永久卡住。
 
 ---
 

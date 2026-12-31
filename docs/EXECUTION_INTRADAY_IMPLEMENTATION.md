@@ -272,3 +272,14 @@ python3 tools/health_check.py | tail -4    # execution_mode OK
 # 12-31 盘后：
 sqlite3 state/ledgers/mother/ledger.db "select id,ts,type,substr(payload,1,160) from events where type in ('ORDER_FILLED','ORDER_PART') and json_extract(payload,'$.ts') like '2026-12-31%' order by id desc limit 5"
 ```
+
+
+### 7.10 科创板 1 股递增、收盘 marks 防倒退与日线备源补尾（2026-12-31 16:20–16:40 北京）
+
+**输入**：a1de mail#1657；admin mail#1688（只读事实：d093 缺 12-31、mkt 已有）；a991 mail#1693。
+
+1. **科创板申报粒度**：§7.4 的「≥200 后仍按 100 向下取整」是内部简化而非交易规则。82 个 star 目标静态欠配 114.21 万元（81.46bp，静态上界）；现改为 `_lot_delta` 对 star 买入 `int(delta)`、<200 不挂，`_fillable_qty` 的 remainder 与 bar volume cap 同用 1 股尺，现金不足裁剪也不偷偷退回 100 股。主板/卖出规则不变。A15/A15b 改锚 250/380 股；A20 验证 275 股挂单、255+20 部分成交、+201、现金裁剪 218 股且现金非负、主板仍 100 整手。
+2. **收盘 marks**：旧 asof 在当日 15:00 收盘后重决策会把 `projection.marks` 回写成旧日线收盘。权威源改为账本最后一条不可变 `DAY_SNAPSHOT` 的持仓价：Engine 冷启动据此恢复 marks；`prime_close_bars(d<_day_closed)` 不回写 bars/bar_now/trading_day，也不覆盖已有持仓 marks，只给新标的补决策价 fallback。A21 热进程/冷重启均保持 10.2（旧价 10.0 不倒灌），生产 near_high 只读副本 20/20 持仓与快照一致、equity 4,952,168.46 逐分一致。未改历史账本。
+3. **日线备源补尾**：`fetch_remote` 原先把 d093 任意非空 rows 当成功，即使只到旧日也不查 mkt，导致 `complete_asof` 卡 12-30。现 d093 尾部 < end 时并查 mkt，按日期并集补缺、同日 d093 优先；完整覆盖时仍只访问主源。`tools/test_market_fallback.py` 全离线验证补尾、主源优先、完整单请求、纯备源与双空。
+
+**测试**：A1–A21 全绿（production_ledger_written=false）；execution_recovery、infrastructure、autonomy 全绿；`test_market_fallback.py` 全绿；py_compile/diff check 全绿。恢复测试把内部 `e.bars` 断言改为公开 `last_price()`，但保留不重复订单/目标、次日真实成交与现金守恒断言。

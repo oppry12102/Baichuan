@@ -136,14 +136,18 @@ def cancel_open_orders(e):
 
 
 def restore_marks_for_target(e, asof, target):
-    """Restore the decision close marks after Engine._replay().
+    """Restore decision-close prices without erasing a later closed day's valuation.
 
     Engine deliberately clears bars/trading_day on restart.  Submitting a target
-    with no marks silently records zero orders, so never use target submission as
-    a price-priming mechanism.  This function only restores in-memory marks from
-    the already stored, point-in-time daily cache; it writes no ledger events.
+    with no marks silently records zero orders, so decision prices still have to
+    be primed from the point-in-time daily cache.  Once an intraday day is closed,
+    however, an after-close redecision for an older asof must also cover **held**
+    symbols: publishing its CONFIG snapshot must not persist the older decision
+    close over the real 15:00 minute close (a1de mail#1657).
     """
-    missing = [s for s in sorted((target or {}).keys()) if s not in e.bars]
+    closed = getattr(e, "_day_closed", None)
+    syms = set((target or {}).keys())
+    missing = [s for s in sorted(syms) if s not in e.bars]
     if not missing:
         return
     raw_map = M.ensure_bars(missing, C.load_config()["data"]["history_start"],
@@ -155,13 +159,30 @@ def restore_marks_for_target(e, asof, target):
 
 
 def prime_close_bars(e, d, close_list):
+    """Prime daily decision bars; never roll a closed intraday day backwards.
+
+    For d < _day_closed the close goes only into the persistent fallback marks,
+    not e.bars / bar_now / trading_day.  New symbols can use the requested decision
+    close as a target-diff fallback.  Held positions keep the already closed day's
+    true minute close (restored from DAY_SNAPSHOT), so projection marks cannot regress.
+    """
     pts = C.get_parse_cn_ts()
-    e.bar_now = pts(f"{d}T15:00:00") or e.bar_now
+    closed = getattr(e, "_day_closed", None)
+    historical = bool(closed and d < closed)
+    if not historical:
+        e.bar_now = pts(f"{d}T15:00:00") or e.bar_now
     for b in close_list:
-        e.bars[b["symbol"]] = b
+        sym = b["symbol"]
+        if historical:
+            # 持仓价只能向前推进；新标的可用决策价做 target diff 的 fallback。
+            if b.get("close") is not None and (sym not in e.pos or sym not in e.marks):
+                e.marks[sym] = float(b["close"])
+            continue
+        e.bars[sym] = b
         if b.get("prev_close") is not None:
-            e.prev_close[b["symbol"]] = b["prev_close"]
-    e.trading_day = e.trading_day or d
+            e.prev_close[sym] = b["prev_close"]
+    if not historical:
+        e.trading_day = e.trading_day or d
 
 
 def discover_signals():

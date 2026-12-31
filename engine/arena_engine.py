@@ -238,6 +238,20 @@ class Engine:
             self.high_water = p["high_water"]
             self.day_index = p.get("day_index", 0)
             self.marks = dict(p.get("marks") or {})
+            # projection.marks 是可重建缓存，不是估值权威源。旧决策日收盘后重决策曾把
+            # asof 日线价写回 projection（a1de mail#1657）；重启时以最后一条不可变
+            # DAY_SNAPSHOT 的 15:00 持仓价纠正内存 marks，避免继续用旧价刷 open 单 ref、
+            # 估值或挂单。只读事件，不改历史快照/成交/净值；下一次正常持久化会带出正确值。
+            row_close = self.db.execute(
+                "SELECT payload FROM events WHERE type='DAY_SNAPSHOT' "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+            if row_close:
+                try:
+                    for cp in (json.loads(row_close[0]).get("positions") or []):
+                        if cp.get("symbol") and cp.get("last") is not None:
+                            self.marks[str(cp["symbol"])] = float(cp["last"])
+                except Exception:
+                    pass
             self.pending_t1 = dict(p.get("pending_t1") or {})
         else:
             self.cash = float(self.cfg["cash_initial"])
@@ -667,20 +681,14 @@ class Engine:
         if delta > 0:
             if cur > 0 and delta < tol:
                 return 0
-            q = delta // lot * lot
-            # 司衡 2026-12-31（a1de mail#995/#999）：科创板买入单笔须 >= star_min_lot（200 股），
-            # 与 _fillable_qty 同一把尺。此前只按 lot(100) 取整：持仓 200、目标 +180 时挂出
-            # 100 股买单，_fillable_qty 直接归零——整段 TTL 不可成交且占着 pend 名额阻止对账
-            # 纠正（全池 18 张沉默卡单，首盘）。不足 200 的加仓尾差是真实规则下的合法未达，不挂。
+            # 科创板限价申报：单笔 >= star_min_lot（200 股），超过部分可以 1 股递增。
+            # 其他板仍按 lot(100) 向下取整；<200 的 star 加仓不挂，避免整段 TTL 沉默卡单。
+            # 司衡 2026-12-31（a1de mail#1657）：旧口径在 >=200 后仍按 100 向下取整，是内部简化，
+            # 不是交易规则；同一批 82 个 star 目标静态残余 114.21 万元。_lot_delta 与
+            # _fillable_qty、现金不足裁剪必须同用 1 股尺，否则会造出「挂 250 只成交 200」的尾差。
+            q = int(delta) if board_of(sym) == "star" else delta // lot * lot
             if q < self.cfg["star_min_lot"] and board_of(sym) == "star":
                 return 0
-            # 司衡 2026-12-31 16:05（a1de mail#1599 复核）：撤回午休加的「200 股整倍向下取整」。
-            # 上交所科创板限价申报规则是「单笔 ≥200 股，超过 200 股的部分可以 1 股为单位递增」，
-            # 并不要求 200 整倍；300 股是合法申报量。本引擎撮合侧按 lot(100) 取整，所以
-            # 「<200 不挂、≥200 向下取整到 100」才是与条文和 _fillable_qty 都一致的口径（a8be52b 之前）。
-            # 整倍规则首日实测多欠配 65bp 权益（92.3 万元，33/82 个 star 目标，a1de 量化），
-            # 而它要防的「持仓 500 → 卖 100 → 买 200 锯齿」并不存在：卖出门槛 min_sell≥200 股，
-            # ±100 的差分两侧都不会挂单（a1de 184 例隔离对照 0 卖出，本人在引擎上复核一致）。
             return q
         if full_exit:
             return delta                      # 清仓：剩余全卖（含零股）
@@ -874,9 +882,12 @@ class Engine:
         remain = o["qty"] - o["filled"]
         cap = int(bar["volume"] * self.cfg["volume_cap_pct"])
         lot = self.cfg["lot_size"]
-        if board_of(o["symbol"]) == "star" and o["side"] == "buy" and \
-                o["qty"] < self.cfg["star_min_lot"]:
+        star_buy = board_of(o["symbol"]) == "star" and o["side"] == "buy"
+        if star_buy and o["qty"] < self.cfg["star_min_lot"]:
             return 0
+        if star_buy:
+            # 科创板买入 >=200 后 1 股递增；bar 量上限也按 1 股，不能再 //100。
+            return max(0, min(int(remain), cap))
         if o["side"] == "buy":
             remain = remain // lot * lot
         return max(0, min(remain, cap // lot * lot))
@@ -905,8 +916,12 @@ class Engine:
         if o["side"] == "buy":
             cost = px * qty + fee
             if cost > self.cash:
-                qty = int(self.cash / (px * (1 + 0.001))) // self.cfg["lot_size"] * \
-                    self.cfg["lot_size"]
+                # 现金裁剪也与申报尺一致：star 买单 1 股递增，其余按 lot。
+                affordable = int(self.cash / (px * (1 + 0.001)))
+                if board_of(o["symbol"]) == "star":
+                    qty = min(o["qty"] - o["filled"], affordable)
+                else:
+                    qty = affordable // self.cfg["lot_size"] * self.cfg["lot_size"]
                 if qty <= 0:
                     o["state"] = "expired"
                     self.log_event("ORDER_EXPIRED", ref=o["order_id"],

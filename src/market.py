@@ -119,37 +119,53 @@ def _norm_rows(rows, start, end):
 
 
 def fetch_remote(sym, start, end, cfg=None, timeout=20):
+    """按日期并集取 d093 + mkt，重叠日期 d093 优先。
+
+    d093 返回非空但最后一根仍早于 end 时，不能把它当成功直接返回：供应商当天
+    发布会迟到，而 mkt 可能已经有新日线（2026-12-31 16:29 实测）。只有尾部有缺口
+    才访问备源；d093 完整覆盖时与原路径相同。两源同日的 OHLC 若不同，仍保留 d093。
+    """
     cfg = cfg or C.load_config()
     toks = C.load_tokens()
     mkt, code = split_symbol(sym)
-    # 主源 d093
     q = urllib.parse.urlencode({
         "market": mkt, "code": code, "freq": "1d", "start": start, "end": end,
         "limit": 10000, "token": toks.get("d093", ""),
     })
     url = cfg["data"]["d093_url"] + "?" + q
+    primary = {}
     for attempt in (1, 2):
         try:
             with urllib.request.urlopen(url, timeout=timeout) as resp:
                 j = json.loads(resp.read().decode("utf-8"))
-            rows = _norm_rows(j.get("data") or [], start, end)
-            if rows:
-                return rows, "d093"
+            primary = _norm_rows(j.get("data") or [], start, end)
+            if primary:
+                break
         except Exception:
             time.sleep(0.4 * attempt)
-    # 备腿 mkt
+    # 最新一根 == end 才视为尾部完整。end 是节假日时也会查备源并集，随后 complete_asof
+    # 仍按真实交易日取 max，不会虚构交易日。
+    if primary and max(primary) >= end:
+        return primary, "d093"
+
     q2 = urllib.parse.urlencode({
         "symbol": f"{code}.{mkt.upper()}", "start": start, "end": end,
         "limit": 10000, "token": toks.get("mkt", ""),
     })
+    secondary = {}
     try:
         with urllib.request.urlopen(cfg["data"]["mkt_url"] + "?" + q2, timeout=timeout) as resp:
             j = json.loads(resp.read().decode("utf-8"))
-        rows = _norm_rows(j.get("rows") or [], start, end)
-        if rows:
-            return rows, "mkt"
+        secondary = _norm_rows(j.get("rows") or [], start, end)
     except Exception:
         pass
+    if secondary:
+        merged = dict(secondary)
+        merged.update(primary)       # 同日 d093 优先；缺尾由 mkt 补齐
+        src = "d093+mkt" if primary else "mkt"
+        return merged, src
+    if primary:
+        return primary, "d093"
     return {}, "none"
 
 

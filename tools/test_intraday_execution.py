@@ -15,6 +15,8 @@
   A10 性能：合成 48 根 × 目标全部标的喂母账本耗时
   ...
   A19 asof 推进到新决策日时撤销上一决策日收盘后重决策残留的死单（否则 _diff_orders 不扣挂单 → 双份）
+  A20 科创板 >=200 后 1 股递增，挂单/部分成交/量上限/现金裁剪同尺
+  A21 已收盘持仓 marks 不被旧 asof 重决策回写；冷启动以 DAY_SNAPSHOT 恢复
 
 运行：/usr/bin/python3 tools/test_intraday_execution.py
 """
@@ -706,6 +708,8 @@ def main():
     out.update(test_a17b_crash_window_catchup())
     out.update(test_a18_cross_day_batch())
     out.update(test_a19_eod_cancels_stale_redecide_orders())
+    out.update(test_a20_star_one_share_increment())
+    out.update(test_a21_closed_day_marks_do_not_regress())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -1093,13 +1097,13 @@ def test_a15_star_minlot_stuck():
         assert created == base, ("+180 不应再挂 star 买单", base, created)
         assert e.pos[star]["qty"] == 200, e.pos[star]
         out["A15_new_plus180_no_order"] = True
-        # 2b. +250 → want 450 → 挂 200 当根成交
+        # 2b. +250 → want 450 → 挂 250 当根成交（1 股递增）
         r = e.submit_target({"strategy_version": "a15c", "reason": "A15 合法加仓",
                              "targets": [{"symbol": star, "weight": 0.045},
                                          {"symbol": main_sym, "weight": 0.5}]})
         e.feed_bars([_a15_bar(star, day, "09:45:00", px0)])
-        assert e.pos[star]["qty"] == 400, ("+250 应买 200", e.pos[star])
-        out["A15_new_plus250_bought"] = 200
+        assert e.pos[star]["qty"] == 450, ("+250 应买 250", e.pos[star])
+        out["A15_new_plus250_bought"] = 250
         # 2c. 新建仓目标 100 股（权重 1%）→ 不挂
         star2 = "sh688801"
         e.bars[star2] = {"symbol": star2, "ts": "2099-01-02", "open": px0, "high": px0,
@@ -1129,10 +1133,10 @@ def test_a15_star_minlot_stuck():
         assert e.pos.get(main2, {}).get("qty") == 100, ("主板新建仓 100 股应正常成交", e.pos.get(main2))
         assert star2 not in e.pos, "对照：同权重 star 新建仓仍不挂"
         out["A15_main_fresh_100_ok"] = True
-        # ---------- 2e. A15b（司衡 2026-12-31 16:05 复核 a1de mail#1599 后）：star 买入「≥200 且按 100 向下取整」，
+        # ---------- 2e. A15b（司衡 2026-12-31 mail#1657）：star 买入「≥200 且 1 股递增」，
         # 撤回午休加的 200 整倍。条文：科创板限价申报单笔 ≥200 股，超过 200 股部分可 1 股递增，不要求整倍；
         # 整倍规则首日多欠配 65bp 权益且其宣称的「锯齿」不存在（卖出门槛 min_sell≥200，±100 两侧都不挂单）。
-        # 场景：持仓 200，目标 +380 → want 580 → 应挂 300（合法申报量），成交后 500；
+        # 场景：持仓 200，目标 +380 → want 580 → 应挂 380，成交后 580；
         # 目标 want 650（+150）→ 100 <200 不挂（无沉默单）；目标 want 450（−50）→ 不卖；无锯齿。
         with tempfile.TemporaryDirectory(prefix="intraday-a15b-") as td2:
             e2 = _a15_engine(Engine, td2, cash=1_000_000.0)
@@ -1147,18 +1151,18 @@ def test_a15_star_minlot_stuck():
             assert r.get("ok"), r
             e2.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
             assert e2.pos[star]["qty"] == 200, e2.pos
-            # 目标 5.8% → want 580（+380）→ 挂 300（≥200，按 100 取整；不是整倍规则下的 200）
+            # 目标 5.8% → want 580（+380）→ 挂 380（≥200，1 股递增）
             r = e2.submit_target({"strategy_version": "a15b1", "reason": "A15b 加仓 380",
                                   "targets": [{"symbol": star, "weight": 0.058},
                                               {"symbol": main_sym, "weight": 0.5}]})
             buys = [(oid, e2.orders[oid]) for oid in r.get("orders", [])
                     if e2.orders[oid]["symbol"] == star and e2.orders[oid]["side"] == "buy"]
             out["A15b_order_qty"] = [o["qty"] for _, o in buys]
-            assert [o["qty"] for _, o in buys] == [300], ("star 买单应为 300（≥200 按 100 取整）", buys)
+            assert [o["qty"] for _, o in buys] == [380], ("star 买单应为 380（≥200 后 1 股递增）", buys)
             e2.feed_bars([_a15_bar(star, day, "09:40:00", px0), _a15_bar(main_sym, day, "09:40:00", px0)])
-            assert e2.pos[star]["qty"] == 500, e2.pos[star]
+            assert e2.pos[star]["qty"] == 580, e2.pos[star]
             n_ev0 = sql(e2.db, "SELECT count(*) FROM events")[0][0]
-            # 锯齿复核：目标在 450（−50）/ 650（+150）之间来回 10 根 bar → 不得有任何新单（买卖都不挂）
+            # 锯齿复核：目标在 450（−130）/ 650（+70）之间来回 10 根 bar → 不得有任何新单
             for i, w_ in enumerate([0.045, 0.065] * 5):
                 r = e2.submit_target({"strategy_version": f"a15b-zz{i}", "reason": "A15b 锯齿复核",
                                       "targets": [{"symbol": star, "weight": w_},
@@ -1171,7 +1175,7 @@ def test_a15_star_minlot_stuck():
                                 "AND id > (SELECT id FROM events WHERE type='TARGET_ACCEPTED' ORDER BY id DESC LIMIT 1 OFFSET 20)")[0][0]
             out["A15b_zigzag_qty"] = e2.pos[star]["qty"]
             out["A15b_zigzag_orders"] = zz_new
-            assert e2.pos[star]["qty"] == 500 and zz_new == 0, ("±100/±150 差分两侧都不应挂单（无锯齿）", e2.pos[star], zz_new)
+            assert e2.pos[star]["qty"] == 580 and zz_new == 0, ("小差分两侧都不应挂单（无锯齿）", e2.pos[star], zz_new)
             # 对照：整倍版引擎（备份）同场景只挂 200，成交后 400（多欠配 100 股）
             grid_src = sorted(glob.glob(str(BASE / "ops/backups/star-200revert-*/arena_engine.py")))
             if grid_src:
@@ -1527,6 +1531,8 @@ def test_a19_eod_cancels_stale_redecide_orders():
         pos_d1 = e.pos["sh600000"]["qty"]
         # 同晚重决策（新信号入池 → 权重变）：asof 仍=D0，用 D0 marks 挂出 D0T23:00 死单
         K.prime_close_bars(e, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+        # A19 隔离的是撤旧单缺陷，显式构造旧代码的 D0 墙钟（新代码 A21 已禁止 marks/bar_now 倒退）。
+        e.bar_now = C.get_parse_cn_ts()(f"{D0}T15:00:00")
         ok, info = K.submit_signal_targets(e, "sig_a19", D0, {"sh600000": 0.32}, allow_redecide=True)
         assert ok, info
         stale = [o for o in e.orders.values() if o.get("state") == "open" and o["valid_until"].startswith(D0)]
@@ -1576,8 +1582,14 @@ def test_a19_eod_cancels_stale_redecide_orders():
                            "intraday_done_date": D1, "intraday_fills": 1})
                 K.set_prog(eo, po)
                 K.prime_close_bars(eo, D0, [dict(bar("sh600000", D0, "15:00:00", 10.0), symbol="sh600000")])
+                # 旧代码对照：旧 prime 覆盖 bars，产生 D0 ref / valid_until；与线上旧行为一致。
+                # 显式设置旧行为（prime 会覆盖为 D0 bar / bar_now）；新 A21 已禁止这种倒退。
+                eo.bars["sh600000"] = bar("sh600000", D0, "15:00:00", 10.0)
+                eo.bar_now = C.get_parse_cn_ts()(f"{D0}T15:00:00")
                 mod.submit_signal_targets(eo, "sig_a19", D0, {"sh600000": 0.32}, allow_redecide=True)
-                K.prime_close_bars(eo, D1, [dict(bar("sh600000", D1, "15:00:00", 10.2), symbol="sh600000")])
+                # 新 prime 只负责提供新日价；A19 的「不撤旧单」对照不能受 A21 marks 防倒退影响。
+                eo.bars["sh600000"] = bar("sh600000", D1, "15:00:00", 10.2)
+                eo.bar_now = C.get_parse_cn_ts()(f"{D1}T15:00:00")
                 mod.submit_signal_targets(eo, "sig_a19", D1, {"sh600000": 0.32}, allow_redecide=False)
                 opens_o = [o for o in eo.orders.values() if o.get("state") in ("open", "pending")]
                 out["A19_old_open_days"] = sorted({str(o["valid_until"])[:10] for o in opens_o})
@@ -1586,6 +1598,138 @@ def test_a19_eod_cancels_stale_redecide_orders():
                 assert len(out["A19_old_open_days"]) == 2, ("旧码应复现双份（旧日死单+新日差分）", out)
                 out["A19_old_double_orders_reproduced"] = True
         return out
+
+
+def test_a20_star_one_share_increment():
+    """A20（a1de mail#1657）：star 买入 >=200 后按 1 股递增；挂单、成交量上限、部分成交、
+    现金裁剪同尺；<200 仍不挂；主板仍按 100 股。全部临时账本。"""
+    out = {}
+    star, main_sym = "sh688361", "sz000002"
+    with tempfile.TemporaryDirectory(prefix="intraday-a20-") as td:
+        e = _a15_engine(Engine, td, cash=1_000_000.0)
+        e.cash = 1_000_000.0
+        for s_ in (star, main_sym):
+            e.bars[s_] = _a15_bar(s_, "2099-01-02", "15:00:00", 100.0)
+            e.prev_close[s_] = 100.0
+        e.trading_day = "2099-01-02"
+        e.bar_now = C.get_parse_cn_ts()("2099-01-02T15:00:00")
+        assert e._lot_delta(main_sym, 275) == 200 and e._lot_delta(star, 275) == 275
+        out["A20_main_still_lot100"] = True
+        # 目标 275 股：旧 100-floor 只挂 200；条文版挂 275。
+        r = e.submit_target({"strategy_version": "a20", "reason": "A20 star 1股递增",
+                             "targets": [{"symbol": star, "weight": 0.0275, "declare": True}]})
+        oids = [i for i in r["orders"] if e.orders[i]["symbol"] == star]
+        assert len(oids) == 1 and e.orders[oids[0]]["qty"] == 275, r
+        oid = oids[0]
+        # 每根量上限 255 股：批内先 PART 255，批尾补撮合 FILLED 20（旧代码只能 200+0）。
+        r1 = e.feed_bars([_a15_bar(star, "2099-01-05", "09:35:00", 100.0, vol=2559)])
+        live = [o for o in e.orders.values() if o["symbol"] == star and o["state"] == "filled"]
+        assert len(live) == 1 and live[0]["filled"] == 275, list(e.orders.values())
+        fq = [json.loads(x[0])["qty"] for x in sql(e.db,
+              "SELECT payload FROM events WHERE type IN ('ORDER_PART','ORDER_FILLED') ORDER BY id")]
+        assert fq == [255, 20], fq
+        r2 = e.feed_bars([_a15_bar(star, "2099-01-05", "09:40:00", 100.0, vol=2550)])
+        assert e.pos[star]["qty"] == 275
+        out.update(A20_order_qty=275, A20_fill_quantities=fq,
+                   A20_no_silent_hundred_tail=True)
+        # +180 仍不挂；+201 挂 201，不再向下抹成 200。
+        e.submit_target({"strategy_version": "a20-small", "reason": "A20 小额不加仓",
+                         "targets": [{"symbol": star, "weight": 0.0455}]})
+        assert not [o for o in e.orders.values() if o["state"] == "open" and o["symbol"] == star]
+        r = e.submit_target({"strategy_version": "a20-plus201", "reason": "A20 增加201股",
+                             "targets": [{"symbol": star, "weight": 0.0476}]})
+        qs = [e.orders[i]["qty"] for i in r["orders"] if e.orders[i]["symbol"] == star]
+        assert qs == [201], qs
+        out["A20_plus201_order"] = qs
+        e.db.close()
+    # 现金裁剪单独起仓：订单 275 股，现金只够约 251 股，不得偷偷退回 100 股尺。
+    with tempfile.TemporaryDirectory(prefix="intraday-a20-cash-") as td2:
+        e = _a15_engine(Engine, td2, cash=25_200.0)
+        e.cfg["max_single_weight"] = 0.95
+        e.bars[star] = _a15_bar(star, "2099-01-02", "15:00:00", 100.0)
+        e.prev_close[star] = 100.0
+        e.trading_day = "2099-01-02"
+        e.bar_now = C.get_parse_cn_ts()("2099-01-02T15:00:00")
+        r = e.submit_target({"strategy_version": "a20-cash", "reason": "A20 现金裁剪",
+                             "targets": [{"symbol": star, "weight": 0.95, "declare": True}]})
+        co = r["orders"][0]
+        assert e.orders[co]["qty"] == 239, e.orders[co]  # int(.95*25200/100)=239
+        e.cash = 23_000.0  # 下单后现金缩减，强制走 insufficient-cash 裁剪分支
+        e.feed_bars([_a15_bar(star, "2099-01-05", "09:35:00", 100.0, vol=5e6)])
+        assert e.cash >= -0.01, e.cash
+        fills = [(json.loads(x[0])["qty"], json.loads(x[0])["price"]) for x in sql(e.db,
+                 "SELECT payload FROM events WHERE type IN ('ORDER_PART','ORDER_FILLED') ORDER BY id")]
+        assert fills and fills[0][0] == 218, (fills, list(e.orders.values()))
+        out["A20_cash_crop_filled"] = fills[0][0]
+        out["A20_cash_nonnegative"] = round(e.cash, 4)
+        e.db.close()
+    return out
+
+
+def test_a21_closed_day_marks_do_not_regress():
+    """A21（a1de mail#1657）：D1 15:00 已收盘后，用 D0 asof 重决策不得把 projection.marks
+    从 D1 分钟 close 回写为 D0 日线 close；热进程与冷重启均成立。目标新标的仍可用 D0 价。
+    同时从生产 near_high 只读副本验证：即使 projection 已被旧代码回写，重启也以最后一条
+    DAY_SNAPSHOT 自愈内存估值，不改账本。"""
+    D0, D1 = "2099-01-05", "2099-01-06"
+    with tempfile.TemporaryDirectory(prefix="intraday-a21-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e.update(cash_initial=1_000_000.0, rebalance_tol_pct=0.02, max_single_weight=0.5)
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        b = lambda s, d, t, px: {"symbol": s, "ts": f"{d}T{t}", "open": px,
+                                  "high": px, "low": px, "close": px, "volume": 5e6}
+        K.prime_close_bars(e, D0, [b("sh600000", D0, "15:00:00", 10.0)])
+        prog = K.get_prog(e); prog.update(last_bar_date=D0, prev_day_equity=1_000_000.0); K.set_prog(e, prog)
+        assert K.submit_signal_targets(e, "sig_a21", D0, {"sh600000": 0.3})[0]
+        e.feed_bars([b("sh600000", D1, "09:35:00", 10.2)])
+        e.feed_bars([b("sh600000", D1, "15:00:00", 10.2)])
+        assert e._day_closed == D1
+        snap = json.loads(sql(e.db, "SELECT payload FROM events WHERE type='DAY_SNAPSHOT' ORDER BY id DESC LIMIT 1")[0][0])
+        close_eq = snap["equity"]
+        close_qty = e.pos["sh600000"]["qty"]
+        # 旧行为：D0 prime 把 bars/估值拉回 10.0；新行为：持仓 marks 始终 10.2。
+        K.prime_close_bars(e, D0, [b("sh600000", D0, "15:00:00", 10.0),
+                                   b("sz000001", D0, "15:00:00", 20.0)])
+        assert e.last_price("sh600000") == 10.2 and e.marks["sz000001"] == 20.0
+        assert e.bar_now.strftime("%Y-%m-%d") == D1 and e.trading_day == D1
+        ok, info = K.submit_signal_targets(e, "sig_a21", D0,
+                                           {"sh600000": 0.3, "sz000001": 0.05}, allow_redecide=True)
+        assert ok, info
+        assert e.equity() == close_eq or abs(e.equity() - close_eq) < 0.011, (e.equity(), close_eq)
+        pr = json.loads(sql(e.db, "SELECT v FROM state WHERE k='projection'")[0][0])
+        assert pr["marks"]["sh600000"] == 10.2, pr["marks"]
+        assert e.pos["sh600000"]["qty"] == close_qty
+        assert sql(e.db, "SELECT count(*) FROM events WHERE type='DAY_SNAPSHOT'")[0][0] == 1
+        e.db.close()
+        # 冷启动重放同一投影：D0 再 prime 也不倒退。
+        e2 = Engine(td, cfg_e)
+        assert e2.last_price("sh600000") == 10.2 and abs(e2.equity() - close_eq) < 0.011
+        K.prime_close_bars(e2, D0, [b("sh600000", D0, "15:00:00", 10.0)])
+        assert e2.last_price("sh600000") == 10.2 and abs(e2.equity() - close_eq) < 0.011
+        e2.db.close()
+    out = {"A21_hot_marks": 10.2, "A21_restart_marks": 10.2,
+           "A21_new_symbol_decision_fallback": 20.0, "A21_equity": close_eq,
+           "A21_day_snapshot_count": 1}
+    src = BASE / "state/ledgers/sig_a1de__near_high/ledger.db"
+    if src.exists():
+        with tempfile.TemporaryDirectory(prefix="intraday-a21-prod-copy-") as td:
+            backup_db(src, Path(td) / "ledger.db")
+            cfg_e = C.engine_config_for("sig")
+            (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+            e = Engine(td, cfg_e)
+            snap = json.loads(sql(e.db, "SELECT payload FROM events WHERE type='DAY_SNAPSHOT' ORDER BY id DESC LIMIT 1")[0][0])
+            bad = [(p["symbol"], e.last_price(p["symbol"]), p["last"])
+                   for p in snap["positions"] if abs(e.last_price(p["symbol"]) - p["last"]) > 1e-9]
+            assert not bad, bad[:5]
+            assert abs(e.equity() - snap["equity"]) < 0.011, (e.equity(), snap["equity"])
+            out["A21_production_copy_positions"] = len(snap["positions"])
+            out["A21_production_copy_equity"] = round(e.equity(), 2)
+            out["A21_production_copy_snapshot_equity"] = snap["equity"]
+            e.db.close()
+    return out
+
+
 
 if __name__ == "__main__":
     main()
