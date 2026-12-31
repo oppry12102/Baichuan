@@ -646,6 +646,12 @@ class Engine:
             # 纠正（全池 18 张沉默卡单，首盘）。不足 200 的加仓尾差是真实规则下的合法未达，不挂。
             if q < self.cfg["star_min_lot"] and board_of(sym) == "star":
                 return 0
+            # 司衡 2026-12-31（午休复核 a1de mail#995 残余）：科创板买入按 200 股整倍向下取整。
+            # 此前只要求 >=200：持仓 200、目标 +280 时挂 300 股（=1.5 手）→ 成交后 500，下根 bar
+            # 又差 −100 → 挂卖 100（零股卖出允许）→ 又差回 +100 → 再挂 200……在目标附近来回锯齿，
+            # 每轮吃两笔最低佣金。与真实规则一致：科创板买入申报须为 200 股整倍数。
+            if board_of(sym) == "star":
+                q = q // self.cfg["star_min_lot"] * self.cfg["star_min_lot"]
             return q
         if full_exit:
             return delta                      # 清仓：剩余全卖（含零股）

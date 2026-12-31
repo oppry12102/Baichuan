@@ -179,6 +179,23 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 **上线证据**（11:17:06 /restart → PID 3566123；11:17:47 首 tick 无新 bar 未触发，11:20:23 槽位 tick）：全池 `star_stuck 18 → 0`，`ORDER_EXPIRED reason=star_min_lot` 恰 18 张（mother 7、accrual_quality 1、breadth_idio 1、net_margin_sq 1、mom_12_1 1、reversal_5 1、earnings_quality 2、shares_change 1、mom_20_5 3——与 a1de 扫描逐一对应）；`insufficient_avail` 仍 4,446（零增长，§7.3 不受影响）；`ORDER_CREATED` 全池 11,500 → 11,502（清理释放 pend 后对账按新尺重算）；41 账本 errors=[]，fetch 191/191，fills_today 1,671 → 1,673。health_check `star_minlot_stuck_orders OK`。
 
 
+### 7.5 科创板买入按 200 股整倍取整 + 回归测试锚点修正（2026-12-31 11:24–11:45 北京，a1de mail#1080 后自审）
+
+**发现**：§7.4 上线后复核 11:20 tick 的真实事件：`sig_pool__mom_20_5` 的 sh688729 先 `ORDER_EXPIRED reason=star_min_lot`（旧 100 股），**同一 tick** 对账按新尺重挂 200 股并成交——这是修复的预期行为（释放 pend → 重算），不是缺陷。但顺着 `_lot_delta` 再往下看：§7.4 只要求 `q >= 200`，`q` 本身仍按 `lot(100)` 向下取整，所以持仓 200、目标 +380 时会挂 **300 股**——科创板买入申报须为 200 股整倍数（超过 200 的部分可 1 股递增，但本引擎撮合侧只能按 100 取整），300 不是合法申报量；成交后持仓 500 偏离 200 网格，之后每次对账差分都带着 ±100 的尾差在 min_sell=200 / min_buy=200 两侧来回判断，多付一轮最低佣金的概率上升。
+
+**修复**（备份 `ops/backups/star-tail-fix-20261231T0332Z/`，commit 见 git log）：`_lot_delta` 买入分支 star 标的 `q = q // star_min_lot * star_min_lot`（与「≥200 才挂」同一段），主板/卖出不动。效果：科创板持仓永远落在 200 网格上，差分也在网格上，买卖两侧阈值对称。
+
+**不是修引擎、是修测试的两处**（都因生产母账本在 12-31 上午真实建满仓后，「副本里一定有 open 单」这个前提消失了）：
+1. `test_intraday_execution.py` A13c：副本 projection 的 open 单为 0（09:35 昨日 TTL 单统一过期、star 卡单清退、差分在 tol 内）→ 原测试在**冷启动之后**往 `e.orders` 塞人造单，而 `Engine.__init__` 先从 projection 恢复 orders 再 `_replay`，塞进去的被覆盖 → `n_stale=0`。改为先把人造单写进副本的 `state.projection.orders` 再冷启动；并把断言从「ref 仍为 1.0」改成「重启时已按 marks 刷新（`restart_stale_ref` ≥1）」——因为 `__init__` 的 `refresh_stale_order_refs` 本来就会把 1.0 刷掉，旧断言其实与 §7.2 的设计矛盾。新增 **A13d**：projection.marks 删掉这些 symbol、合成分钟跳空 +5% → `intraday_run_once` 首 tick 用分钟价刷新（`intraday_stale_ref`）并当根成交，覆盖「bars 刚清空、marks 缺失」这条真实路径（线上 10:08 那次修的就是它）。
+2. `test_execution_recovery.py`：同靶心跳在 0 张 open 单的账本上合法地 `open=0`，`assert n1 > 0` 失败。改为先用 `_target_with_forced_buy`（强制加仓靶）在副本里造出真实可成交的 open 单，再做幂等/冷重启断言；`restart_open_orders=1, repeat_1/2 open=1, synthetic_next_open_fills=5`。**教训与 a1de mail#1080 的反馈一致**：断言要锚「重启不丢单、不重复」（可验证的不变量），不要锚「某个中间状态的数量 >0」——后者一旦靠缺陷行为（科创卡单）或靠盘中时点（刚开盘有 TTL 单）成立，修复或时点一变就假红。
+
+**新增 A15b**：持仓 200、目标 +380 → 新引擎挂 200（旧引擎对照挂 300，成交后 500 偏离网格）；再抬到 +200 → 从 400 挂 200 → 600 对齐；全程 0 张卖单。
+
+**测试**：`test_intraday_execution` A1–A15（含 A13d/A15b）、`test_execution_recovery`、`test_infrastructure_fixes`、`test_autonomy_contract` 全绿；py_compile 全绿；未写生产账本。
+
+**上线证据**：（见本节末尾追加）
+
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

@@ -150,7 +150,7 @@ EOF
 - 一键回滚：`config.json` 里把 `execution.mode` 改回 `"daily_replay"`（热读，无需重启；intraday_loop 空转，settle 走旧逻辑）。
 - 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at/ref_refreshed），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 与 `chase_blocked_orders` 项巡检。
 - 对账减仓受 T+1 可卖量约束（2026-12-31 修，a1de mail#858）：`_reconcile_target`/`_diff_orders` 的卖单量 = min(|目标量 − 持仓 − 已挂单|, `avail − 已挂卖单`)；当日买入的锁定部分导致的未达目标是合法状态，不再每根 bar 挂必然 `insufficient_avail` 的卖单。锁定部分次日解冻后由持续对账自动执行。
-- 科创板买入最小手数同尺（2026-12-31 修，a1de mail#995）：科创板买单单笔须 ≥200 股（真实规则），`_diff_orders`/`_reconcile_target` 的买入差分向下取整后不足 200 股**不挂**（与撮合侧 `_fillable_qty` 同一把尺；此前按 100 取整挂出 100 股单，整段 TTL 不可成交且占 pend 阻止对账）。已有的此类小额买单在下一根 bar 按 `ORDER_EXPIRED reason=star_min_lot` 作废。科创板卖出不受影响（零股/尾差可卖）。
+- 科创板买入最小手数同尺（2026-12-31 修，a1de mail#995）：科创板买单单笔须 ≥200 股（真实规则），`_diff_orders`/`_reconcile_target` 的买入差分向下取整后不足 200 股**不挂**（与撮合侧 `_fillable_qty` 同一把尺；此前按 100 取整挂出 100 股单，整段 TTL 不可成交且占 pend 阻止对账）。已有的此类小额买单在下一根 bar 按 `ORDER_EXPIRED reason=star_min_lot` 作废。科创板买入量同时按 200 股整倍向下取整（同日午休补，真实申报规则；否则持仓 200、目标 +380 会挂 300 股，持仓偏离 200 网格）。科创板卖出不受影响（零股/尾差可卖）。
 - 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）

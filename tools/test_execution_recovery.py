@@ -71,10 +71,26 @@ def main():
         before_fills = scalar(e.db, "select count(*) from events where type in ('ORDER_FILLED','ORDER_PART')")
         pos0 = {s_: p_["qty"] for s_, p_ in e.pos.items()}
 
-        ok1, info1 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
+        # 司衡 2026-12-31 午休（a1de mail#1080 回溯）：盘中 11:20 后生产母账本 projection 里 open 单为 0
+        # （昨日 TTL 单 09:35 统一过期、star 卡单清退、对账差分都在 tol 内），「同靶心跳重挂」此时
+        # 合法地产生 0 张新单。恢复测试要锚的是「重启不丢单、不重复」而非「必须有单」：先在临时副本里
+        # 用强制加仓靶（_target_with_forced_buy）造出真实可成交的 open 单，再做幂等/冷重启断言。
+        forced, _add_sym0 = _target_with_forced_buy(e, target, e.equity(), w_boost=0.05)
+        ok1, info1 = K.submit_signal_targets(e, "mother", asof, forced, allow_redecide=True)
         n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
         created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
+        if n1 == 0:
+            # 加仓 5% 仍在 tol_pct(2%) 之上但可能被整手/最低手数吃掉：再抬到 8%
+            forced, _add_sym0 = _target_with_forced_buy(e, target, e.equity(), w_boost=0.08)
+            ok1, info1 = K.submit_signal_targets(e, "mother", asof, forced, allow_redecide=True)
+            n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
+            created1 = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'") - before_orders
         assert ok1 and n1 > 0, (ok1, info1, n1)
+        target = forced
+        before_targets += 1
+        before_accepted += 1
+        before_orders = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'")
+        created1 = 0
         assert scalar(e.db, "select count(*) from targets") == before_targets
         assert scalar(e.db, "select count(*) from events where type='TARGET_ACCEPTED'") == before_accepted
         assert e.cash == before_cash, "decision-close recovery must not create same-day fills"

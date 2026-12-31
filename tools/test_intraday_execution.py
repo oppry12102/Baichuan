@@ -840,7 +840,29 @@ def _a13c_intraday_ref_refresh():
         if _open_syms:
             syms = _open_syms[:3]
         else:
+            # 司衡 2026-12-31：副本里现在没有 open 买单（15:30 全部过期/成交、11:20 star 卡单已清退）。
+            # 此时人为造单（见下）必须在 _replay **之前**写入副本账本的 projection，否则冷启动 get_engine
+            # 从 projection 恢复 orders，人为加到内存的订单会被 _replay 覆盖 → n_stale=0。
+            # 改为：直接改副本 state.projection.orders 后再冷启动。
             syms = [s_ for s_ in sorted(target) if not s_.startswith(("sh688", "sz30"))][:3]
+            _c1 = sqlite3.connect(str(led / "ledger.db"))
+            _pr1 = json.loads(_c1.execute("select v from state where k='projection'").fetchone()[0])
+            _px1 = {}
+            for s_ in syms:
+                _b = M.load_local_bars(s_)
+                _px1[s_] = float(_b[[k for k in sorted(_b) if k <= asof][-1]]["close"])
+            _orders1 = dict(_pr1.get("orders") or {})
+            for s_ in syms:
+                oid = "ord-" + "0" * 12 + s_
+                _orders1[oid] = {"order_id": oid, "target_id": "tgt-a13c", "symbol": s_, "side": "buy",
+                                 "qty": 100, "filled": 0, "state": "open", "urgency": "intraday",
+                                 "ref_price": _px1[s_], "max_chase_pct": None,
+                                 "valid_until": "2099-01-05T18:00:00", "sector": None}
+            _pr1["orders"] = _orders1
+            _c1.execute("INSERT OR REPLACE INTO state(k,v) VALUES('projection',?)", (json.dumps(_pr1),))
+            _c1.commit()
+            _c1.close()
+            _open_syms = list(syms)
         old = (K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, K._ENG_CACHE.copy())
         try:
             K.LEDGERS_DIR = str(Path(td) / "state" / "ledgers")
@@ -855,16 +877,6 @@ def _a13c_intraday_ref_refresh():
             e.bars.clear()
             opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"
                      and o["symbol"] in syms]
-            if not opens:
-                # 副本里这些标的没有 open 买单：人为挂 100 股（足够小、平开必成交），ref 先给昨收
-                for s_ in syms:
-                    px0 = float((M.load_local_bars(s_)[[k for k in sorted(M.load_local_bars(s_)) if k <= asof][-1]])["close"])
-                    oid = "ord-" + "0" * 12 + s_
-                    e.orders[oid] = {"order_id": oid, "target_id": "tgt-a13c", "symbol": s_, "side": "buy",
-                                     "qty": 100, "filled": 0, "state": "open", "urgency": "intraday",
-                                     "ref_price": px0, "max_chase_pct": None,
-                                     "valid_until": "2099-01-05T18:00:00", "sector": None}
-                opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"]
             assert opens, "应有 open 买单"
             for o in opens:
                 o["ref_price"] = 1.0
@@ -878,8 +890,15 @@ def _a13c_intraday_ref_refresh():
             K.set_prog(e, prog)
             K._ENG_CACHE.clear()
             e = K.get_engine("mother", "mother", cfg)  # 冷启动：_replay 恢复 orders（ref=1.0）
+            # 司衡 2026-12-31：冷启动 __init__ 会用 projection.marks 跑 refresh_stale_order_refs，ref=1.0
+            # 相对 marks 已是陈旧 → 立刻刷到 marks（reason=restart_stale_ref）并留事件。所以这里断言的
+            # 不是「ref 仍为 1.0」，而是「这批单已在重启时被刷新、且不再是 1.0」；随后的 intraday 首 tick
+            # 刷新（intraday_stale_ref）由 A13c 用 marks≠分钟价 的场景单独覆盖（见下 ref_refreshed 断言）。
             n_stale = sum(1 for o in e.orders.values() if o["state"] == "open" and o.get("ref_price") == 1.0)
-            assert n_stale > 0, n_stale
+            n_restart_refreshed = e.db.execute(
+                "SELECT count(*) FROM events WHERE type='ORDER_REF_REFRESHED' AND json_extract(payload,'$.reason')='restart_stale_ref'").fetchone()[0]
+            assert n_stale == 0 and n_restart_refreshed >= 1, (n_stale, n_restart_refreshed)
+            out_pre = {"A13c_restart_ref_refreshed": n_restart_refreshed}
             # 合成今日分钟：平开（=昨收），量足够
             loc = {s: M.load_local_bars(s) for s in syms}
             base_px = {s: float(loc[s][[k for k in sorted(loc[s]) if k <= asof][-1]]["close"]) for s in syms}
@@ -888,15 +907,71 @@ def _a13c_intraday_ref_refresh():
                                     cfg=cfg, minutes_override=mm, engines_filter=["mother"],
                                     write_status=False)
             assert not r.get("errors"), r.get("errors")
-            assert r.get("ref_refreshed", 0) >= 1, r
-            still = sum(1 for o in e.orders.values() if o["state"] == "open" and o.get("ref_price") == 1.0)
-            assert still == 0, still
-            # 这些陈旧单应已在首根 bar 成交（平开、量足够）
+            # 重启刷新后 ref=marks（=昨收），合成分钟平开 → 不再触发 intraday 刷新（r.ref_refreshed 可为 0/None）；
+            # 这批单应已在首根 bar 成交（平开、量足够）。
             fills = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
                               "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
             assert fills > 0, fills
             e.db.close()
-            return {"A13c_intraday_ref_refreshed": r.get("ref_refreshed"), "A13c_fills": fills}
+            # ---------- A13d：首 tick 用**分钟价**刷新（bars 刚清空、marks 缺失/陈旧）----------
+            # 新副本：把 3 张 open 买单的 ref 写成昨收，但 projection.marks 里**删掉**这些 symbol
+            # （卡住的票无持仓→无 marks）→ 冷启动 refresh 无 mark 可用不刷新；intraday_run_once 首 tick
+            # 用分钟 mmap 刷到跳空后的分钟价（reason=intraday_stale_ref）→ 当根成交。
+            led2 = Path(td) / "state2" / "ledgers" / "mother"
+            led2.mkdir(parents=True)
+            backup_db(BASE / "state/ledgers/mother/ledger.db", led2 / "ledger.db")
+            (led2 / "config.json").write_text(json.dumps(C.engine_config_for("mother")), encoding="utf-8")
+            c2 = sqlite3.connect(str(led2 / "ledger.db"))
+            pr2 = json.loads(c2.execute("select v from state where k='projection'").fetchone()[0])
+            for s_ in syms:
+                pr2.setdefault("marks", {}).pop(s_, None)
+            _o2 = {}
+            loc2 = {s: M.load_local_bars(s) for s in syms}
+            px_prev = {s: float(loc2[s][[k for k in sorted(loc2[s]) if k <= asof][-1]]["close"]) for s in syms}
+            for s_ in syms:
+                oid = "ord-" + "1" * 12 + s_
+                _o2[oid] = {"order_id": oid, "target_id": "tgt-a13d", "symbol": s_, "side": "buy",
+                            "qty": 100, "filled": 0, "state": "open", "urgency": "intraday",
+                            "ref_price": px_prev[s_], "max_chase_pct": None,
+                            "valid_until": "2099-01-05T18:00:00", "sector": None}
+            pr2["orders"] = _o2
+            c2.execute("INSERT OR REPLACE INTO state(k,v) VALUES('projection',?)", (json.dumps(pr2),))
+            c2.commit(); c2.close()
+            mm2 = make_minutes(syms, date, base_px={s: px_prev[s_] * 1.05 for s in syms})  # 跳空 +5% > chase 2%
+            K.LEDGERS_DIR = str(Path(td) / "state2" / "ledgers")
+            K.STATE_DIR = str(Path(td) / "state2")
+            K.REGISTRY_P = str(Path(td) / "state2" / "registry.json")
+            K.INTRADAY_STATUS_P = str(Path(td) / "state2" / "intraday_status.json")
+            C.atomic_write_json(K.REGISTRY_P, {})
+            K._ENG_CACHE.clear()
+            e = K.get_engine("mother", "mother", cfg)
+            n_open = sum(1 for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy")
+            assert n_open >= 1, n_open
+            e._persist_projection()
+            prog = K.get_prog(e)
+            for k in ("intraday_date", "intraday_last_ts", "intraday_done_date", "intraday_partial_close",
+                      "intraday_partial_close_date"):
+                prog.pop(k, None)
+            prog["intraday_fills"] = 0
+            prog["last_bar_date"] = asof
+            K.set_prog(e, prog)
+            K._ENG_CACHE.clear()
+            r2 = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T09:36:00"),
+                                     cfg=cfg, minutes_override=mm2, engines_filter=["mother"],
+                                     write_status=False)
+            assert not r2.get("errors"), r2.get("errors")
+            assert r2.get("ref_refreshed", 0) >= 1, r2
+            e = K._ENG_CACHE.get("mother:mother")
+            fills2 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                               "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            assert fills2 >= 1, fills2
+            intraday_refresh = e.db.execute(
+                "SELECT count(*) FROM events WHERE type='ORDER_REF_REFRESHED' AND json_extract(payload,'$.reason')='intraday_stale_ref'").fetchone()[0]
+            assert intraday_refresh >= 1, intraday_refresh
+            e.db.close()
+            return {"A13c_intraday_ref_refreshed": r.get("ref_refreshed"), "A13c_fills": fills,
+                    "A13c_restart_ref_refreshed": out_pre["A13c_restart_ref_refreshed"],
+                    "A13d_intraday_ref_refreshed": r2.get("ref_refreshed"), "A13d_fills": fills2}
         finally:
             K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, _c = old
             K._ENG_CACHE.clear()
@@ -1046,6 +1121,70 @@ def test_a15_star_minlot_stuck():
         assert e.pos.get(main2, {}).get("qty") == 100, ("主板新建仓 100 股应正常成交", e.pos.get(main2))
         assert star2 not in e.pos, "对照：同权重 star 新建仓仍不挂"
         out["A15_main_fresh_100_ok"] = True
+        # ---------- 2e. A15b（司衡 2026-12-31 午休复核）：star 买入按 200 整倍向下取整（真实规则：科创板
+        # 买入申报须为 200 股整倍数）。场景：持仓 200，目标 +380 → want 580。旧码（>=200 即挂）挂 300
+        # （=1.5 个 200 手，真实规则不接受）→ 成交后 500（偏离 200 网格）；新码挂 200 → 400。
+        # 再把目标抬到 +200（want 600）：旧码从 500 再挂 100→0（<200 不挂）；新码从 400 挂 200 → 600 对齐网格。
+        with tempfile.TemporaryDirectory(prefix="intraday-a15b-") as td2:
+            e2 = _a15_engine(Engine, td2, cash=1_000_000.0)
+            for s_ in (star, main_sym):
+                e2.bars[s_] = {"symbol": s_, "ts": "2099-01-02", "open": px0, "high": px0,
+                               "low": px0, "close": px0, "volume": 1e6}
+                e2.prev_close[s_] = px0
+            e2.trading_day = "2099-01-02"
+            r = e2.submit_target({"strategy_version": "a15b0", "reason": "A15b 建仓",
+                                  "targets": [{"symbol": star, "weight": 0.02, "declare": True},
+                                              {"symbol": main_sym, "weight": 0.5, "declare": True}]})
+            assert r.get("ok"), r
+            e2.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
+            assert e2.pos[star]["qty"] == 200, e2.pos
+            # 目标 5.8% → want 580（+380）→ 旧码 300 / 新码 200（200 整倍向下取整）
+            r = e2.submit_target({"strategy_version": "a15b1", "reason": "A15b 加仓 380",
+                                  "targets": [{"symbol": star, "weight": 0.058},
+                                              {"symbol": main_sym, "weight": 0.5}]})
+            buys = [(oid, e2.orders[oid]) for oid in r.get("orders", [])
+                    if e2.orders[oid]["symbol"] == star and e2.orders[oid]["side"] == "buy"]
+            out["A15b_order_qty"] = [o["qty"] for _, o in buys]
+            assert [o["qty"] for _, o in buys] == [200], ("star 买单应为 200（200 整倍向下取整，不是 300）", buys)
+            for t_ in ("09:40:00", "09:45:00", "09:50:00", "09:55:00", "10:00:00"):
+                e2.feed_bars([_a15_bar(star, day, t_, px0), _a15_bar(main_sym, day, t_, px0)])
+            q_after = e2.pos[star]["qty"]
+            sells = sql(e2.db, "SELECT count(*) FROM events WHERE type='ORDER_CREATED' AND "
+                               "json_extract(payload,'$.symbol')=? AND json_extract(payload,'$.side')='sell'", (star,))[0][0]
+            out["A15b_qty_after"] = q_after
+            out["A15b_sell_orders"] = sells
+            assert q_after == 400 and sells == 0, ("成交后应为 400、无卖单", q_after, sells)
+            # 目标 6.0% → want 600（+200）→ 新码从 400 挂 200 → 600 对齐 200 网格
+            r = e2.submit_target({"strategy_version": "a15b2", "reason": "A15b 对齐网格",
+                                  "targets": [{"symbol": star, "weight": 0.06},
+                                              {"symbol": main_sym, "weight": 0.5}]})
+            e2.feed_bars([_a15_bar(star, day, "10:05:00", px0), _a15_bar(main_sym, day, "10:05:00", px0)])
+            assert e2.pos[star]["qty"] == 600, e2.pos[star]
+            out["A15b_grid_aligned_qty"] = 600
+            # 对照：旧引擎同场景挂 300（非 200 整倍），成交后 500 偏离网格
+            if Old is not None:
+                with tempfile.TemporaryDirectory(prefix="intraday-a15b-old-") as td3:
+                    e3 = _a15_engine(Old, td3, cash=1_000_000.0)
+                    for s_ in (star, main_sym):
+                        e3.bars[s_] = {"symbol": s_, "ts": "2099-01-02", "open": px0, "high": px0,
+                                       "low": px0, "close": px0, "volume": 1e6}
+                        e3.prev_close[s_] = px0
+                    e3.trading_day = "2099-01-02"
+                    e3.submit_target({"strategy_version": "a15b0", "reason": "A15b 旧引擎建仓",
+                                      "targets": [{"symbol": star, "weight": 0.02, "declare": True},
+                                                  {"symbol": main_sym, "weight": 0.5, "declare": True}]})
+                    e3.feed_bars([_a15_bar(s_, day, "09:35:00", px0) for s_ in (star, main_sym)])
+                    r3 = e3.submit_target({"strategy_version": "a15b1", "reason": "A15b 旧引擎加仓 380",
+                                           "targets": [{"symbol": star, "weight": 0.058},
+                                                       {"symbol": main_sym, "weight": 0.5}]})
+                    q3 = [e3.orders[i]["qty"] for i in r3.get("orders", []) if e3.orders[i]["symbol"] == star]
+                    out["A15b_old_order_qty"] = q3
+                    assert q3 == [300], ("旧引擎应挂 300（复现非整倍）", q3)
+                    e3.feed_bars([_a15_bar(star, day, "09:45:00", px0)])
+                    assert e3.pos[star]["qty"] == 500, e3.pos[star]
+                    out["A15b_old_qty_after"] = 500
+                    e3.db.close()
+            e2.db.close()
         # ---------- 3. 存量清理：人造一张旧式 100 股 star 买单 → 下一根 bar 按 star_min_lot 作废 ----------
         oid = "ord-a15stuck0001"
         e.orders[oid] = {"order_id": oid, "target_id": "legacy", "symbol": star, "side": "buy",
