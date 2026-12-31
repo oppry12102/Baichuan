@@ -158,6 +158,7 @@ def intraday_loop():
     15:00 分钟 bar 喂入后 Engine 自动 _on_day_close 写 DAY_SNAPSHOT；15:30 settle 只补 perf。
     """
     done_slot = {"date": None, "ts": None}
+    close_retry = {"date": None, "at": 0.0}   # 残留B：未确认 15:00 末根的重抓节流（≥60s 一次）
     while True:
         sleep_s = 20
         try:
@@ -168,7 +169,13 @@ def intraday_loop():
             slot = _bar_slot(now, ex["bar_minutes"])
             if (ex["mode"] == "intraday" and K.intraday_now() and slot
                     and not RUN_STATE["busy"]):
-                if done_slot["ts"] == slot:
+                # 15:05 后因 15:00 未确认而留在重试点上时，最多每 60s 重抓一次
+                # （refresh_close_minutes 会并发重抓全部标的，不能 20s 一哄而上）
+                retry_wait = (slot[11:19] >= "15:00:00"
+                              and now.strftime("%H:%M:%S") >= "15:05:00"
+                              and close_retry["date"] == slot[:10]
+                              and (time.time() - close_retry["at"]) < 60.0)
+                if done_slot["ts"] == slot or retry_wait:
                     pass  # 本槽位已处理（分钟 bar 每 5 分钟才新增一根）
                 else:
                     r = K.intraday_run_once(cfg=cfg, allow_net=True, now=now)
@@ -180,13 +187,23 @@ def intraday_loop():
                     n_eng = len(r.get("engines") or {})
                     all_done = (not r.get("skipped") and n_eng > 0
                                 and len(r.get("skipped_done") or []) >= n_eng and not errs)
-                    # 只有「确实喂入了 bar」「全部账本已在 15:00 完成」「节假日无指数分钟」
-                    # 才记槽位；供应端还没吐出某根分钟 bar 时 bars_fed=0，下一 tick 重试
-                    if (r.get("bars_fed", 0) > 0 or all_done
+                    cu = int(r.get("close_unconfirmed") or 0)
+                    late = (slot[11:19] >= "15:00:00"
+                            and now.strftime("%H:%M:%S") >= "15:05:00")
+                    if late:
+                        # a1de mail#2546 残留B：仍有未确认 15:00 末根（r.close_unconfirmed>0）时不标
+                        # done，节流重抓 15:05 新浪末根；若整天没确认成，settle 的
+                        # advance_engine_bars 走 intraday_partial_close 用官方日线补喂 15:00
+                        # （宁可晚、不可错）。确认全了才收 15:00 槽位。
+                        if cu:
+                            close_retry = {"date": slot[:10], "at": time.time()}
+                        else:
+                            done_slot = {"date": slot[:10], "ts": slot}
+                            close_retry = {"date": None, "at": 0.0}
+                    elif (r.get("bars_fed", 0) > 0 or all_done
                             or r.get("skipped") == "no_index_minutes"):
-                        done_slot = {"date": slot[:10], "ts": slot}
-                    # 15:05 后不再等 15:00 槽位（15:30 settle 会兜底补 perf row）
-                    if slot[11:19] >= "15:00:00" and now.strftime("%H:%M:%S") >= "15:05:00":
+                        # 只有「确实喂入了 bar」「全部账本已在 15:00 完成」「节假日无指数分钟」
+                        # 才记槽位；供应端还没吐出某根分钟 bar 时 bars_fed=0，下一 tick 重试
                         done_slot = {"date": slot[:10], "ts": slot}
         except Exception as e:
             try:

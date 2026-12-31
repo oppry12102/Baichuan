@@ -263,20 +263,26 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
     原始值写入 close_correction，绝不无痕覆盖。返回全部已确认末根，
     corrections 单独标出需同 ts 校正者；已日切账本由 _day_closed 门挡住。
     """
-    out, corrections, meta = {}, {}, {"confirmed": 0, "failed": 0, "sources": {}}
+    out, corrections, meta = {}, {}, {"confirmed": 0, "failed": 0, "sources": {},
+                                      "errors": {}, "cache_fallback": []}
     def _one(sym):
         bars, src, err = fetch_minutes(sym, date, scale=scale, timeout=timeout,
                                        retries=retries, source="sina")
         if bars is None:
+            # 观澜 a1de mail#2546 残留A：15:05 重抓失败绝不回退盖章。旧代码把 15:00:0x 写下的
+            # 未收口旧缓存末根当作「已确认」盖 close_confirmed_at/close_source=sina 并喂进引擎，
+            # 让陈旧值写进不可变 DAY_SNAPSHOT 且无任何失败痕迹。失败就报 failed + errors，
+            # 由调用方推迟到官方日线（settle 的 intraday_partial_close）补喂。
             cached = read_cached(date, sym) or []
-            bars, src = list(cached), "cache"
+            return sym, None, {"error": err or "no_minutes",
+                               "cache_fallback": bool(cached)}
         if not bars:
-            return sym, None, {"error": err or "no_minutes"}
+            return sym, None, {"error": "no_minutes"}
         last = bars[-1]
         if str(last.get("ts")) != date + "T15:00:00":
             return sym, None, {"error": "missing_15:00"}
         confirmed = dict(last)
-        confirmed["src"] = "sina"
+        confirmed["src"] = src or "sina"
         correction = None
         official = (daily_map or {}).get(sym, {}).get(date)
         if official and not is_official_daily_bar(official):
@@ -313,6 +319,19 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
         for sym, last, correction in ex.map(_one, sorted(set(symbols))):
             if last is None:
                 meta["failed"] += 1
+                einfo = correction or {}
+                meta["errors"][sym] = str(einfo.get("error") or "failed")[:160]
+                if einfo.get("cache_fallback"):
+                    meta["cache_fallback"].append(sym)
+                # 失败留痕（不写 close_confirmed_at）：缓存文件只记失败标记，末根与 close_source 不动。
+                try:
+                    fdoc = C.read_json(cache_path(date, sym), {}) or {}
+                    if isinstance(fdoc, dict) and fdoc:
+                        fdoc["close_confirm_failed_at"] = C.now_bj().isoformat()
+                        fdoc["close_confirm_error"] = meta["errors"][sym]
+                        C.atomic_write_json(cache_path(date, sym), fdoc)
+                except Exception:  # noqa: BLE001
+                    pass
                 continue
             meta["confirmed"] += 1
             src = last.get("src") or "sina"
@@ -478,11 +497,26 @@ def close_confirmation_summary(date, syms=None):
     corrected = 0
     close_aligned = 0
     volume_aligned = 0
+    n_failed = 0
+    n_cache_fallback = 0
+    failed_syms = []
     official_sources = {}
     non_official_sources = {}
+    close_sources = {}
     for s in sorted(set(str(x).lower() for x in syms)):
         doc = C.read_json(cache_path(date, s), None)
-        if not isinstance(doc, dict) or not doc.get("close_confirmed_at"):
+        if not isinstance(doc, dict):
+            continue
+        if not doc.get("close_confirmed_at"):
+            if doc.get("close_confirm_failed_at"):
+                n_failed += 1
+                failed_syms.append(s)
+            continue
+        # a1de mail#2546：close_source=='cache' 是「读旧缓存盖章」，不算确认。
+        csrc = str(doc.get("close_source") or doc.get("source") or "sina").lower()
+        close_sources[csrc] = close_sources.get(csrc, 0) + 1
+        if csrc == "cache":
+            n_cache_fallback += 1
             continue
         confirmed += 1
         cc = doc.get("close_correction") or None
@@ -500,10 +534,12 @@ def close_confirmation_summary(date, syms=None):
             non_official_sources[src or "none"] = non_official_sources.get(src or "none", 0) + 1
     out = {"date": date, "n_confirmed": confirmed, "n_corrected": corrected,
            "close_aligned": close_aligned, "volume_aligned": volume_aligned,
+           "n_failed": n_failed, "failed_symbols": failed_syms[:40],
+           "n_cache_fallback": n_cache_fallback,
            "official_sources": official_sources,
            "non_official_official_source": non_official_sources,
            "self_referential": bool(non_official_sources),
-           "close_source": {}}
+           "close_source": close_sources}
     if confirmed:
         v = validate_against_daily(date, syms)
         out["validate"] = {k: v[k] for k in ("checked", "mismatch", "skipped_non_official")}

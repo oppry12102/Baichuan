@@ -195,3 +195,40 @@ mkt EOD 批量（12-31 实测 16:25:14）与 d093 当日行（16:32）尚未入�
 回归：`tools/test_close_align.py` 新增 F（sina/无 src 不作权威）、G（prime 只认官方）、H（validate 跳过非官方）、
 I（端到端 15:05 官方未到 → 快照 mark == 15:05 重抓真值，且不写 sina 聚合当日行）、J（allow_sina_fill=False 不占 tail/flog，
 后续 ensure_bars 仍能补）；原 11 个回归（含 test_intraday_execution A1–A21）全过。备份 `ops/backups/close-selfref-<UTC>/`。
+
+## 10. 收盘确认三条残留：失败回退不盖章 / 未确认不喂 15:00 / 冒烟文件重算（a1de mail#2546）
+
+观澜复核 a7e2cf0 主线通过，报 3 条残留（均隔离复现）：
+
+**A（最要紧）15:05 重抓失败回退照常盖章**：`minute.refresh_close_minutes` 在 `bars is None` 时
+`read_cached` 旧缓存却照常 `close_confirmed_at`/`close_source="sina"`/`meta.confirmed+=1,failed=0`
+→ 15:00:0x 的未收口末根被盖章「已确认」写进不可变 DAY_SNAPSHOT，而所有冒烟判据都绿。
+修：`bars is None` → `meta.failed+=1`、`meta.errors[sym]`、`cache_fallback` 名单；缓存文件只写
+`close_confirm_failed_at` + `close_confirm_error`，**不写** `close_confirmed_at`、不动末根/`close_source`；
+`confirmed["src"]` 改为 `src`（不再硬写 sina）。`close_confirmation_summary` 增 `n_failed`/`failed_symbols`/
+`n_cache_fallback`/`close_source` 分布，`close_source=='cache'` 的旧式盖章不计 `n_confirmed`。
+
+**B 未确认不许喂 15:00**：重抓成功但末根≠15:00（或失败）时，旧代码仍把 mmap 里 15:00:2x 写的旧 15:00 行
+喂引擎写 11.53 快照，`intraday_loop` 15:05 后无条件标 done、整天不重试。
+修：`intraday_run_once` 记录本 tick `close_confirmed_syms=set(corrected)`；对每个账本，若它当日有
+15:00:00 末根的标的中任一不在该集合 → `deferred_close=True`，该账本 `ts>=15:00:00` 一行都不喂
+（`intraday_last_ts` 停 14:55、不写 `intraday_done_date`），返回 `close_deferred`（账本）与
+`close_unconfirmed`（标的）；`intraday_status` 记 `close_unconfirmed`/`close_unconfirmed_syms`/`close_deferred`。
+`server.intraday_loop`：15:05 后仅当 `r.close_unconfirmed==0` 才收 15:00 槽位；否则节流 ≥60s 重抓一次。
+整天没确认成 → 15:30 settle 的 `advance_engine_bars` 走既有 `intraday_partial_close`，用**官方日线** close
+补喂 15:00（探针已证 mark=官方 close、`exec_path=intraday_partial_close`）。
+`minutes_override` 测试路径 `close_confirmed_syms=None` → 旧行为不变。
+
+**C 冒烟文件时点**：`state/close_confirmation_<date>.json` 只在 15:05 写一次，官方日线 16:25 才入库 →
+`validate.checked=0` 永不重算。修：`settle` 在 `ensure_bars` 之后重写该文件（`written_by="settle"`；
+无确认也无失败且无旧文件时不为历史日新建）；`tools/health_check.py` I0 段现场 `validate_against_daily(asof)`
+叠 `validate_live` 显示（只读），`failed>0`/`cache` 来源/`validate_live.mismatch!=0` → WARN。
+
+**01-04 15:05 验收口径（更新）**：① `close_confirmation_2027-01-04.json` `self_referential=false` 且
+`non_official_official_source` 空；② `n_failed=0`、无 `failed_symbols`、`close_source` 无 `cache`、
+`validate_live.mismatch=0`；③ 官方 16:25 入库后 settle 重写的文件 `validate.checked>0` 且 mismatch=0；
+④ DAY_SNAPSHOT mark 与分钟 close 一致；若发生重抓失败 → 当日出现 `exec_path=intraday_partial_close`
+（mark=官方 close 而非 11.53）、`intraday_status.close_unconfirmed` 有名单、`close_confirmation*.json` n_failed>0。
+
+回归：新 `tools/test_close_confirm_residuals.py`（timeout / missing_15:00 两支 + settle 补喂 + summary 重算 +
+cache 盖章不算确认）；原 12 个回归（含 test_intraday_execution A1–A21）全过。备份 `ops/backups/close-confirm-fail-<UTC>/`。

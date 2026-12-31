@@ -298,19 +298,37 @@ def check():
         ccp = os.path.join(BASE, "state", f"close_confirmation_{asof}.json")
         if asof and os.path.exists(ccp):
             cc = C.read_json(ccp, {}) or {}
+            # a1de mail#2546 残留C：文件只在 15:05 写过一次，官方日线 16:25 才入库 →
+            # 文件里的 validate 永远是 checked=0。只读现场重算 validate 叠加显示，不改文件。
+            try:
+                import minute as MIN
+                live_v = MIN.validate_against_daily(asof)
+                cc = dict(cc, validate_live={k: live_v[k] for k in
+                                             ("checked", "mismatch", "skipped_non_official")})
+            except Exception as e:  # noqa: BLE001
+                cc["validate_live"] = {"error": f"{type(e).__name__}: {e}"[:120]}
             n_conf = int(cc.get("n_confirmed") or 0)
             bad_src = cc.get("self_referential") or bool(cc.get("non_official_official_source"))
             vm = (cc.get("validate") or {}).get("mismatch")
+            vml = (cc.get("validate_live") or {}).get("mismatch")
             lvl = OK
-            if bad_src or (vm not in (None, 0)):
+            n_fail = int(cc.get("n_failed") or 0)
+            n_cfb = int(cc.get("n_cache_fallback") or 0)
+            cs = cc.get("close_source") or {}
+            cache_src = int(cs.get("cache") or 0) if isinstance(cs, dict) else 0
+            if bad_src or (vm not in (None, 0)) or (vml not in (None, 0)) or n_fail or cache_src:
                 lvl = WARN
             if bad_src and n_conf > 0:
                 lvl = FAIL
             add("close_confirmation", lvl,
                 f"date={asof} confirmed={n_conf} corrected={cc.get('n_corrected')} "
                 f"close_aligned={cc.get('close_aligned')} volume_aligned={cc.get('volume_aligned')} "
+                f"failed={n_fail} cache_fallback={max(n_cfb, cache_src)} "
+                f"close_source={cs} "
                 f"official_sources={cc.get('official_sources')} "
-                f"non_official={cc.get('non_official_official_source')} validate_mismatch={vm}")
+                f"non_official={cc.get('non_official_official_source')} validate_mismatch={vm} "
+                f"validate_live={cc.get('validate_live')} "
+                f"written_at={cc.get('written_at')} by={cc.get('written_by') or 'intraday'}")
     except Exception as e:
         add("close_confirmation", WARN, f"{type(e).__name__}: {e}")
 

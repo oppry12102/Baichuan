@@ -746,6 +746,19 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         # 往前多拉 20 个自然日兜底 prev_close
         start_for_engine = (datetime.strptime(start_for_engine, "%Y-%m-%d") - timedelta(days=20)).strftime("%Y-%m-%d")
         panels = M.build_panels(all_syms, start_for_engine, asof, cfg=cfg, allow_net=True)
+        # 残留C（a1de mail#2546）：state/close_confirmation_<date>.json 只在 15:05 写一次，
+        # 那一刻官方日线（mkt 16:25 / d093 16:32）未入库 → validate.checked=0 永不重算，
+        # health/验收看不到残差。settle 时 ensure_bars 已把官方日线入库，这里重写该文件
+        # （只读分钟缓存与本地日线，不动账本）；该日无确认记录且无文件时不新建（历史日不受影响）。
+        try:
+            ccp = os.path.join(STATE_DIR, f"close_confirmation_{asof}.json")
+            summ_c = MIN.close_confirmation_summary(asof)
+            if summ_c.get("n_confirmed") or summ_c.get("n_failed") or os.path.exists(ccp):
+                C.atomic_write_json(ccp, dict(summ_c, written_at=C.now_bj().isoformat(),
+                                              written_by="settle"))
+        except Exception:  # noqa: BLE001
+            write_status(close_confirmation_refresh_error="see settle")
+
         # 若 min_lbd 早于 start_for_engine（停机很久），按缺口再补
         raw_by_sym = panels["raw_by_sym"]
         bench_close = {d: idx_bars[d]["close"] for d in idx_bars if d in idx_bars}
@@ -1489,6 +1502,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
         # 15:00 集合竞价未收口时不日切；15:05+ 重抓新浪末根并用 mkt 官方 close 校正。
         close_confirmed = (date < now.strftime("%Y-%m-%d") or cur_hms0 >= ex["close_confirm_hms"])
         close_corrections = {}
+        # a1de mail#2546 残留B：本 tick 是否已拿到「15:05 重抓成功」的 15:00 末根集合。
+        # None = 未走确认（minutes_override 测试路径 / 未到 15:05）→ 保持旧行为；
+        # set() = 已确认集合：15:00 末根只有在该集合内的标的才可喂引擎，
+        # 任何未确认标的（重抓失败/缺 15:00）所在账本整日推迟 →
+        # settle 的 advance_engine_bars 走 intraday_partial_close 用官方日线补喂（宁可晚、不可错）。
+        close_confirmed_syms = None
         if close_confirmed and need_min_ts and need_min_ts[11:19] >= "15:00:00":
             close_syms = sorted(need_syms)
             if minutes_override is None:
@@ -1501,6 +1520,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 corrected, close_meta = MIN.refresh_close_minutes(
                     close_syms, date, scale=ex["bar_minutes"], timeout=ex["fetch_timeout_s"],
                     retries=ex["fetch_retries"], workers=ex["fetch_workers"], daily_map=daily_map)
+                close_confirmed_syms = set(corrected)
                 # 返回值含所有重抓末根；只有 close_correction 非空才允许同 ts 重喂。
                 close_corrections = {s: b for s, b in corrected.items()
                                      if (close_meta.get("corrections") or {}).get(s)}
@@ -1533,6 +1553,19 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 res["skipped_done"].append(key)
                 continue
             last_ts = prog.get("intraday_last_ts") if prog.get("intraday_date") == date else None
+            # 该账本当日有分钟数据的标的里若还有未确认 15:00 末根的 → 整日推迟 15:00 批
+            deferred_close = False
+            if close_confirmed_syms is not None:
+                # 本账本「当日应有 15:00 末根」的标的：mmap 里有 15:00:00（success 或旧缓存）
+                # OR 已在 refresh 的重抓名单里（成功返回或失败）；只有「本 tick 真拿到 15:00 重抓」
+                # 的标的可喂。重被抓到的（成功或失败）而未确认 → 该账本 15:00 整批推迟，
+                # 避免 15:00:0x 的陈旧未收口末根写进不可变 DAY_SNAPSHOT；重抓里根本没有的标的
+                # （如 12-31 那 5 只无分钟缓存）不拖累账本。
+                day_syms_e = [s for s in syms
+                              if s in close_confirmed_syms
+                              or any(str(mb.get("ts") or "") == f"{date}T15:00:00"
+                                     for mb in (mmap.get(s) or []))]
+                deferred_close = any(s not in close_confirmed_syms for s in day_syms_e)
             # 汇总本账本各标的已完成分钟 ts（升序）
             by_ts = {}
             for s in syms:
@@ -1547,9 +1580,12 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                         continue
                     if ts[11:19] >= "15:00:00" and not close_confirmed:
                         continue
+                    if deferred_close and ts[11:19] >= "15:00:00":
+                        continue
                     by_ts.setdefault(ts, []).append((s, mb))
             if not by_ts:
-                res["engines"][key] = {"fed_ts": 0, "fills": 0, "last_ts": last_ts}
+                res["engines"][key] = {"fed_ts": 0, "fills": 0, "last_ts": last_ts,
+                                       **({"close_deferred": True} if deferred_close else {})}
                 continue
             # prime 昨收：本日首次 tick，或盘中重启后 Engine 内存 bars 已被 _replay 清空
             need_prime = (prog.get("intraday_date") != date) or (not e.bars)
@@ -1614,12 +1650,19 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 set_prog(e, prog)
             res["engines"][key] = {"fed_ts": fed_ts, "fills": fills_tick,
                                    "last_ts": prog.get("intraday_last_ts"),
-                                   "done": prog.get("intraday_done_date") == date}
+                                   "done": prog.get("intraday_done_date") == date,
+                                   **({"close_deferred": True} if deferred_close else {})}
             res["bars_fed"] += fed_ts
             res["fills"] += fills_tick
         res["total_fills_today"] = sum(int((get_prog(e).get("intraday_fills") or 0))
                                        for e, _, _ in engs.values()
                                        if get_prog(e).get("intraday_date") == date)
+        # 残留B：被推迟（15:00 未确认）的账本清单 + 未确认标的（供 intraday_loop 决定是否重试槽位）
+        res["close_deferred"] = sorted(k for k, v in res["engines"].items()
+                                       if v.get("close_deferred"))
+        res["close_unconfirmed"] = sorted(
+            s for s in (need_syms if close_confirmed_syms is not None else set())
+            if s not in (close_confirmed_syms or set()))
         if write_status:
             write_intraday_status(date=date, phase="idle",
                                   last_bar_ts=max([v.get("last_ts") or "" for v in res["engines"].values()] or [""]) or None,
@@ -1629,5 +1672,8 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                                   fetch=fmeta,
                                   ref_refreshed=int(res.get("ref_refreshed") or 0) or None,
                                   close_confirmed=close_confirmed,
-                                  close_corrections=len(close_corrections))
+                                  close_corrections=len(close_corrections),
+                                  close_unconfirmed=len(res["close_unconfirmed"]),
+                                  close_unconfirmed_syms=res["close_unconfirmed"][:20],
+                                  close_deferred=res["close_deferred"])
         return res
