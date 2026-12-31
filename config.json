@@ -35,7 +35,7 @@
     "max_order_notional_pct": 0.0,
     "bar_stale_freeze_seconds": 86400,
     "rebalance_tol_lots": 1,
-    "rebalance_tol_pct": 0.005
+    "rebalance_tol_pct": 0.02
   },
   "mother": {
     "cash_initial": 50000000.0,

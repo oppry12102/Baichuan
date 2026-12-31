@@ -134,6 +134,29 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 
 **未改**：`max_chase_pct_default=2%`、TTL 8h、`_diff_orders` 提交路径（settle 后挂单 23:30 过期，次日首 tick 必走 `_reconcile`，已被本修复覆盖）。a1de 建议的「TTL 缩到 30–60 分钟」与「target_reconcile 单放宽追价」未采纳：前者会让日线回放口径下的对账单在下一根 bar 前过期（与 v1.2.7 同一组参数两种行为的老问题同构），后者把价格约束从规则里拿掉——现在的修法是「用正确的价格基准挂单」而不是「放宽约束」。
 
+### 7.3 T+1 锁定仓对账卖单风暴 + 对账阈值（2026-12-31 10:20–10:40 北京，a1de mail#858 / e62e mail#888/#892）
+
+**现象**（只读事件账，零卖出成交、零费用损耗）：全池 42 账本 `ORDER_EXPIRED reason=insufficient_avail` 从 10:20 的 2,958 张涨到 10:36 的 4,351 张并持续增长；mother 726 张、near_high 68 张。同一标的每根 5 分钟 bar `create(sell 100~700 股) → expire(insufficient_avail) → create` 循环。
+
+**根因**：首日建仓后全部持仓 `avail=0`（T+1 正确），但 `_reconcile_target()` 用 `cur=pos.qty` 与 `want_qty=round(w*equity/px)` 差分，不看 `pos.avail`。价格一动 want_qty 就变 → 负 delta → 挂卖单 → `_execute_fill` 发现 `avail<qty` → 以 `insufficient_avail` 过期 → 下根 bar 对账再挂。锁定仓导致的未达目标是合法状态，不该反复创建必然失败的卖单。
+
+**修复** commit 见 git（备份 `ops/backups/t1-avail-fix-20261231T0224Z/`）：
+1. `Engine._reconcile_target`：`delta<0` 时 `sellable = avail − 已挂卖单量`，`sellable<=0` 直接跳过，否则 `delta=max(delta, −sellable)`（后续阈值/整手规则不变）。
+2. `Engine._diff_orders`（提交路径）：同一把尺——减仓侧受 `avail − _open_sell_qty` 约束；目标外清仓同样按可卖量挂（锁定部分次日解冻后由 `target_absent_reconcile` 持续清）。
+3. 新增 `Engine._open_sell_qty(sym)`。
+4. **对账阈值**：`config.json engine_common.rebalance_tol_pct` 0.005 → 0.02（lots 仍 1）。依据：首日盘中「漂移补量」成交 252 笔，名义额中位 1,282 元，最低佣金 5 元/笔 → 有效费率 ≈0.39%，合计 1,264 元手续费去追 <2% 的权重漂移；按 0.02 阈值其中 246 笔会被跳过（省 1,233 元），跟踪偏差上界 = 目标市值 2%（母组合单票 ≈0.024% NAV）。首次建仓/清仓不受阈值影响（`_tol_skipped` 只对 `cur>0` 生效）。README §5 同步。
+5. `tools/health_check.py` 不改：`insufficient_avail` 风暴修复后自然归零；`execution_readiness` 已读 projection 实时持仓。
+
+**测试**（全部隔离 /tmp 账本）：
+- 新增 A14（`test_intraday_execution.py`）：首日全仓 avail=0、价格连续上行 10 根 bar → 新引擎 0 张卖单 / 0 次 insufficient_avail 过期、持仓不变；次日解冻后对账把差额卖掉（不永久卡死）。**旧引擎跑 A14 失败**（18 张卖单 / 18 次过期），新引擎通过。
+- A1/A3 适配「生产母账本已建仓」：合成日只能卖不能买（科创板 2 只目标量 <200 股最小买入），断言改为「有成交 + T+1 恒等式 + 卖出量 ≤ 可卖量」。
+- `test_execution_recovery`：合成次日断言改为现金守恒（`Δcash == 卖出净流入 − 买入支出`，容差 1 元）。
+- `test_autonomy_contract`：零目标清仓测试拆成两段——建仓当日（avail=0）受理零目标**不挂卖单、不过期**；次日解冻后零目标**必须**给全部持仓挂卖单。
+- A1–A14 + recovery + infrastructure + autonomy 全绿，py_compile 全绿，未写生产账本。
+
+**未改**：`_lot_delta` 整手规则、`rebalance_tol_lots=1`、追价带、TTL、`_force_reduce`/止损（它们本来就按 `avail` 算）。e62e 建议的「最低调仓名义额 `rebalance_min_notional`」暂不加：tol_pct×w×eq 已是名义额阈值的一种（随权重缩放），再加一层两套尺子容易互相打架；若 15:30 后数据仍显示微单磨损显著再加。
+
+
 ## 8. 给审核者的一分钟核对清单
 
 ```bash

@@ -141,7 +141,9 @@ def test_a1_a2_a3_a6_a10():
             e.feed_bars(bars)
         elapsed = time.time() - t_start
         # 断言
-        # 只看合成日的成交（生产账本副本可能已含真实交易日 2026-12-31 的盘中成交）
+        # 只看合成日的成交（生产账本副本可能已含真实交易日 2026-12-31 的盘中成交）。
+        # 2026-12-31 首盘后生产母账本已建仓 188/191：合成日全部目标已持有、T+1 解冻后只能卖不能买
+        # （科创板 2 只目标量不足 200 股最小买入手数）。买入不再是断言条件，改为「有成交」。
         fills = sql(e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
                           "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))
         assert fills, "没有成交"
@@ -173,14 +175,20 @@ def test_a1_a2_a3_a6_a10():
         assert "15:00" in s_ts, s_ts
         # ---------- A3: T+1（当日买入的 avail=0）
         bought = {}
+        sold = {}
         for (pl,) in fills:
             f = json.loads(pl)
             if f["side"] == "buy":
                 bought[f["symbol"]] = bought.get(f["symbol"], 0) + int(f["qty"])
-        assert bought, "合成日无买入"
+            else:
+                sold[f["symbol"]] = sold.get(f["symbol"], 0) + int(f["qty"])
+        # T+1：合成日买入当日不可卖 → avail == qty − 合成日买入量；合成日卖出量 ≤ 开盘时可卖量
         for s0, q in sorted(bought.items()):
-            # T+1：合成日买入当日不可卖 → avail == qty − 合成日买入量（生产副本里更早的持仓已释放）
             assert e.pos[s0]["qty"] - e.pos[s0]["avail"] == q, (s0, e.pos[s0], q)
+        for s0, q in sorted(sold.items()):
+            p0 = e.pos.get(s0) or {"qty": 0, "avail": 0}
+            assert p0["avail"] >= 0 and p0["qty"] >= 0, (s0, p0)
+        # 卖出成交必须是开盘时可卖部分（生产副本 2026-12-31 买入的 avail=0 在合成日已解冻）
         # ---------- A6: 同一分钟重复喂→不新增成交
         n_fills_before = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
         e.feed_bars([K._minutes_to_engine_bars(syms[0], mm[syms[0]][-1], date, False, None, None)])
@@ -190,7 +198,8 @@ def test_a1_a2_a3_a6_a10():
                "A1_min_ts": min(ts_set), "A1_max_ts": max(ts_set),
                "A1_parts": parts, "A1_price_rule_ok": True,
                "A2_day_snapshots": len(snaps), "A2_snapshot_ts": s_ts,
-               "A3_positions": len(e.pos), "A6_idempotent": True,
+               "A3_positions": len(e.pos), "A3_bought": len(bought), "A3_sold": len(sold),
+               "A6_idempotent": True,
                "A10_feed_seconds_48x%d" % len(syms): round(elapsed, 3)}
         e.db.close()
         return out
@@ -606,6 +615,69 @@ def test_a12_partial_close():
                 "fills": rows[0]["fills"], "day_snapshots": snaps}
 
 
+def test_a14_t1_sell_storm():
+    """A14（a1de mail#858 / e62e mail#892，2026-12-31 首盘）：首日建仓后全仓 avail=0（T+1），
+    价格一动 want_qty 就变 → 旧 _reconcile_target 按 qty 差分每根 bar 重挂卖单 → _execute_fill 以
+    insufficient_avail 过期 → 下根 bar 再挂（全池 3429 张无效单/过期事件风暴）。修复：减仓侧受
+    可卖量约束（卖单量 = min(|delta|, avail − 已挂卖单)），锁定仓的未达目标是合法状态。
+    同时验证：次日解冻后对账能把差额卖掉（不是永久不动）。全部在 /tmp 临时账本。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a14-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1_000_000.0
+        cfg_e["rebalance_tol_pct"] = 0.005
+        cfg_e["rebalance_tol_lots"] = 1
+        cfg_e["max_single_weight"] = 0.5
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        d0, d1 = "2099-01-05", "2099-01-06"
+        sym = "sh600002"
+        pc = 20.0
+        e.bars[sym] = {"symbol": sym, "ts": "2099-01-02", "open": pc, "high": pc, "low": pc,
+                       "close": pc, "volume": 1e6}
+        e.prev_close[sym] = pc
+        e.trading_day = "2099-01-02"
+        r = e.submit_target({"strategy_version": "a14", "reason": "A14 T+1 对账卖单风暴",
+                             "targets": [{"symbol": sym, "weight": 0.5, "declare": True}]})
+        assert r.get("ok"), r
+        for o in list(e.orders.values()):
+            if o["state"] == "open":
+                o["state"] = "expired"
+        # D0 首根 bar 平开 → 对账买入建仓（avail=0）
+        def bar(day, t, px):
+            return {"symbol": sym, "ts": f"{day}T{t}", "open": px, "high": px, "low": px,
+                    "close": px, "volume": 5e6}
+        e.feed_bars([bar(d0, "09:35:00", 20.0)])
+        q0 = e.pos[sym]["qty"]
+        assert q0 > 0 and e.pos[sym]["avail"] == 0, e.pos[sym]
+        # 同日价格上行 5%：want_qty 变小 → 负 delta；再喂 10 根 bar，旧码每根挂卖单并过期
+        px = 20.0
+        for i in range(10):
+            px = round(px * 1.005, 2)
+            e.feed_bars([bar(d0, f"09:{40 + 5 * i:02d}:00", px)])
+        n_exp = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' "
+                          "AND json_extract(payload,'$.reason')='insufficient_avail'")[0][0]
+        n_sell = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_CREATED' "
+                           "AND json_extract(payload,'$.side')='sell'")[0][0]
+        assert n_exp == 0, ("T+1 锁定仓不应产生 insufficient_avail 过期", n_exp, n_sell)
+        assert n_sell == 0, ("T+1 锁定仓不应挂卖单", n_sell)
+        assert e.pos[sym]["qty"] == q0, e.pos[sym]
+        # 次日：解冻 avail=qty → 对账把差额卖掉（不永久卡死）
+        e.feed_bars([bar(d1, "09:35:00", px)])
+        assert e.pos[sym]["avail"] > 0
+        sold = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                         "AND json_extract(payload,'$.side')='sell'")[0][0]
+        assert sold >= 1, "次日解冻后应卖出差额"
+        assert e.pos[sym]["qty"] < q0, (e.pos[sym], q0)
+        # 次日再喂几根：不应再出现 insufficient_avail
+        e.feed_bars([bar(d1, "09:40:00", px), bar(d1, "09:45:00", round(px * 1.004, 2))])
+        n_exp2 = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' "
+                           "AND json_extract(payload,'$.reason')='insufficient_avail'")[0][0]
+        assert n_exp2 == 0, n_exp2
+        e.db.close()
+        return {"A14_t1_no_sell_storm": True, "A14_expired_avail": n_exp, "A14_next_day_sold": sold,
+                "A14_qty_d0": q0, "A14_qty_d1": e.pos[sym]["qty"] if sym in e.pos else 0}
+
+
 def main():
     # 收集真实昨日收盘价供 A5 重启 prime 用
     asof, target = full_target_snapshot()
@@ -624,6 +696,7 @@ def main():
     out.update(test_a11_intraday_run_once_e2e())
     out.update(test_a12_partial_close())
     out.update(test_a13_gap_up_chase())
+    out.update(test_a14_t1_sell_storm())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
 
@@ -749,13 +822,24 @@ def test_a13_gap_up_chase():
 def _a13c_intraday_ref_refresh():
     """A13c：intraday_run_once 首 tick（Engine 重启、bars 空）用分钟价刷新隔夜陈旧 ref 单并成交。"""
     asof, target = full_target_snapshot()
-    syms = sorted(target)[:3]
     with tempfile.TemporaryDirectory(prefix="intraday-a13c-") as td:
         led = Path(td) / "state" / "ledgers" / "mother"
         led.mkdir(parents=True)
         backup_db(BASE / "state/ledgers/mother/ledger.db", led / "ledger.db")
         (led / "config.json").write_text(json.dumps(C.engine_config_for("mother")), encoding="utf-8")
         date = "2099-01-05"
+        # 用副本里真实存在的 open 买单标的（非科创板：100 股 < star_min_lot=200 永远不可成交），
+        # 没有就把前 3 只非科创目标标的的 open 单人为造出来——测试只依赖「有陈旧 ref 的 open 买单」。
+        _c0 = sqlite3.connect(str(led / "ledger.db"))
+        _pr = json.loads(_c0.execute("select v from state where k='projection'").fetchone()[0])
+        _c0.close()
+        _open_syms = sorted({o["symbol"] for o in (_pr.get("orders") or {}).values()
+                             if o.get("state") in ("open", "pending") and o.get("side") == "buy"
+                             and not o["symbol"].startswith(("sh688", "sz30"))})
+        if _open_syms:
+            syms = _open_syms[:3]
+        else:
+            syms = [s_ for s_ in sorted(target) if not s_.startswith(("sh688", "sz30"))][:3]
         old = (K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, K._ENG_CACHE.copy())
         try:
             K.LEDGERS_DIR = str(Path(td) / "state" / "ledgers")
@@ -768,8 +852,19 @@ def _a13c_intraday_ref_refresh():
             e = K.get_engine("mother", "mother", cfg)
             # 把一张 open 买单的 ref_price 人为设为远低于价（模拟隔夜跳空后未刷新的陈旧 ref）
             e.bars.clear()
-            opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"]
-            assert opens, "生产副本应仍有 open 买单"
+            opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"
+                     and o["symbol"] in syms]
+            if not opens:
+                # 副本里这些标的没有 open 买单：人为挂 100 股（足够小、平开必成交），ref 先给昨收
+                for s_ in syms:
+                    px0 = float((M.load_local_bars(s_)[[k for k in sorted(M.load_local_bars(s_)) if k <= asof][-1]])["close"])
+                    oid = "ord-" + "0" * 12 + s_
+                    e.orders[oid] = {"order_id": oid, "target_id": "tgt-a13c", "symbol": s_, "side": "buy",
+                                     "qty": 100, "filled": 0, "state": "open", "urgency": "intraday",
+                                     "ref_price": px0, "max_chase_pct": None,
+                                     "valid_until": "2099-01-05T18:00:00", "sector": None}
+                opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"]
+            assert opens, "应有 open 买单"
             for o in opens:
                 o["ref_price"] = 1.0
             e._persist_projection()

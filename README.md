@@ -149,6 +149,7 @@ EOF
 - 兜底：某日没有走盘中（服务停机/无分钟数据）→ 15:30 settle 自动回退旧日线回放（perf row 标 `exec_path="daily_replay_fallback"`）；盘中只跑了一半 → settle 补喂 15:00 收盘 bar（标 `intraday_partial_close`）。绝不丢天。
 - 一键回滚：`config.json` 里把 `execution.mode` 改回 `"daily_replay"`（热读，无需重启；intraday_loop 空转，settle 走旧逻辑）。
 - 状态：`state/intraday_status.json`（date/phase/last_bar_ts/bars_fed/fills_today/errors/updated_at/ref_refreshed），`/status` 的 `status.intraday` 与 `status.execution_mode` 可查；`tools/health_check.py` 的 `execution_mode` 与 `chase_blocked_orders` 项巡检。
+- 对账减仓受 T+1 可卖量约束（2026-12-31 修，a1de mail#858）：`_reconcile_target`/`_diff_orders` 的卖单量 = min(|目标量 − 持仓 − 已挂单|, `avail − 已挂卖单`)；当日买入的锁定部分导致的未达目标是合法状态，不再每根 bar 挂必然 `insufficient_avail` 的卖单。锁定部分次日解冻后由持续对账自动执行。
 - 对账挂单的价格基准（2026-12-31 修，a1de mail#701）：`_reconcile_target` 只给**今日 bar 已到**的标的挂单，`ref_price` = 该标的最新分钟 close（此前同批 bar 逐只喂入时，第一只喂完就用其余标的的昨收挂单，隔夜跳空 >2% 的票被追价带挡到 TTL 过期）。重启/盘中首 tick 若发现 open 单 `ref_price` 与最新价偏离超过追价带，刷新 `ref_price` 并记 `ORDER_REF_REFRESHED` 事件（不改数量、不成交）。`ORDER_CREATED` 事件现在带 `ref_price`。
 
 ## 3. `ctx` 数据契约（与 factor-lab 兼容并增强）
@@ -221,7 +222,7 @@ EOF
 - **引擎风控参数公开放宽**（写在 `config.json` `engine_common`）：
   - `daily_loss_breaker: 0.5`（老赛场 3% 单日浮亏就强减至 30% 仓 → 这里 50% 才触发，正常市场不会碰）；
   - `total_drawdown_breaker: 0.8`、`total_drawdown_release: 0.78`、`total_drawdown_freeze_days: 5`（老赛场 15% 回撤冻结 20 天 → 这里 80% 才触发）；
-  - `rebalance_tol_lots: 1`、`rebalance_tol_pct: 0.005`（减少小额碎单调仓磨损）；
+  - `rebalance_tol_lots: 1`、`rebalance_tol_pct: 0.02`（2026-12-31 由 0.005 上调：已有持仓的差分价值 < 目标市值 2% 不动，避免低价股 1 手几百元的分钟级微调被最低佣金啃掉；首次建仓/清仓不受影响）；
   - `max_single_weight: 0.10`、`cash_floor: 0.05`（对应目标单票 ≤0.095、敞口 ≤0.95，不会被拒单）。
 - **保留的物理与会计规则**（这些是让净值可信的根基，不是枷锁）：T+1、整手、真实交易费用与滑点、涨跌停流动性约束、公司行动除权调股调现金、无未来函数。
 

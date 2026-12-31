@@ -103,11 +103,37 @@ with tempfile.TemporaryDirectory(prefix="sl-autonomy-test-") as td:
                      {"symbol": "sh600001", "ts": "2026-12-31T09:30:00", "open": 10.0,
                       "high": 10.0, "low": 10.0, "close": 10.0, "volume": 1e8, "prev_close": 10.0}])
         assert e.pos, "expected synthetic open fills"
+        # 2026-12-31（a1de mail#858）：建仓当日持仓 avail=0（T+1），零目标受理后不能挂必然
+        # insufficient_avail 的卖单；下一交易日解冻后由持续对账（target_absent_reconcile）清仓。
+        # 先喂一根 2027-01-04 的 bar 让 T+1 解冻，再提交零目标 → 必须出现全部持仓的卖单。
+        e.feed_bars([{"symbol": s_, "ts": "2027-01-04T09:30:00", "open": 10.0, "high": 10.0,
+                      "low": 10.0, "close": 10.0, "volume": 1e8, "prev_close": 10.0}
+                     for s_ in ("sh600000", "sh600001")])
         ok2, info2 = K.submit_signal_targets(e, "sig_fake", "2027-01-04", {}, allow_redecide=True)
         assert ok2, info2
         sells = [o for o in e.orders.values() if o.get("state") == "open" and o.get("side") == "sell"]
         assert sells, "zero target must create sell orders for all positions"
+        assert {o["symbol"] for o in sells} == set(e.pos), (sells, list(e.pos))
         assert not any(o.get("side") == "buy" and o.get("state") == "open" for o in e.orders.values())
+        # 建仓当日（avail=0）提交零目标：受理但不挂卖单、无 insufficient_avail 过期（合法未达）
+        e3 = K.get_engine("sig_fake2", "sig", cfg, meta=meta)
+        for d, px in (("2026-12-30", 10.0),):
+            e3.feed_bars([{"symbol": s_, "ts": f"{d}T15:00:00", "open": px, "high": px,
+                           "low": px, "close": px, "volume": 1e8, "prev_close": px}
+                          for s_ in ("sh600000", "sh600001")])
+        ok3, info3 = K.submit_signal_targets(e3, "sig_fake2", "2026-12-30",
+                                             {"sh600000": 0.25, "sh600001": 0.2})
+        assert ok3, info3
+        e3.feed_bars([{"symbol": s_, "ts": "2026-12-31T09:30:00", "open": 10.0, "high": 10.0,
+                       "low": 10.0, "close": 10.0, "volume": 1e8, "prev_close": 10.0}
+                      for s_ in ("sh600000", "sh600001")])
+        assert e3.pos, "expected synthetic open fills"
+        ok4, info4 = K.submit_signal_targets(e3, "sig_fake2", "2026-12-31", {}, allow_redecide=True)
+        assert ok4, info4
+        sells3 = [o for o in e3.orders.values() if o.get("state") == "open" and o.get("side") == "sell"]
+        n_exp = e3.db.execute("SELECT count(*) FROM events WHERE type='ORDER_EXPIRED' "
+                              "AND json_extract(payload,'$.reason')='insufficient_avail'").fetchone()[0]
+        assert not sells3 and n_exp == 0, ("T+1 锁定日零目标不应挂卖单/过期", sells3, n_exp)
     finally:
         for eng in K._ENG_CACHE.values():
             try:

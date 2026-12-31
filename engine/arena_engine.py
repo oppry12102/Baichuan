@@ -650,6 +650,11 @@ class Engine:
             return 0
         return int(delta / lot) * lot         # 向零取整
 
+    def _open_sell_qty(self, sym):
+        """该标的当前 open 卖单未成交量合计（T+1 可卖量约束用）。"""
+        return sum(o["qty"] - o["filled"] for o in self.orders.values()
+                   if o["state"] == "open" and o["side"] == "sell" and o["symbol"] == sym)
+
     def _tol_skipped(self, cur, delta, px, w, eq):
         """对账阈值判定（规则 v1.2.7）：提交路径与持续对账路径**同一个表达式**。
 
@@ -700,6 +705,15 @@ class Engine:
             delta = want_qty - cur - pend.get(sym, 0)
             if delta > 0 and no_buys:
                 continue
+            # 司衡 2026-12-31（a1de mail#858）：减仓侧受 T+1 可卖量约束。首日建仓后 avail=0，
+            # 价格一动 want_qty 就变 → 旧码按 qty 差分每根 bar 重挂卖单 → _execute_fill 以
+            # insufficient_avail 过期 → 下根 bar 再挂（全池 2958 张无效单/过期事件风暴）。
+            # 锁定仓导致的未达目标是合法状态：卖单量 = min(|delta|, 可卖量 − 已挂卖单)。
+            if delta < 0:
+                sellable = self.pos.get(sym, {}).get("avail", 0) + min(pend.get(sym, 0), 0)
+                if sellable <= 0:
+                    continue
+                delta = max(delta, -sellable)
             # 相对阈值（rebalance_tol_pct，v1.2.7 起默认 2%）：已有持仓的差分价值小于目标市值
             # 的 x% 就不动。固定手数对低价 ETF 过细（e8d9 篮子 4 年 18,859 笔的根因：
             # 1 元 ETF 一手只有 0.1% 仓位，每天都在按 1 手对账）。判定走 _tol_skipped，
@@ -1122,6 +1136,13 @@ class Engine:
                 suppressed.append({"symbol": sym, "weight": t["weight"],
                                    "qty": abs(delta)})
                 continue
+            # 司衡 2026-12-31（a1de mail#858）：减仓侧受 T+1 可卖量约束（与 _reconcile_target 同一把尺）。
+            # 当日锁定仓导致的未达目标是合法状态，不挂必然 insufficient_avail 的卖单。
+            if delta < 0:
+                sellable = self.pos.get(sym, {}).get("avail", 0) - self._open_sell_qty(sym)
+                if sellable <= 0:
+                    continue          # T+1 锁定仓：合法未达，不挂必然失败的卖单
+                delta = max(delta, -sellable)
             # 对账阈值（v1.2.7 修）：提交路径与持续对账路径同一把尺子——已有持仓、差分价值
             # 小于目标市值 × tol_pct 的不动。此前这里不读 tol_pct：回测只在决策日提交目标，
             # 阈值在回测里等于没有，实盘却每分钟生效（同一组参数两种行为）。
@@ -1162,7 +1183,12 @@ class Engine:
             if sym in targets:
                 continue
             px = self.last_price(sym) or p["last_price"]
-            delta = -int(p["qty"] / lot) * lot if p["qty"] >= lot else -p["qty"]
+            # 司衡 2026-12-31（a1de mail#858）：目标外清仓同样受 T+1 可卖量约束（当日买入的锁定部分
+            # 次日解冻后由 _reconcile_target 的 target_absent_reconcile 持续清）。
+            sellable = p.get("avail", 0) - self._open_sell_qty(sym)
+            if sellable <= 0:
+                continue
+            delta = -int(sellable / lot) * lot if sellable >= lot else -sellable
             if delta == 0:
                 continue
             oid = "ord-" + uuid.uuid4().hex[:12]

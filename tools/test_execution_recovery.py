@@ -111,7 +111,17 @@ def main():
                          "prev_close": px})
         result = e.feed_bars(bars)
         assert result["fills"] > 0 and len(e.pos) > 0, result
-        assert e.cash < before_cash
+        # 2026-12-31 首盘后生产母账本已建仓 188/191：合成次日开盘只剩 T+1 解冻后的对账卖出
+        # （价格上行 want_qty 变小）或科创板整手/最低买入量限制下不买。现金方向不再作为断言，
+        # 改为：权益守恒合理（现金变化 = 卖出净流入 − 买入支出）且持仓数不减少到 0。
+        fills = [json.loads(p_) for (p_,) in e.db.execute(
+            "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+            "AND json_extract(payload,'$.ts') LIKE '2099%'")]
+        buy_cost = sum(f["price"] * f["qty"] + f["fee"] for f in fills if f["side"] == "buy")
+        sell_net = sum(f["price"] * f["qty"] - f["fee"] for f in fills if f["side"] == "sell")
+        # 事件 payload 的 fee 四舍五入到分，累计容差放宽到 1 元
+        assert abs((e.cash - before_cash) - (sell_net - buy_cost)) < 1.0, (e.cash - before_cash, sell_net - buy_cost)
+        assert fills, fills
         print(json.dumps({"ok": True, "asof": asof, "target_n": len(target),
                           "restart_open_orders": n1, "repeat_1": info2, "repeat_2": info3,
                           "duplicate_targets": 0, "duplicate_orders_on_repeats": 0,
