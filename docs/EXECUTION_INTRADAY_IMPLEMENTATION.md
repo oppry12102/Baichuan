@@ -193,7 +193,7 @@ admin mail#459 审核通过并提两条非阻塞小发现，已采纳修正：
 
 **测试**：`test_intraday_execution` A1–A15（含 A13d/A15b）、`test_execution_recovery`、`test_infrastructure_fixes`、`test_autonomy_contract` 全绿；py_compile 全绿；未写生产账本。
 
-**上线证据**：（见本节末尾追加）
+**上线证据**：11:43:29 /restart（午休，bars_fed=0 无新 bar，零风险窗口）→ PID 3600627；冷启动 41 账本各 1 条 BOOT，0 条 ORDER_REF_REFRESHED / ORDER_CREATED / ORDER_EXPIRED（与重启前一致：projection open 单为 0）；11:43:55 status phase=idle、error=None、41/41 active、n_leak=0、fills_today 1,677 不变；health_check execution_readiness OK（191/188/0）、chase_blocked 0、star_minlot 0、execution_mode OK。午后 13:05 首 tick 再核：errors=[]、fills 增长、无新 star_min_lot 过期、insufficient_avail 仍 4,446。
 
 
 ## 8. 给审核者的一分钟核对清单
