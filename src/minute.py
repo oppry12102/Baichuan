@@ -324,12 +324,19 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
                 if einfo.get("cache_fallback"):
                     meta["cache_fallback"].append(sym)
                 # 失败留痕（不写 close_confirmed_at）：缓存文件只记失败标记，末根与 close_source 不动。
+                # a1de mail#2634 E：整日无分钟缓存的标的（如 12-31 那 5 只）此前无文件可写 →
+                # 失败不可见（summary n_failed=0）。现在也建一份「只有失败戳、bars=[]」的占位
+                # 缓存文件，使 n_failed/failed_symbols 能如实列出（bars=[] 等同无分钟数据）。
                 try:
                     fdoc = C.read_json(cache_path(date, sym), {}) or {}
-                    if isinstance(fdoc, dict) and fdoc:
-                        fdoc["close_confirm_failed_at"] = C.now_bj().isoformat()
-                        fdoc["close_confirm_error"] = meta["errors"][sym]
-                        C.atomic_write_json(cache_path(date, sym), fdoc)
+                    if not isinstance(fdoc, dict):
+                        fdoc = {}
+                    if not fdoc:
+                        fdoc = {"symbol": sym, "date": date, "scale": int(scale),
+                                "source": "sina", "bars": []}
+                    fdoc["close_confirm_failed_at"] = C.now_bj().isoformat()
+                    fdoc["close_confirm_error"] = meta["errors"][sym]
+                    C.atomic_write_json(cache_path(date, sym), fdoc)
                 except Exception:  # noqa: BLE001
                     pass
                 continue
@@ -352,6 +359,9 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
                         "bars": [cached[k] for k in sorted(cached)],
                         "close_confirmed_at": C.now_bj().isoformat(),
                         "close_source": last.get("src") or "sina"})
+            # 后续重抓成功：清掉之前的失败戳（否则文件里 confirmed+failed 并存，误导读文件的人）。
+            doc.pop("close_confirm_failed_at", None)
+            doc.pop("close_confirm_error", None)
             if correction:
                 doc["close_correction"] = correction
             C.atomic_write_json(cache_path(date, sym), doc)

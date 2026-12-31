@@ -232,3 +232,46 @@ I（端到端 15:05 官方未到 → 快照 mark == 15:05 重抓真值，且不�
 
 回归：新 `tools/test_close_confirm_residuals.py`（timeout / missing_15:00 两支 + settle 补喂 + summary 重算 +
 cache 盖章不算确认）；原 12 个回归（含 test_intraday_execution A1–A21）全过。备份 `ops/backups/close-confirm-fail-<UTC>/`。
+
+## 11. 收盘确认 D/E 两条残留：空 tick 冲掉冒烟文件 / 整日无分钟标的豁免推迟（a1de mail#2634）
+
+观澜复核 a6b24d0 主线通过（A/B/C + 12 回归 + 线上只读），报 2 条新残留（隔离探针）：
+
+**D 15:05 之后「无事可做」的 tick 把 close_confirmation 文件写成全 0**：
+全部账本 `intraday_done_date==date` → `engs[key]` 的 syms=[] → `need_syms` 为空 →
+15:05 分支仍进入 → `refresh_close_minutes([])` → `close_confirmation_summary(date, [])` 全 0
+覆盖 `state/close_confirmation_<date>.json`（`file_wiped=true`）。触发：15:05–15:30 之间服务
+重启（`intraday_loop.done_slot` 丢）、节流重试的第二 tick、手工调用。后果：health 与 15:05 验收
+读 `confirmed=0/n_failed=0` 的假绿空文件（真失败也被抹掉）；15:30 settle 的 C 段才修回。
+修：`core.intraday_run_once` —— `close_syms` 为空时整段跳过（`fetch.close_confirmation_skipped="no_symbols"`，
+不写文件）；且 15:05 汇总口径改为**当日分钟缓存全目录**（`close_confirmation_summary(date)`，syms=None），
+不随本 tick 子集缩水。`tools/health_check.py` close_confirmation 检查新增 `empty_file`
+（文件 n_confirmed=0 且 n_failed=0 而该日分钟缓存文件非空 → WARN）与 `minute_cache_files`。
+
+**E 整日无分钟数据的持仓标的被 deferred 判据豁免**：旧 `day_syms_e` 只含「有 15:00:00 行 或
+本轮确认成功」的标的，整日 timeout（无缓存）或末根只到 14:55 的持仓不在其中 → `deferred_close=False`
+→ 账本照喂 15:00 写**不可变 DAY_SNAPSHOT**（mark=昨收/14:55）→ `intraday_done_date=date`；下一 tick
+skipped_done → need_syms 空 → `close_unconfirmed=[]` → loop 收槽 → 当天不再重试；settle 见
+done_date==date 走快路，`prime_confirmed_close_marks` 要求分钟缓存有 close_confirmed_at → 不回拉。
+12-31 那 5 只无分钟缓存（sh600309/sh603993/sh605499/sh688271/sh688836）已在 195 只母目标里
+（合并权重 0.897%，sh688836 0.531%）。修：
+1. `core.intraday_run_once`：`deferred_close = any(s not in close_confirmed_syms for s in syms)`
+   （该账本 syms 全集都可确认才喂 15:00；停牌一起推迟，settle 官方日线补喂 = 昨收，语义对）。
+2. `minute.refresh_close_minutes`：失败即使没有旧缓存文件也写**占位失败戳**（`bars=[]` +
+   `close_confirm_failed_at/close_confirm_error`）→ summary `n_failed/failed_symbols` 如实可见；
+   后续重抓成功时清掉失败戳（不再 confirmed+failed 并存）。
+3. `tools/health_check.py`：追价带外检查 `chase_blocked_orders` 旧代码把分钟缓存当裸列表
+   `read_json(f_, [])` 取 `[-1]` → KeyError 被吞 → `mc` 恒空 → 恒 0（假绿）。改为取 `doc["bars"][-1]`。
+
+**01-04 验收增补（a1de 建议 ⑧⑨⑩）**：
+⑧ 15:05 后到 15:30 之间若重启/二跑，`close_confirmation_<date>.json` 的 `n_confirmed` 不得为 0
+（=D 未修；health `empty_file` 应 False）。
+⑨ 逐只核 DAY_SNAPSHOT 持仓 mark == cache/bars 官方 close，任一不等 → 查该只 minute 缓存与
+`intraday_status.close_unconfirmed`（判定 E）。
+⑩ `close_deferred` 非空 → settle 后 perf `exec_path=intraday_partial_close`。
+
+回归：新 `tools/test_close_confirm_de.py`（D 全账本 done 的空 tick 文件一字不变；E nocache/no1500
+两支：close_deferred、不写快照、last_ts 停 14:55、summary n_failed=1 且占位失败戳、下 tick 仍报
+close_unconfirmed、重抓恢复后正常走 intraday 且失败戳清除；E+settle 官方补喂 676.58/11.58 +
+exec_path=intraday_partial_close）。原 13 个回归（含 test_intraday_execution A1–A21）全 exit 0。
+备份 `ops/backups/close-confirm-de-<UTC>/`。

@@ -209,7 +209,10 @@ def check():
             idate = (C.read_json(os.path.join(BASE, "state", "intraday_status.json"), {}) or {}).get("date") or ""
             for f_ in _glob.glob(os.path.join(BASE, "cache", "minute", idate, "*.json")):
                 try:
-                    bars_ = C.read_json(f_, []) or []
+                    # 分钟缓存文件是 {symbol,date,bars:[...],...} 字典（不是裸列表）：
+                    # 旧代码当列表取 [-1] → KeyError 被吞 → mc 恒空 → 本检查恒 0（假绿）。
+                    doc_ = C.read_json(f_, {}) or {}
+                    bars_ = doc_.get("bars") if isinstance(doc_, dict) else doc_
                     if bars_:
                         mc[os.path.basename(f_)[:-5]] = float(bars_[-1].get("close") or 0) or None
                 except Exception:
@@ -313,10 +316,21 @@ def check():
             vml = (cc.get("validate_live") or {}).get("mismatch")
             lvl = OK
             n_fail = int(cc.get("n_failed") or 0)
+            # a1de mail#2634 D：文件存在但 n_confirmed=0 且 n_failed=0 而当日分钟缓存非空
+            # → 疑似被「空 close_syms 的 tick」重写成全 0（旧 bug；真失败也会被抹掉）。
+            empty_wiped = False
+            try:
+                md = os.path.join(BASE, "cache", "minute", str(asof))
+                n_min = len([f for f in os.listdir(md) if f.endswith(".json")]) if os.path.isdir(md) else 0
+                cc["minute_cache_files"] = n_min
+                empty_wiped = bool(n_conf == 0 and n_fail == 0 and n_min > 0)
+            except Exception:  # noqa: BLE001
+                pass
             n_cfb = int(cc.get("n_cache_fallback") or 0)
             cs = cc.get("close_source") or {}
             cache_src = int(cs.get("cache") or 0) if isinstance(cs, dict) else 0
-            if bad_src or (vm not in (None, 0)) or (vml not in (None, 0)) or n_fail or cache_src:
+            if (bad_src or (vm not in (None, 0)) or (vml not in (None, 0)) or n_fail
+                    or cache_src or empty_wiped):
                 lvl = WARN
             if bad_src and n_conf > 0:
                 lvl = FAIL
@@ -328,6 +342,7 @@ def check():
                 f"official_sources={cc.get('official_sources')} "
                 f"non_official={cc.get('non_official_official_source')} validate_mismatch={vm} "
                 f"validate_live={cc.get('validate_live')} "
+                f"empty_file={empty_wiped} minute_cache_files={cc.get('minute_cache_files')} "
                 f"written_at={cc.get('written_at')} by={cc.get('written_by') or 'intraday'}")
     except Exception as e:
         add("close_confirmation", WARN, f"{type(e).__name__}: {e}")

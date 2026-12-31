@@ -1510,7 +1510,14 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
         close_confirmed_syms = None
         if close_confirmed and need_min_ts and need_min_ts[11:19] >= "15:00:00":
             close_syms = sorted(need_syms)
-            if minutes_override is None:
+            # a1de mail#2634 D：need_syms 为空（全部账本 intraday_done_date==date → skipped_done，
+            # 例如 15:05–15:30 之间服务重启丢了 intraday_loop 的 done_slot 再跑一 tick / 手工调用）
+            # 时绝不进 15:05 段：refresh_close_minutes([]) 之后 summary(date, []) 会把
+            # state/close_confirmation_<date>.json 重写成 n_confirmed=0/n_failed=0 的全 0 文件
+            # （真失败也会被抹掉 → health 与 01-04 验收假绿）。空集就整个跳过、不写文件。
+            if minutes_override is None and not close_syms:
+                fmeta["close_confirmation_skipped"] = "no_symbols"
+            if minutes_override is None and close_syms:
                 # allow_sina_fill=False（a1de mail#2417）：15:05 时 mkt/d093 当日日线未入库
                 # （16:25/16:32 才到），若允许新浪兜底会把「确认前」的 15:00 陈旧末根聚合成
                 # 当日 cache/bars 行（自指来源）。这里只要官方行：没到就留空，refresh 用 15:05
@@ -1528,7 +1535,10 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 # 15:05 验收机读冒烟（a1de mail#2417）：确认汇总落盘 state/close_confirmation_<date>.json
                 # （n_confirmed/n_corrected/volume_aligned/official_sources；self_referential 必须 False）。
                 try:
-                    summ = MIN.close_confirmation_summary(date, close_syms)
+                    # a1de mail#2634 D：汇总口径一律是「当日分钟缓存全目录」（syms=None），
+                    # 不是本 tick 的 close_syms——否则部分账本推迟/已 done 时只按子集重写，
+                    # 文件里 n_confirmed/n_failed 会缩水（与 15:05 首次写入不一致）。
+                    summ = MIN.close_confirmation_summary(date)
                     C.atomic_write_json(os.path.join(STATE_DIR, f"close_confirmation_{date}.json"),
                                         dict(summ, written_at=C.now_bj().isoformat()))
                     fmeta["close_confirmation_summary"] = {
@@ -1556,16 +1566,13 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
             # 该账本当日有分钟数据的标的里若还有未确认 15:00 末根的 → 整日推迟 15:00 批
             deferred_close = False
             if close_confirmed_syms is not None:
-                # 本账本「当日应有 15:00 末根」的标的：mmap 里有 15:00:00（success 或旧缓存）
-                # OR 已在 refresh 的重抓名单里（成功返回或失败）；只有「本 tick 真拿到 15:00 重抓」
-                # 的标的可喂。重被抓到的（成功或失败）而未确认 → 该账本 15:00 整批推迟，
-                # 避免 15:00:0x 的陈旧未收口末根写进不可变 DAY_SNAPSHOT；重抓里根本没有的标的
-                # （如 12-31 那 5 只无分钟缓存）不拖累账本。
-                day_syms_e = [s for s in syms
-                              if s in close_confirmed_syms
-                              or any(str(mb.get("ts") or "") == f"{date}T15:00:00"
-                                     for mb in (mmap.get(s) or []))]
-                deferred_close = any(s not in close_confirmed_syms for s in day_syms_e)
+                # a1de mail#2634 E：判据改为「该账本 syms 全集」——任一标的未确认
+                # （15:05 重抓失败 / 缺 15:00 末根 / 整日无分钟缓存，如 12-31 那 5 只）→
+                # 该账本 15:00 批整日推迟，交给 settle 的 advance_engine_bars 走
+                # intraday_partial_close 用官方日线 close 补喂（宁可晚、不可错）。
+                # 旧判据只含「有 15:00 行 或 本轮确认成功」的标的，整日无分钟缓存的持仓会被
+                # 豁免 → 不可变 DAY_SNAPSHOT 记陈旧 mark（昨收/14:55）且当天不再重试。
+                deferred_close = any(s not in close_confirmed_syms for s in syms)
             # 汇总本账本各标的已完成分钟 ts（升序）
             by_ts = {}
             for s in syms:
