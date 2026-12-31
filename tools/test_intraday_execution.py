@@ -141,7 +141,9 @@ def test_a1_a2_a3_a6_a10():
             e.feed_bars(bars)
         elapsed = time.time() - t_start
         # 断言
-        fills = sql(e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")
+        # 只看合成日的成交（生产账本副本可能已含真实交易日 2026-12-31 的盘中成交）
+        fills = sql(e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                          "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))
         assert fills, "没有成交"
         ts_set = set()
         bad_price = 0
@@ -161,7 +163,8 @@ def test_a1_a2_a3_a6_a10():
         assert bad_price == 0, f"price mismatch {bad_price}"
         assert any(t[11:] != "09:30:00" for t in ts_set), ts_set
         # 部分成交（跨多根 bar）
-        parts = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_PART'")[0][0]
+        parts = sql(e.db, "SELECT count(*) FROM events WHERE type='ORDER_PART' "
+                         "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
         # ---------- A2: 15:00 恰好一次 DAY_SNAPSHOT
         snaps = sql(e.db, "SELECT payload FROM events WHERE type='DAY_SNAPSHOT' "
                           "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))
@@ -169,13 +172,19 @@ def test_a1_a2_a3_a6_a10():
         s_ts = json.loads(snaps[0][0])["ts"]
         assert "15:00" in s_ts, s_ts
         # ---------- A3: T+1（当日买入的 avail=0）
-        if e.pos:
-            s0, p0 = sorted(e.pos.items())[0]
-            assert p0["avail"] == 0, p0
+        bought = {}
+        for (pl,) in fills:
+            f = json.loads(pl)
+            if f["side"] == "buy":
+                bought[f["symbol"]] = bought.get(f["symbol"], 0) + int(f["qty"])
+        assert bought, "合成日无买入"
+        for s0, q in sorted(bought.items()):
+            # T+1：合成日买入当日不可卖 → avail == qty − 合成日买入量（生产副本里更早的持仓已释放）
+            assert e.pos[s0]["qty"] - e.pos[s0]["avail"] == q, (s0, e.pos[s0], q)
         # ---------- A6: 同一分钟重复喂→不新增成交
         n_fills_before = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
         e.feed_bars([K._minutes_to_engine_bars(syms[0], mm[syms[0]][-1], date, False, None, None)])
-        n_fills_after = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        n_fills_after = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]  # 全表计数（幂等=不新增）
         assert n_fills_after == n_fills_before, (n_fills_before, n_fills_after)
         out = {"A1_fills": len(fills), "A1_distinct_ts": len(ts_set),
                "A1_min_ts": min(ts_set), "A1_max_ts": max(ts_set),
@@ -614,8 +623,188 @@ def main():
     out.update(test_a9_action())
     out.update(test_a11_intraday_run_once_e2e())
     out.update(test_a12_partial_close())
+    out.update(test_a13_gap_up_chase())
     print(json.dumps({"ok": True, "production_ledger_written": False, "tests": out},
                      ensure_ascii=False, indent=2))
+
+
+
+
+def test_a13_gap_up_chase():
+    """A13（a1de mail#701，2026-12-31 首盘）：同一分钟一批 bar 逐只喂入，第一只喂完即对账，
+    其余标的 self.bars 还是 _prime 的昨日 raw bar → 旧码用昨收挂买单，遇跳空高开 >2% 被
+    _fill_price 追价带挡住直到 8h TTL 过期。修复：今日 bar 未到的标的不挂（自己的 bar 到了
+    per-bar 对账再挂，ref=该分钟 close）。验证跳空高开票当根成交、T+1 仍有效、幂等。
+    全部在 /tmp 临时账本。"""
+    with tempfile.TemporaryDirectory(prefix="intraday-a13-") as td:
+        cfg_e = C.engine_config_for("mother")
+        cfg_e["cash_initial"] = 1_000_000.0
+        (Path(td) / "config.json").write_text(json.dumps(cfg_e), encoding="utf-8")
+        e = Engine(td, cfg_e)
+        date, prev = "2099-01-05", "2099-01-02"
+        syms = ["sh600002", "sh600003", "sh600004"]
+        prev_px = {"sh600002": 20.0, "sh600003": 30.0, "sh600004": 40.0}
+        # 昨日：持仓 004（可卖），提交目标（ref=昨收，挂单 8h TTL 会在今日首 tick 过期 → 走对账路径）
+        for s, pc in prev_px.items():
+            e.bars[s] = {"symbol": s, "ts": prev, "open": pc, "high": pc,
+                         "low": pc, "close": pc, "volume": 1e6}
+            e.prev_close[s] = pc
+        e.trading_day = prev
+        e.pos["sh600004"] = {"qty": 10000, "avail": 10000, "last_price": 40.0, "sector": None}
+        e.cash -= 10000 * 40.0
+        r = e.submit_target({"strategy_version": "test-gap-up", "reason": "A13 跳空高开追价",
+                             "targets": [{"symbol": s, "weight": 0.10, "declare": True} for s in syms]})
+        assert r.get("ok"), r
+        # 把昨日挂单全部置为过期（模拟今日首 tick _expire_orders(ttl)）
+        for o in e.orders.values():
+            if o["state"] == "open":
+                o["state"] = "expired"
+        # 今日首根 bar 逐只喂（与 intraday_run_once 同一批顺序）：002 高开 +4%、003 平开、004 低开 -4%
+        def bar(s, gap, t="09:35:00", vol=2e6):
+            p = round(prev_px[s] * (1 + gap), 2)
+            return {"symbol": s, "ts": f"{date}T{t}", "open": p, "high": p, "low": p,
+                    "close": p, "volume": vol}
+        # 批内先喂一只不在目标里、平开的票（生产里第一只是 sh600000）——旧码此时就给全部标的用昨收挂单
+        e.feed_bars([{"symbol": "sh600000", "ts": f"{date}T09:35:00", "open": 11.72, "high": 11.72,
+                      "low": 11.72, "close": 11.72, "volume": 2e6},
+                     bar("sh600002", 0.04), bar("sh600003", 0.0), bar("sh600004", -0.04)])
+        fills = [json.loads(p) for (p,) in sql(
+            e.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                  "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))]
+        bought = {f["symbol"] for f in fills if f["side"] == "buy"}
+        sold = {f["symbol"] for f in fills if f["side"] == "sell"}
+        # 跳空高开票与平开票当日都成交（旧码：高开票 0 成交、单子卡到 TTL）
+        assert "sh600002" in bought, fills
+        assert "sh600003" in bought, fills
+        # 004 目标量 = 0.1×权益/价 ≈ 2500 股 < 10000 持仓 → 卖出差额；低开不卡
+        assert "sh600004" in sold, fills
+        f002 = [f for f in fills if f["symbol"] == "sh600002"]
+        assert all(f["ts"] == f"{date}T09:35:00" for f in f002), f002
+        # 成交价 = 该分钟 close × (1+impact)
+        want_px = round(prev_px["sh600002"] * 1.04 * (1 + 0.0005) + 1e-9, 2)
+        assert all(abs(float(f["price"]) - want_px) <= 0.011 for f in f002), (f002, want_px)
+        # 买入量按今日价算（不是昨收）：002 want=int(0.1*eq/20.8)… 权益≈100 万 → ≈4800 股
+        q002 = sum(int(f["qty"]) for f in f002 if f["side"] == "buy")
+        assert 4000 <= q002 <= 5000, q002
+        # T+1：当日买入 avail=0
+        assert e.pos["sh600002"]["avail"] == 0
+        # 不应有「昨收 ref 的卡单」残留：开盘后 open 买单 ref 必须 ≥ 当日价
+        for o in e.orders.values():
+            if o["state"] == "open" and o["side"] == "buy":
+                assert o["ref_price"] >= prev_px[o["symbol"]] * 0.99, o
+        # 幂等：同一 bar 再喂 → 不新增成交
+        n1 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        e.feed_bars([{"symbol": "sh600000", "ts": f"{date}T09:40:00", "open": 11.72, "high": 11.72,
+                      "low": 11.72, "close": 11.72, "volume": 2e6},
+                     bar("sh600002", 0.04, "09:40:00"), bar("sh600003", 0.0, "09:40:00"),
+                     bar("sh600004", -0.04, "09:40:00")])
+        n2 = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")[0][0]
+        assert n2 == n1, (n1, n2)
+        # ORDER_CREATED 事件带 ref_price（审计可见）
+        oc = [json.loads(p) for (p,) in sql(e.db, "SELECT payload FROM events WHERE type='ORDER_CREATED'")]
+        assert any("ref_price" in d for d in oc), oc[:2]
+        e.db.close()
+        # ---------- A13b：重启恢复陈旧 ref 单 → _refresh_stale_order_refs → 当根成交
+        # 新账本：昨日提交目标（_diff_orders 挂单 ref=昨收），不喂今日 bar 就「重启」，
+        # projection 里 marks 仍是昨收 → 不刷新；再把 marks 改成今日跳空价后重启 → 刷新并可成交。
+        with tempfile.TemporaryDirectory(prefix="intraday-a13b-") as td2:
+            cfg2 = C.engine_config_for("mother")
+            cfg2["cash_initial"] = 1_000_000.0
+            (Path(td2) / "config.json").write_text(json.dumps(cfg2), encoding="utf-8")
+            e1 = Engine(td2, cfg2)
+            for s_, pc in prev_px.items():
+                e1.bars[s_] = {"symbol": s_, "ts": prev, "open": pc, "high": pc, "low": pc,
+                               "close": pc, "volume": 1e6}
+                e1.prev_close[s_] = pc
+            e1.trading_day = prev
+            r1 = e1.submit_target({"strategy_version": "t-restart", "reason": "A13b 重启刷新陈旧 ref",
+                                   "targets": [{"symbol": "sh600002", "weight": 0.10, "declare": True}]})
+            assert r1.get("ok"), r1
+            e1._persist_projection()
+            o0 = [o for o in e1.orders.values() if o["state"] == "open"][0]
+            assert abs(o0["ref_price"] - 20.0) < 1e-9
+            e1.db.close()
+            # 模拟「隔夜 marks 已是今日跳空价」：直接改 projection 的 marks，再重启
+            db = sqlite3.connect(Path(td2) / "ledger.db")
+            pr = json.loads(db.execute("select v from state where k='projection'").fetchone()[0])
+            pr["marks"] = {"sh600002": 20.8}
+            db.execute("update state set v=? where k='projection'", (json.dumps(pr),))
+            db.commit(); db.close()
+            e2 = Engine(td2, cfg2)
+            o1 = [o for o in e2.orders.values() if o["state"] == "open"][0]
+            assert abs(o1["ref_price"] - 20.8) < 1e-9, o1
+            ref_ev = sql(e2.db, "SELECT count(*) FROM events WHERE type='ORDER_REF_REFRESHED'")[0][0]
+            assert ref_ev == 1, ref_ev
+            # 今日 bar 到 → 成交（不刷新则 ask 20.81 > 20.4 卡住）
+            e2.feed_bars([bar("sh600002", 0.04)])
+            f2 = [json.loads(p_) for (p_,) in sql(e2.db, "SELECT payload FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART')")]
+            assert f2 and f2[0]["symbol"] == "sh600002", f2
+            e2.db.close()
+        return {"A13_gap_up_filled": True, "fills": len(fills), "bought": sorted(bought),
+                "sold": sorted(sold), "qty_002": q002, "idempotent": True,
+                "A13b_restart_ref_refreshed": True, "A13b_ref_fill_qty": f2[0]["qty"],
+                **_a13c_intraday_ref_refresh()}
+
+
+def _a13c_intraday_ref_refresh():
+    """A13c：intraday_run_once 首 tick（Engine 重启、bars 空）用分钟价刷新隔夜陈旧 ref 单并成交。"""
+    asof, target = full_target_snapshot()
+    syms = sorted(target)[:3]
+    with tempfile.TemporaryDirectory(prefix="intraday-a13c-") as td:
+        led = Path(td) / "state" / "ledgers" / "mother"
+        led.mkdir(parents=True)
+        backup_db(BASE / "state/ledgers/mother/ledger.db", led / "ledger.db")
+        (led / "config.json").write_text(json.dumps(C.engine_config_for("mother")), encoding="utf-8")
+        date = "2099-01-05"
+        old = (K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, K._ENG_CACHE.copy())
+        try:
+            K.LEDGERS_DIR = str(Path(td) / "state" / "ledgers")
+            K.STATE_DIR = str(Path(td) / "state")
+            K.REGISTRY_P = str(Path(td) / "state" / "registry.json")
+            K.INTRADAY_STATUS_P = str(Path(td) / "state" / "intraday_status.json")
+            K._ENG_CACHE.clear()
+            cfg = C.load_config()
+            C.atomic_write_json(K.REGISTRY_P, {})
+            e = K.get_engine("mother", "mother", cfg)
+            # 把一张 open 买单的 ref_price 人为设为远低于价（模拟隔夜跳空后未刷新的陈旧 ref）
+            e.bars.clear()
+            opens = [o for o in e.orders.values() if o["state"] == "open" and o["side"] == "buy"]
+            assert opens, "生产副本应仍有 open 买单"
+            for o in opens:
+                o["ref_price"] = 1.0
+            e._persist_projection()
+            prog = K.get_prog(e)
+            for k in ("intraday_date", "intraday_last_ts", "intraday_done_date", "intraday_partial_close",
+                      "intraday_partial_close_date"):
+                prog.pop(k, None)
+            prog["intraday_fills"] = 0
+            prog["last_bar_date"] = asof
+            K.set_prog(e, prog)
+            K._ENG_CACHE.clear()
+            e = K.get_engine("mother", "mother", cfg)  # 冷启动：_replay 恢复 orders（ref=1.0）
+            n_stale = sum(1 for o in e.orders.values() if o["state"] == "open" and o.get("ref_price") == 1.0)
+            assert n_stale > 0, n_stale
+            # 合成今日分钟：平开（=昨收），量足够
+            loc = {s: M.load_local_bars(s) for s in syms}
+            base_px = {s: float(loc[s][[k for k in sorted(loc[s]) if k <= asof][-1]]["close"]) for s in syms}
+            mm = make_minutes(syms, date, base_px=base_px)
+            r = K.intraday_run_once(date=date, now=C.get_parse_cn_ts()(f"{date}T09:36:00"),
+                                    cfg=cfg, minutes_override=mm, engines_filter=["mother"],
+                                    write_status=False)
+            assert not r.get("errors"), r.get("errors")
+            assert r.get("ref_refreshed", 0) >= 1, r
+            still = sum(1 for o in e.orders.values() if o["state"] == "open" and o.get("ref_price") == 1.0)
+            assert still == 0, still
+            # 这些陈旧单应已在首根 bar 成交（平开、量足够）
+            fills = sql(e.db, "SELECT count(*) FROM events WHERE type IN ('ORDER_FILLED','ORDER_PART') "
+                              "AND json_extract(payload,'$.ts') LIKE ?", (date + "%",))[0][0]
+            assert fills > 0, fills
+            e.db.close()
+            return {"A13c_intraday_ref_refreshed": r.get("ref_refreshed"), "A13c_fills": fills}
+        finally:
+            K.LEDGERS_DIR, K.STATE_DIR, K.REGISTRY_P, K.INTRADAY_STATUS_P, _c = old
+            K._ENG_CACHE.clear()
+            K._ENG_CACHE.update(_c)
 
 
 if __name__ == "__main__":

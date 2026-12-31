@@ -1210,6 +1210,22 @@ def _day_actions_for(syms, date, cfg):
     return out
 
 
+def _latest_minute_px(mmap, date, cur_hms):
+    """{symbol: 最新已完成分钟 bar close}（只取 date 当日、ts <= cur_hms）。"""
+    out = {}
+    for s, bars in (mmap or {}).items():
+        last = None
+        for mb in bars or []:
+            ts = str(mb.get("ts") or "")
+            if not ts.startswith(date) or ts[11:19] > cur_hms:
+                continue
+            if last is None or ts >= last[0]:
+                last = (ts, mb)
+        if last and last[1].get("close"):
+            out[s] = float(last[1]["close"])
+    return out
+
+
 def _minutes_to_engine_bars(sym, mbar, date, first_of_day, action=None, prev_close=None):
     """分钟 bar（新浪/东财）→ Engine feed_bars 格式。"""
     ts = mbar.get("ts") or (date + "T" + str(mbar.get("day", ""))[11:19])
@@ -1337,6 +1353,16 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                 # 当日公司行动按「全部账本 syms 并集」算一次（进程内按日期缓存），
                 # 不用单个账本的子集——否则某信号持有 mother 目标外的旧仓且当日除权会漏挂
                 day_acts = _day_actions_for(union_syms, date, cfg)
+                # 陈旧 ref 刷新（a1de mail#701）：重启/隔夜恢复的 open 单 ref 是挂单时价（通常昨收），
+                # 今日已跳空 >追价带的单整段 TTL 都不可成交；用已到的最新分钟 close 刷新 ref（留事件）。
+                # 只在内存 bars 刚被清空时做一次（正常盘中由 _reconcile_target 的今日价挂单保证）。
+                try:
+                    n_ref = e.refresh_stale_order_refs(prices=_latest_minute_px(mmap, date, cur_hms))
+                    if n_ref:
+                        res.setdefault("ref_refreshed", 0)
+                        res["ref_refreshed"] += n_ref
+                except Exception as exc:  # noqa: BLE001
+                    res["errors"].append({"engine": key, "error": f"ref_refresh: {type(exc).__name__}: {exc}"[:160]})
             # 除权日 action 只挂到当天第一根分钟 bar 上（每标的只挂一次）
             acted = set(prog.get("intraday_actioned") or []) if prog.get("intraday_date") == date else set()
             day_first_ts = {}
@@ -1394,5 +1420,6 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
                                   bars_fed=res["bars_fed"], fills_tick=res["fills"],
                                   fills_today=res["total_fills_today"],
                                   engines=len(res["engines"]), errors=res["errors"][:5],
-                                  fetch=fmeta)
+                                  fetch=fmeta,
+                                  ref_refreshed=int(res.get("ref_refreshed") or 0) or None)
         return res

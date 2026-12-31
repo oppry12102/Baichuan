@@ -46,6 +46,8 @@ def main():
         before_accepted = scalar(e.db, "select count(*) from events where type='TARGET_ACCEPTED'")
         before_orders = scalar(e.db, "select count(*) from events where type='ORDER_CREATED'")
         before_cash = e.cash
+        before_fills = scalar(e.db, "select count(*) from events where type in ('ORDER_FILLED','ORDER_PART')")
+        pos0 = {s_: p_["qty"] for s_, p_ in e.pos.items()}
 
         ok1, info1 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
         n1 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())
@@ -53,7 +55,10 @@ def main():
         assert ok1 and n1 > 0, (ok1, info1, n1)
         assert scalar(e.db, "select count(*) from targets") == before_targets
         assert scalar(e.db, "select count(*) from events where type='TARGET_ACCEPTED'") == before_accepted
-        assert e.cash == before_cash and not e.pos, "decision-close recovery must not create same-day fills"
+        assert e.cash == before_cash, "decision-close recovery must not create same-day fills"
+        assert scalar(e.db, "select count(*) from events where type in ('ORDER_FILLED','ORDER_PART')") == before_fills
+        # 持仓基线：生产母账本首个交易日（2026-12-31）后已真实建仓，重启恢复不得改变持仓
+        assert {s_: p_["qty"] for s_, p_ in e.pos.items()} == pos0, "recovery must not alter positions"
 
         ok2, info2 = K.submit_signal_targets(e, "mother", asof, target, allow_redecide=False)
         n2 = sum(o.get("state") in ("open", "pending") for o in e.orders.values())

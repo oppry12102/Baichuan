@@ -263,6 +263,10 @@ class Engine:
         self._gap_checked = {}
         self.orders = {oid: dict(o) for oid, o in (p.get("orders") or {}).items()} \
             if p else {}
+        # 司衡 2026-12-31（a1de mail#701）：重启恢复的 open 单若 ref_price 已陈旧（与持久化 marks
+        # 偏离超过追价带），把 ref_price 刷到 marks——否则跳空高开的买单重启后仍被 _fill_price
+        # 挡住直到 TTL 过期（8h）；单子身份/数量不变，只刷新价格基准，留事件可审计。
+        self.refresh_stale_order_refs()
         self._stop_loss_fired = False
         self.day_ref_equity = self.equity()
         self._day_closed = None
@@ -405,6 +409,37 @@ class Engine:
                          "orders": {oid: o for oid, o in self.orders.items()
                                     if o.get("state") in ("open", "pending")}}),))
         self.db.commit()
+
+    def refresh_stale_order_refs(self, prices=None):
+        """open 单的 ref_price 与最新价偏离超过追价带 → 刷新到最新价（留事件）。返回刷新张数。
+
+        买单：ask = px×(1+impact) 必须 ≤ ref×(1+chase)；卖单对称。挂单时的 ref 通常是昨收，
+        隔夜跳空 >chase 后整段 TTL（8h）都不可成交；持续对账又会因 pend 占位不重挂。
+        刷新 ref 等价于「按最新价重挂同一张单」，不改数量、不成交。
+        prices：{symbol: px} 外部最新价（如盘中分钟 close）；不传则用 last_price（bars/marks）。"""
+        chase = float(self.cfg.get("max_chase_pct_default") or 0.0)
+        impact = float(self.cfg.get("impact_cost") or 0.0)
+        n = 0
+        with self.lock:
+            for oid, o in self.orders.items():
+                if o.get("state") not in ("open", "pending"):
+                    continue
+                ref = o.get("ref_price")
+                mark = (prices or {}).get(o["symbol"]) or self.last_price(o["symbol"])
+                if not ref or not mark or chase <= 0:
+                    continue
+                if o["side"] == "buy":
+                    stale = mark * (1 + impact) > ref * (1 + chase)
+                else:
+                    stale = mark * (1 - impact) < ref * (1 - chase)
+                if stale:
+                    o["ref_price"] = mark
+                    n += 1
+                    self.log_event("ORDER_REF_REFRESHED", ref=oid, payload={
+                        "symbol": o["symbol"], "side": o["side"], "qty": o["qty"],
+                        "old_ref_price": ref, "ref_price": mark,
+                        "reason": ("intraday_stale_ref" if prices else "restart_stale_ref")})
+        return n
 
     # ---------------------------------------------------------- 组合计算
 
@@ -647,11 +682,18 @@ class Engine:
                 continue
             sign = 1 if o["side"] == "buy" else -1
             pend[o["symbol"]] = pend.get(o["symbol"], 0) + sign * (o["qty"] - o["filled"])
+        today = self.trading_day
         for t in self.current_target.get("targets", []):
             sym = t["symbol"]
             w = float(t["weight"])
             px = self.last_price(sym)
             if not px:
+                continue
+            # 司衡 2026-12-31（a1de mail#701）：feed_bars 逐只喂同一分钟的一批 bar，第一只喂完就
+            # 对账，此时其余标的 self.bars 还是 _prime 填的昨日 raw bar → last_price=昨收，
+            # 用昨收挂的买单遇跳空高开 >max_chase_pct 会被 _fill_price 挡住直到 8h TTL 过期。
+            # 今日 bar 未到的标的：不用昨收挂单（它自己的 bar 到了 per-bar 对账会挂，px 即最新分钟 close）。
+            if today and str((self.bars.get(sym) or {}).get("ts", ""))[:10] < today:
                 continue
             cur = self.pos.get(sym, {}).get("qty", 0)
             want_qty = int(round(w * eq / px))
@@ -680,6 +722,7 @@ class Engine:
                 "target_id": self.current_target["target_id"], "symbol": sym,
                 "side": "buy" if delta > 0 else "sell", "qty": abs(delta),
                 "urgency": "intraday", "reason": "target_reconcile",
+                "ref_price": px,
                 "valid_until": self.orders[oid]["valid_until"]})
         # 目标表外的持仓：目标持续生效 = 清仓差分也要持续。
         # （日线节奏下 _diff_orders 的 8h TTL 单会在下一根 bar 前过期，故在此补挂；
@@ -688,6 +731,8 @@ class Engine:
         for sym, p in list(self.pos.items()):
             if sym in tgt_syms or pend.get(sym, 0) < 0:
                 continue
+            if today and str((self.bars.get(sym) or {}).get("ts", ""))[:10] < today:
+                continue  # 今日 bar 未到：不用昨收挂清仓单（跳空低开会卡追价带）
             px = self.last_price(sym) or p["last_price"]
             if not px:
                 continue
@@ -709,7 +754,7 @@ class Engine:
             self.log_event("ORDER_CREATED", ref=oid, payload={
                 "target_id": self.current_target["target_id"], "symbol": sym,
                 "side": "sell", "qty": qty, "urgency": "intraday",
-                "reason": "target_absent_reconcile",
+                "reason": "target_absent_reconcile", "ref_price": px,
                 "valid_until": self.orders[oid]["valid_until"]})
 
     # ---------------------------------------------------------- 撮合

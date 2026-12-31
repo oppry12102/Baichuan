@@ -181,10 +181,43 @@ def check():
         latest = C.read_json(os.path.join(BASE, "reports", "latest.json"), {}) or {}
         mother = latest.get("mother") or {}
         target_n = int(mother.get("target_n") or 0)
-        pos_n = int(mother.get("n_positions") or 0)
+        # 盘中实时持仓以 projection 为准（reports/latest.json 是 settle 日频快照；a1de mail#701 首盘核验时
+        # 盘中已建仓 185 只但这里仍显示 0）
+        pos_n = len(projection.get("positions") or {}) or int(mother.get("n_positions") or 0)
         level = FAIL if target_n > 0 and pos_n == 0 and not open_orders else OK
         add("execution_readiness", level,
             f"target={target_n} positions={pos_n} persistent_open_orders={len(open_orders)}")
+        # H. 追价带外卡单（a1de mail#701）：open 单 ref 与最新分钟价偏离 >max_chase_pct → 整段 TTL 不可成交。
+        try:
+            import glob as _glob
+            mc = {}
+            idate = (C.read_json(os.path.join(BASE, "state", "intraday_status.json"), {}) or {}).get("date") or ""
+            for f_ in _glob.glob(os.path.join(BASE, "cache", "minute", idate, "*.json")):
+                try:
+                    bars_ = C.read_json(f_, []) or []
+                    if bars_:
+                        mc[os.path.basename(f_)[:-5]] = float(bars_[-1].get("close") or 0) or None
+                except Exception:
+                    pass
+            chase = float(cfg.get("execution", {}).get("max_chase_pct_default")
+                          or C.engine_config_for("mother").get("max_chase_pct_default") or 0.02)
+            impact = float(C.engine_config_for("mother").get("impact_cost") or 0.0005)
+            blocked = []
+            for o in open_orders:
+                sym = o.get("symbol"); ref = o.get("ref_price"); px = mc.get(sym)
+                if not (ref and px):
+                    continue
+                if o.get("side") == "buy":
+                    bad = px * (1 + impact) > ref * (1 + chase)
+                else:
+                    bad = px * (1 - impact) < ref * (1 - chase)
+                if bad:
+                    blocked.append(f"{sym}:{o.get('side')} ref={ref} px={px}")
+            add("chase_blocked_orders", OK if not blocked else WARN,
+                f"{len(blocked)} 张 open 单 ref 落后最新分钟价 >{chase:.0%}（追价带外，TTL 内不可成交）" +
+                ("" if not blocked else " " + " ".join(blocked[:6])))
+        except Exception as e:
+            add("chase_blocked_orders", WARN, f"{type(e).__name__}: {e}")
         recent_targets = con.execute("SELECT ts,payload FROM targets ORDER BY id DESC LIMIT 12").fetchall()
         import hashlib
         parsed = []
