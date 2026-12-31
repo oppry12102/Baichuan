@@ -233,10 +233,18 @@ def close_confirmation_meta(date, sym):
             "close_correction": doc.get("close_correction")}
 
 
+CLOSE_ALIGN_TOL = 0.005   # 半 tick：分钟价到分，官方日线 close 是结算权威，≥半 tick 即对齐
+CLOSE_CONFIRM_REASON = "sina_15:00_unsettled_auction"
+
+
 def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
                           workers=4, daily_map=None):
     """15:05+ 收盘确认：重抓新浪末根；仍异常时用 mkt 官方日线校正。
 
+    校正以官方日线为权威（观澜 a1de mail#2323 复核建议）：close 差 ≥ 半 tick（0.005）即对齐全额，
+    不做阈值式部分校正（部分校正会把反向的小偏差留下、比不校更偏）；
+    同一根 15:00 bar 的集合竞价量（官方全日 volume − 前序分钟量和）与区间也一并校齐，
+    否则 close 落在 [low, high] 外、成交量偏小（实测中位仅官方残余量的 1/2.4）。
     原始值写入 close_correction，绝不无痕覆盖。返回全部已确认末根，
     corrections 单独标出需同 ts 校正者；已日切账本由 _day_closed 门挡住。
     """
@@ -258,13 +266,29 @@ def refresh_close_minutes(symbols, date, scale=5, timeout=10, retries=2,
         official = (daily_map or {}).get(sym, {}).get(date)
         if official and official.get("close") is not None:
             c0, c1 = float(last["close"]), float(official["close"])
-            if abs(c1 - c0) > max(.011, .0005 * abs(c1)):
+            v0 = float(last.get("volume") or 0)
+            ov = official.get("volume")
+            prev_vol = sum(float(b.get("volume") or 0) for b in bars[:-1])
+            auction_vol = (float(ov) - prev_vol) if ov is not None else None
+            close_fix = abs(c1 - c0) >= CLOSE_ALIGN_TOL
+            # 集合竞价量只增不减：残余量应 ≥ 已抓末根量；否则来源口径异常，保留原值只留痕。
+            vol_fix = bool(auction_vol is not None and auction_vol > v0 + 1.0)
+            if close_fix or vol_fix:
                 correction = {"symbol": sym, "date": date, "raw_sina_close": c0,
                               "official_close": c1, "official_source": official.get("src", "mkt"),
-                              "raw_sina_volume": float(last.get("volume") or 0),
-                              "official_volume": float(official.get("volume") or 0),
-                              "reason": "sina_15:00_unsettled_auction"}
-                confirmed.update(close=c1, src=official.get("src") or "mkt")
+                              "raw_sina_volume": v0,
+                              "official_volume": float(ov) if ov is not None else None,
+                              "close_aligned": close_fix, "volume_aligned": vol_fix,
+                              "raw_high": float(last.get("high")), "raw_low": float(last.get("low")),
+                              "reason": CLOSE_CONFIRM_REASON}
+                if close_fix:
+                    confirmed.update(close=c1, src=official.get("src") or "mkt")
+                    # 官方 close 可落在未收口末根 [low, high] 之外；校后 bar 必须自洽。
+                    confirmed["high"] = max(float(last.get("high")), c1)
+                    confirmed["low"] = min(float(last.get("low")), c1)
+                if vol_fix:
+                    correction["aligned_volume"] = auction_vol
+                    confirmed["volume"] = auction_vol
         return sym, confirmed, correction
     with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
         for sym, last, correction in ex.map(_one, sorted(set(symbols))):
@@ -391,7 +415,7 @@ def load_minutes(symbols, date, scale=5, allow_net=True, force_refresh=False,
 
 
 def validate_against_daily(date, syms=None):
-    """收盘后核对：分钟最后一根 close 与日线 raw close 一致（差 ≤ 1 tick）。只读。
+    """收盘后核对：分钟最后一根 close 与日线 raw close 一致（差 < 半 tick）。只读。
 
     返回 {"date","checked","mismatch","examples"}。
     """
@@ -411,6 +435,6 @@ def validate_against_daily(date, syms=None):
         checked += 1
         c = float(bars[-1]["close"])
         rc = float(rb["close"])
-        if abs(c - rc) > max(0.011, 0.0005 * abs(rc)):
+        if abs(c - rc) >= CLOSE_ALIGN_TOL:
             bad.append({"symbol": s, "minute_close": c, "daily_close": rc})
     return {"date": date, "checked": checked, "mismatch": len(bad), "examples": bad[:5]}

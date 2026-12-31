@@ -135,3 +135,26 @@ force settle 验证 weights/mother_target/detail 完全一致。
 test_intraday_execution(A1–A21)、test_execution_recovery、test_autonomy_contract、
 test_market_fallback、test_infrastructure_fixes 全过。备份 `ops/backups/residual-fixes-20261231T121500Z/`
 与 `ops/backups/fs-idempotency-20261231T205500Z/`（含 evidence_pre_fix.json）。
+
+## 8. 收盘确认全量对齐（a1de mail#2323 复核建议）
+
+观澜 12-31 复核：A22 的校正判据 `abs(c1-c0) > max(0.011, 0.0005*|c1|)` 是阈值式部分校正——
+191 只分钟缓存中 111 只 15:00 close ≠ 官方日线（全部 ≥1 tick），只校 63 只，48 只漏校；
+部分校正把反向小偏差留下，as-if Fixed Share step 权重扰动（max 0.0084）反而比不校（0.0019）更大。
+
+前向修复 `src/minute.py`（`CLOSE_ALIGN_TOL = 0.005`，半 tick）：
+
+1. `refresh_close_minutes` close 判据改 `>= 0.005`：官方日线 close 是结算权威，分钟价到分两位，
+   实测无亚 tick 噪声；15:05 重抓后 15:00 末根 close 一律等于官方 close（12-31 实测 111/191 会被对齐）。
+2. **区间自洽**：官方 close 可能落在未收口末根 `[low, high]` 之外（12-31 实测 35 只，如 sh600519
+   官方 1568 低于末根 low 1568.6）。校后 `high=max(raw_high, close)`、`low=min(raw_low, close)`，
+   原始值仍存 `close_correction.raw_high/raw_low`。
+3. **集合竞价量**：官方全日 volume − 前序分钟量和 = 15:00 竞价量。12-31 实测原末根量中位仅为该残量的
+   1/2.42（142/191 偏小），单个 15:00 bar 的 volume_cap_pct（10%）撮合上限被压低；残量大于已抓末根量时
+   校齐 `volume = auction_vol`，残量更小时不缩量（只增不减，避免源口径异常把量砍掉）。
+   `close_correction` 增 `close_aligned`/`volume_aligned`/`aligned_volume`，全部原始值留痕。
+4. `validate_against_daily` 同用半 tick 判据，与校正判据一致（不再一处严格一处宽带）。
+
+历史不回改：12-31 分钟缓存无 `close_confirmed_at`，已写 DAY_SNAPSHOT/净值/账本一字未动。
+回归：`tools/test_close_align.py`（半 tick 对齐 / 竞价量对齐 / 区间扩展 / 不缩量 / validate 同判据）；
+原 10 个回归全绿。备份 `ops/backups/close-align-<UTC 时间戳>/`。
