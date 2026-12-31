@@ -361,19 +361,45 @@ def check():
                   f"fills_today={ist.get('fills_today')} errors={len(ist.get('errors') or [])} "
                   f"empty_tick={ist.get('empty_tick')} fetch_failed={fm.get('failed')} "
                   f"fetch_errors={len(fm.get('errors') or {})} "
-                  f"fetch_observed_at={fm.get('observed_at')}")
+                  f"fetch_observed_at={fm.get('observed_at')} "
+                  f"fetch_mkt_pool_candidates={fm.get('mkt_pool_candidates')} "
+                  f"fetch_mkt_pool_error={str(fm.get('mkt_pool_error') or '')[:80] or None}")
         lvl = OK
         if mode == "intraday" and str(ist.get("phase")) == "error":
             lvl = WARN
+        # 「当前」盘中状态：盘前/盘中 asof 仍是上一交易日，而 intraday_status.date 已是今日
+        # （如 09:35–15:30）；只按 date==asof 会让当日执行错误在盘中整段假绿。取 asof ∪ 今日。
+        today_bj = C.now_bj().strftime("%Y-%m-%d")
+        ist_current = ist.get("date") in {asof, today_bj}
+        same_day_idle = (mode == "intraday" and ist_current
+                         and str(ist.get("phase")) == "idle")
         # a1de mail#2780 H4/H5：正常 phase 不得与历史异常/等待诊断并存。
         # 只看当日，避免历史日留档影响当前交易日健康结论。
-        if mode == "intraday" and ist.get("date") == asof and str(ist.get("phase")) == "idle":
+        if same_day_idle:
             stale_diag = [k for k in ("error", "note", "index_error") if ist.get(k)]
             if stale_diag:
                 lvl = WARN
                 detail += " stale_transient_diagnostics=" + ",".join(stale_diag)
+        # a1de mail#2818 H6/H7：当日 idle 的「本 tick 真执行异常 / 本 tick 抓取失败」
+        # 不得因 phase=idle 与 error 顶层为空就假绿。waiting（无指数分钟）按等待语义另列。
+        if same_day_idle:
+            ist_errs = ist.get("errors") or []
+            fetch_failed = int(fm.get("failed") or 0)
+            fetch_errs = fm.get("errors") or {}
+            if ist_errs:
+                lvl = WARN
+                detail += f" current_tick_exec_errors={len(ist_errs)}"
+            if fetch_failed > 0 or fetch_errs:
+                lvl = WARN
+                detail += f" current_tick_fetch_failed={fetch_failed} current_tick_fetch_errors={len(fetch_errs)}"
+            # mkt 分钟池可达性错误只在「池里有候选且确有待填失败」时才当补充诊断，
+            # 否则禁用 fetch 池/网络抖动会把全绿变噪音（a1de mail#2818）。
+            if (fm.get("mkt_pool_error") and int(fm.get("mkt_pool_candidates") or 0) > 0
+                    and fetch_failed > 0):
+                detail += " fetch_mkt_pool_error_context=1"
         # a1de mail#2718 H：当日 intraday_status 的 last_bar_ts 被空 tick 冲成 None → WARN
-        if (mode == "intraday" and ist.get("date") == asof and not ist.get("last_bar_ts")):
+        if (mode == "intraday" and str(ist.get("phase")) == "idle" and ist_current
+                and not ist.get("last_bar_ts")):
             lvl = WARN
             detail += " last_bar_ts_missing_same_day"
         add("execution_mode", lvl, detail)
