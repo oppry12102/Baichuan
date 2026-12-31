@@ -725,18 +725,34 @@ async function loadIntradayBanner(b){
     const today=nowStr.slice(0,10);
     const hms=nowStr.slice(11,19);
     const last=(id.last_bar_ts||'').slice(11,16);
-    if(id.fills_today>0 && (b.asof||'')<today){
+    const st=STATUS||{};
+    // 两个口径分开写清楚：母组合自身成交（只在本日已结算时取曲线末行，
+    // 避免拿到昨日数）与全平台各账户（母 + 46 子账户）合计。二者不可混读。
+    const mc=b.mother_curve||[];
+    const settledToday=(b.asof===today)&&(st.last_settled_asof===today)&&!st.running;
+    const mfill=(settledToday&&mc.length)?(mc[mc.length-1].fills||0):0;
+    const plat=id.fills_today||0;
+    const platTxt=plat>0?('全平台各账户合计 <b>'+plat+'</b> 笔'):'今日尚无成交';
+    if(settledToday){
+      el.style.display='block';
+      el.innerHTML='<b>✅ 已收盘 · 已结算至 '+esc(b.asof)+'</b>：'+
+        '母组合今日成交 <b>'+mfill+'</b> 笔 · 全平台各账户合计 <b>'+plat+'</b> 笔'+
+        ' · 最新分钟 bar '+esc(last||'-')+
+        ' · 净值曲线与看板已更新至 '+esc(b.asof)+'，下一交易日 09:30 开盘后继续撮合。';
+    } else if((b.asof||'')<today && plat>0){
       el.style.display='block';
       if(hms>='15:30:00'){
-        el.innerHTML='<b>⏱ 收盘等待</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔（账本只读可查） · 最新分钟 bar '+esc(last||'-')+
+        el.innerHTML='<b>⏱ 收盘等待</b>：'+platTxt+
+          ' · 最新分钟 bar '+esc(last||'-')+
           ' · 今日已收盘，正等待今日日线数据落地，<b>看板与净值曲线将在日线数据到达后自动更新</b>。盘中不合成、不模拟。';
       } else {
-        el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔（账本只读可查） · 最新分钟 bar '+esc(last||'-')+
+        el.innerHTML='<b>⏱ 盘中实时</b>：'+platTxt+
+          ' · 最新分钟 bar '+esc(last||'-')+
           ' · 看板与净值曲线为日频数据，将于 <b>15:30 收盘结算后</b> 自动更新（含今日成交与曲线第二点）。盘中不合成、不模拟。';
       }
-    } else if(id.fills_today>0){
+    } else if(plat>0){
       el.style.display='block';
-      el.innerHTML='<b>⏱ 盘中实时</b>：今日已真实成交 <b>'+id.fills_today+'</b> 笔 · 最新分钟 bar '+esc(last||'-');
+      el.innerHTML='<b>⏱ 盘中实时</b>：'+platTxt+' · 最新分钟 bar '+esc(last||'-');
     } else {
       el.style.display='none';
     }
