@@ -451,17 +451,43 @@ load(); setInterval(load, 30000);
 """
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """客户端中途断开（ConnectionReset/BrokenPipe）不算服务端错误：静默，不刷 traceback。
+
+    2027-01-01：16:27/16:30/16:47 多次 /status 客户端（研究容器短超时）先断开，
+    socketserver 的默认 handle_error 每次都打一整段 traceback，污染 journal 且遮蔽真错误。
+    其它异常仍按默认方式打印，不吞真问题。
+    """
+    _CLIENT_GONE = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)
+
+    def handle_error(self, request, client_address):
+        import sys as _sys
+        et = _sys.exc_info()[0]
+        if et is not None and issubclass(et, self._CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _write_bytes(self, b):
+        try:
+            self.wfile.write(b)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError):
+            pass  # 客户端已断开；响应丢弃即可，不影响控制/网页线程
+
     def _json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError):
+            return
+        self._write_bytes(b)
 
     def _is_web(self, u):
         q = urllib.parse.parse_qs(u.query)
@@ -490,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(b)))
                 self.end_headers()
-                self.wfile.write(b)
+                self._write_bytes(b)
                 return
             if u.path == "/api/board":
                 self._json(C.read_json(os.path.join(C.BASE, "web", "board.json"), {"error": "尚未产生看板数据"}))
@@ -543,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/markdown; charset=utf-8")
                 self.send_header("Content-Length", str(len(b)))
                 self.end_headers()
-                self.wfile.write(b)
+                self._write_bytes(b)
                 return
             st = C.read_json(os.path.join(K.STATE_DIR, "status.json"), {}) or {}
             self._json({"ok": True, "status": st, "run_async_busy": RUN_STATE["busy"]})
@@ -630,8 +656,8 @@ def main():
     cfg = C.load_config()
     ctrl_addr = (cfg["control"]["bind"], int(cfg["control"]["port"]))
     web_addr = (cfg["web"]["bind"], int(cfg["web"]["port"]))
-    ctrl_srv = ThreadingHTTPServer(ctrl_addr, Handler)
-    web_srv = ThreadingHTTPServer(web_addr, Handler)
+    ctrl_srv = QuietThreadingHTTPServer(ctrl_addr, Handler)
+    web_srv = QuietThreadingHTTPServer(web_addr, Handler)
     threading.Thread(target=ctrl_srv.serve_forever, daemon=True).start()
     threading.Thread(target=web_srv.serve_forever, daemon=True).start()
     K.write_status(service_started_at=C.now_bj().strftime("%Y-%m-%d %H:%M:%S"), pid=os.getpid(),
