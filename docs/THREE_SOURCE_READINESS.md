@@ -654,3 +654,26 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   `tools/test_mother_industry_conc.py` 加断言（过）。docs §26；口径备忘 §21；备份 `ops/backups/pit-ref-attrib-note-20270101T134200Z/`。
 - 验证：25/25 `tools/test_*.py` rc=0；compileall 过；health 25 项仍原 3 个已知 WARN，verdict 不变。
   **未重启**、未 run_now/force settle、未改配置/账本/信号。
+
+## §27 顶格期诊断复核（810f mail#3886，零参数/零线上改动）
+
+- **背景**：810f 报「48 腿面板回放 −7.0bp」主要是 9 期 ah_premium 撞 `max_single=0.15` 顶格的伪影；
+  并建议「20 日面板上加腿/换参对比须 ①剔顶格期 或 ②等权口径」。本机用 `pool_scores_20d.pkl`（106 期 45 腿）
+  + `src/allocator.compute_capital_weights` + `config.fixed_share` 独立复算。
+- **顶格是常态不是少数**：基线 45 腿 FS 回放 **103/106 期**都有某腿顶格 `0.15`（30 条腿轮换；最多
+  3f5d__capitulation 10 期、3f5d__defensive_cool 7、4741__evt_subst 6、810f__accrual_quality 6）；
+  uncapped w_max 中位 **0.534**（p10 0.261 / p90 0.815 / max 0.851）→ 帽 0.15 在绝大多数期都是紧的。
+  顶格连续段 55 段，中位 1 期、最长 5 期、≥5 期仅 4 段 20 期。
+  → **「剔顶格期」不可操作**（剔完只剩 3 期）；810f 的 9 期是 ah_premium 那条腿的顶格期，可剔，但换条腿就没得剔。
+- **留一腿诊断（top-8 顶格腿）**：Δalpha 几乎全集中在「该腿自己顶格的那几期」（如 4741__evt_subst cap 6 期 +30.1bp vs
+  其余 −0.1bp；a1de__breadth_idio 4 期 +47.8 vs +2.8；810f__top10_conc 5 期 +35.6 vs −1.2；08da__vol_conc_60 −23.2 vs −0.3）
+  → 「顶格期单期摆动」现象在池级确实存在；顶格腿单期超额 sd 372bp、组合 sd 206bp、pearson 0.61（R² 0.37）。
+- **max_single 备档（0.15→0.08）复核 → 降级更彻底**：全样本 +7.22bp t1.54；但 **top5 期贡献 85%**
+  （最好 2020-02-26 +225.7bp），**剔 top5 后 +1.12bp**、中位 −0.08bp、Δ>0 仅 52/106（sign p=0.46）、
+  bootstrap 95%CI [−1.8, +16.9]（P(Δ>0)=0.94）；按 uncapped shadow 分层 high/low = +5.8(t0.77)/+8.7(t1.55)；
+  时间前半 +9.9(t1.42) / 后半 +4.5(t0.72)。→ **不显著、不稳健，支持 810f 结论：`max_single` 维持 0.15 不动**。
+- **方法学定稿（口径备忘 §23）**：20 日非重叠面板上做「加腿/去腿/换参数」对比：
+  ① 主口径用**等权**（不经 FS 权重路径，45 腿 28.5bp vs FS 37.9bp）；② 走 FS 的对比须同时报
+  **median Δ / trimmed(剔 top-k 期) / bootstrap CI / sign 检验**，不只报均值+t；
+  ③ 「剔顶格期」只对该腿自己顶格的那些期可行（池级 103/106 顶格，不可作普适分层）。
+- 证据 `share/a94c/evidence/pit_cap_binding_replay_a94c_2027-01-01.json`；脚本 `workspace/tmp/pit/`（loo_cap_verify.py / ms_robust.py / cap_evidence_json.py）。
