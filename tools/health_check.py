@@ -232,7 +232,8 @@ def check():
             add("mother_industry_conc", OK,
                 "top=%s %.1f%% (universe %s %s) hhi=%.4f n_ind=%d unknown=%d "
                 "top5=%s | pit_ref: 长期顶行业=金融 均值23.8%% p90 37.4%% max 49.2%%, "
-                "电子设备 均值8.6%% (>25%% 6/106)" % (top[0][1], top[0][0] * 100, u_top_g,
+                "电子设备 均值8.6%% (>25%% 6/106); 归因(810f #3846): 44/45腿普押 腿N_eff22.6 "
+                "覆盖金融96%% 权重倍数1.27(银行1.69); static 2.1/dynamic 5.0bp" % (top[0][1], top[0][0] * 100, u_top_g,
                              ("%.1f%%" % (u_share * 100)) if u_share is not None else "n/a",
                              hhi, len(agg), unknown,
                              ", ".join("%s %.1f%%" % (k, f * 100) for f, k in top[:5])))

@@ -85,6 +85,7 @@ def main():
     assert 'universe 电子设备 60.0%' in a['detail'], a
     assert 'n_ind=2' in a['detail'] and 'unknown=0' in a['detail'], a
     assert 'pit_ref: 长期顶行业=金融' in a['detail'], a  # 点时回放注脚（810f mail#3785）
+    assert '归因(810f #3846): 44/45腿普押' in a['detail'] and '权重倍数1.27(银行1.69)' in a['detail'], a
     assert not any(n.endswith('_fail') for n in names), names
 
     b, _, _ = run_case(mt, None, univ)

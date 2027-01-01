@@ -634,3 +634,23 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   固定代理的 within 被高估，点时口径才可信。
 - 复算脚本 `workspace/tmp/pit/`（verify810f.py / variants2.py / ms_scan.py），摘要
   `share/a94c/evidence/pit_weight_replay_a94c_2027-01-01.json`。
+
+## §26 金融顶格归因注脚（810f mail#3846，零参数/零线上改动）
+
+- 810f 点时 FS 回放 106 期逐腿可加分解（Σ_s e_s = 母超配 +4.04pp 精确对上）：
+  - **不是几条腿重复押注**：45 腿中 44 条贡献>0，腿维 N_eff 22.6，前3腿 26%、前5腿 37%；
+    最大 810f__quality_income +1.83pp（top20 67% 金融）、810f__deduct_stab +1.47（已退役移除）、bb59__slow_regime_weekly +1.05。
+    按作者 810f +2.02pp（权重 27.1%）/ c183 +1.68 / bb59 +1.05（单位权重最重 0.344）/ cc80 +0.49 / bb4b +0.35 / pool −0.66。
+  - **机制是权重乘数不是选股**：母组合持 37.7/39.0 只金融股（覆盖 96%），金融每只 0.00606 vs 非金融 0.00478 = **1.27 倍**；
+    银行 1.69 倍（宇宙 10.4%→母 17.6%，占母金融 74%），非银行金融 0.67 倍低配 → 「金融顶格」≈「银行乘数」。
+  - **static/dynamic 拆**：金融 tilt 贡献 +7.14bp（母 tilt 23.66bp 的 30%）= static +2.12 + dynamic +5.02；
+    超配粘（ex lag1 .78）但金融行业超额仅 +0.52%/期、年度正负交替 → 静态部分几乎不赚钱。
+  - **去冗余（Jaccard，当期金融≥15% 的腿对 462 对）**：均值 0.13、中位 0.10；最大 bb59__slow_regime × c183__low_vol_60 0.67。
+  - **反事实（仅诊断）**：每腿金融占比削到宇宙 19.8% → tilt 23.66→16.61bp，paired −7.05bp t −1.37 → **不设 cap**。
+  - 老事复核：6ce0__hb_rev 与 c183__turnover_inv_20 打分 106 期 spearman 1.000、top20 Jaccard 1.00，仍各拿一份权重；
+    health `signals_duplicate_targets` 已报 `6ce0__hb_rev↔c183__turnover_inv_20 1.00`（只读提示，不改 verdict，不动信号）。
+- **改动（零参数）**：`tools/health_check.py` mother_industry_conc detail 尾部 pit_ref 追加
+  `; 归因(810f #3846): 44/45腿普押 腿N_eff22.6 覆盖金融96% 权重倍数1.27(银行1.69); static 2.1/dynamic 5.0bp`；
+  `tools/test_mother_industry_conc.py` 加断言（过）。docs §26；口径备忘 §21；备份 `ops/backups/pit-ref-attrib-note-20270101T134200Z/`。
+- 验证：25/25 `tools/test_*.py` rc=0；compileall 过；health 25 项仍原 3 个已知 WARN，verdict 不变。
+  **未重启**、未 run_now/force settle、未改配置/账本/信号。
