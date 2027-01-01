@@ -773,3 +773,21 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   error=None/skip「asof 与信号指纹均未变化」）；data plane 未动（pid 190566）。weights sha 3c35aad99fe81986、mother_curve 5453e511c63f5155 未动；
   health 25 项仍原 3 个已知 WARN；未 run_now / force settle，未改配置/账本/信号代码（e62e 自己决定要不要改 signal.py 加防御）。
 - 证据：`share/a94c/evidence/adjusted_prev_close_fix_2027-01-01.json`。
+
+### §30.1 a1de 独立复核 b278648 通过 + B1–B4 边界补文档/补测试（2027-01-01 23:4x CST，零行为改动）
+- **复核结论（a1de mail#4147）**：全部自算通过（量级逐位复现 383/62,352、修后 62,151/62,151 自洽、e62e 58/200 与 top20 19/20 一致、
+  27/27 回归 rc=0、0 生产写）；三条边界 **B1–B4 均不需修**，只建议补文档/测试一行。
+- **B1 文档措辞过头**：README §3 `bars` 行原写「prev_close 恒等于上一根复权 close」→ 改为
+  **「除窗口首根外」恒等于上一根复权 close**，并明写首根例外：无前一根可参照、`prev_close` 保持 raw 原值（cum 恒 1.0 不缩放）；
+  若首根当日恰是除权日，该根 `close/prev_close-1` 仍是未除权旧口径（201 只里 2 只 sz000408/sz300760，均距今最远、不进 60 日窗）。
+  量化影响：e62e 打分逐位相同（top20 20/20）。
+- **B2 elif 是死代码**：首根 cum 恒 1.0 → 所谓「首根沿用旧缩放」实际从不缩放，只是保持 raw 原值；
+  `else` 分支仅在上一根复权 close 为 None 时可达（全量 raw 缓存 0 例）。已在 `arena_actions.adjusted_view` 把注释改成实情（**行为未改**）。
+- **B3 脏 prev_close 语义收紧**：raw 非首根 prev_close 缺失 / 0 / 负 → 现统一取上一根复权 close（旧会留 None/0）；生产 0 例。写入测试 E。
+- **B4 测试缺口**：`tools/test_adjusted_prev_close.py` 增两条断言组 ——
+  `test_first_bar_on_ex_day_known_old_caliber`（D：首根即除权日 → 旧口径 + 第二根起恢复自洽）与
+  `test_dirty_raw_prev_close_overridden`（E：缺失/0/负 → 上一根复权 close）；
+  原 `test_first_bar_keeps_old_scaling` 更名为 `test_first_bar_keeps_raw_prev_close`，并断言首根 close/open 不缩放。
+- **口径备忘**：`share/a94c/stock-live-caliber-notes.md` §26；备份 `ops/backups/prev-close-docs-b1b4-20270101T153650Z/`。
+- **其它复核点备档（不改）**：Q2 `need_dates` 无调用方、extra_future>0 时 asof 前差异 0；Q3 `preview_backtest` 全历史 cum 锚 vs build_ctx 窗口首根重置锚
+  的价差水平差修复前即存在（收益率序列不受影响）；引擎撮合走 `attach_actions`（raw 价 + ex_ref），本修复不触碰涨跌停价/成交/净值。

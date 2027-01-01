@@ -60,17 +60,52 @@ def test_prev_close_self_consistent():
             "raw_ret": round(8.85 / 9.31 - 1.0, 6)}
 
 
-def test_first_bar_keeps_old_scaling():
-    """窗口首根没有前一根可参照 → 保留旧行为（首根 prev_close 仍按 cum 缩放或原值）。"""
+def test_first_bar_keeps_raw_prev_close():
+    """窗口首根没有前一根可参照：cum 恒 1.0 → prev_close 保持 raw 原值、close 不缩放（不是「缩放」）。"""
     closes = [10.0, 9.0, 9.1]
     bars = _bars(closes)
     acts = {bars[1]["ts"]: {"date": bars[1]["ts"], "share_mult": 1.0, "cash_div": 1.0,
                             "source": "eastmoney", "validated": True}}
     adj = ca.adjusted_view(bars, acts)
     assert adj[0]["prev_close"] == bars[0]["prev_close"], (adj[0], bars[0])
+    assert adj[0]["close"] == bars[0]["close"] and adj[0]["open"] == bars[0]["open"]
     assert adj[1]["prev_close"] == adj[0]["close"]
     assert adj[2]["prev_close"] == adj[1]["close"]
     return {"first_prev_close": adj[0]["prev_close"], "second_prev_close": adj[1]["prev_close"]}
+
+
+def test_first_bar_on_ex_day_known_old_caliber():
+    """D（a1de B1/B4）：窗口首根当日恰是除权日 → prev_close 仍为 raw 前收（未除权旧口径），
+    首根 close 不缩放；从第二根起立刻回到「prev_close == 上一根复权 close」的自洽链。
+    这是已知边界（201 只里 2 只：sz000408、sz300760，均距今最远、不进 60 日窗）。"""
+    bars = _bars([10.0, 10.1, 10.2])
+    bars[0] = dict(bars[0], prev_close=11.0)          # 除权前收 11.0，10 派 1 → ex_ref 10.0
+    ts0 = bars[0]["ts"]
+    acts = {ts0: {"date": ts0, "share_mult": 1.0, "cash_div": 1.0,
+                  "source": "eastmoney", "validated": True}}
+    adj = ca.adjusted_view(bars, acts)
+    assert adj[0]["prev_close"] == 11.0 and adj[0]["close"] == 10.0   # 旧口径
+    old_ret = adj[0]["close"] / adj[0]["prev_close"] - 1.0
+    assert abs(old_ret - (10.0 / 11.0 - 1.0)) < 1e-12
+    ex_ref = (11.0 - 1.0) / 1.0
+    assert abs(old_ret - (10.0 / ex_ref - 1.0)) > 1e-3               # 与真除权涨跌幅不同（已知边界）
+    for i in (1, 2):                                                  # 第二根起恢复自洽
+        assert adj[i]["prev_close"] == adj[i - 1]["close"], (adj[i]["ts"], adj[i]["prev_close"])
+    return {"first_ret_raw_caliber": round(old_ret, 6), "first_ret_ex_caliber": 0.0,
+            "second_prev_close": adj[1]["prev_close"]}
+
+
+def test_dirty_raw_prev_close_overridden():
+    """E（a1de B3/B4）：非首根 raw prev_close 缺失 / 为 0 → 修后一律取上一根复权 close
+    （旧实现会把 None/0 原样留下）。生产全量缓存 0 例，属语义收紧。"""
+    bars = _bars([10.0, 10.2, 10.4, 10.6])
+    bars[1] = dict(bars[1], prev_close=None)
+    bars[2] = dict(bars[2], prev_close=0)
+    bars[3] = dict(bars[3], prev_close=-1)
+    adj = ca.adjusted_view(bars, {})
+    for i in (1, 2, 3):
+        assert adj[i]["prev_close"] == adj[i - 1]["close"], (i, adj[i]["prev_close"], adj[i - 1]["close"])
+    return {"prev_closes": [b["prev_close"] for b in adj]}
 
 
 def test_no_action_unchanged_and_split_volume():
@@ -94,6 +129,8 @@ def test_no_action_unchanged_and_split_volume():
 
 if __name__ == "__main__":
     res = {"prev_close_self_consistent": test_prev_close_self_consistent(),
-           "first_bar_keeps_old_scaling": test_first_bar_keeps_old_scaling(),
-           "no_action_unchanged_and_split_volume": test_no_action_unchanged_and_split_volume()}
+           "first_bar_keeps_raw_prev_close": test_first_bar_keeps_raw_prev_close(),
+           "no_action_unchanged_and_split_volume": test_no_action_unchanged_and_split_volume(),
+           "first_bar_on_ex_day_known_old_caliber": test_first_bar_on_ex_day_known_old_caliber(),
+           "dirty_raw_prev_close_overridden": test_dirty_raw_prev_close_overridden()}
     print(json.dumps({"ok": True, "case": "adjusted_prev_close", "result": res}, ensure_ascii=False))

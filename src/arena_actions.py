@@ -1728,7 +1728,11 @@ def adjusted_view(bars, acts):
         # prev_close 必须与同一条复权序列自洽（2027-01-01，810f #4075）：raw bar 的
         # prev_close 在除权日 = 上一根 raw close（未除权前收），把 exp(除权) 后的 cum
         # 乘上去会把除权缺口算成真跌幅（sh600000 2026-07-16：真 −0.45% 算成 −4.94%）。
-        # 有上一根复权 bar 就直接取它的 close；仅首根（无前一根可参照）沿用旧缩放。
+        # 有上一根复权 bar 就直接取它的 close。
+        # 窗口首根没有前一根可参照：cum 恒为 1.0（首根不可能有除权事件可乘），
+        # 故其 prev_close 保持 raw 原值不做任何缩放（2027-01-01 a1de 复核 B2 澄清）。
+        # else 分支仅在「上一根复权 close 为 None」时触发（全量 raw 缓存 0 例，生产不可达），
+        # 保留作防御性兜底；此时把 raw prev_close 按当时 cum 缩放只是近似，不为生产语义。
         if out and out[-1].get("close") is not None:
             nb["prev_close"] = out[-1]["close"]
         elif nb.get("prev_close") is not None and abs(cum - 1.0) > 1e-12:
