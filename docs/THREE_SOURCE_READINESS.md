@@ -729,6 +729,9 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   `test_universe_date_guard` 补 F2/F3/F4 用例（部分行拒、stale 拒、小样本拒、字符串/坏符号拒、跨 top 同表拒、
   换 top 表变放行、切片后同 top 拒）；`test_ann_truncated_residuals` 补 M/N/O 三组
   （末页越限 → limit/true；no_new 但已取全 → false；shape 二次调用不改原对象）。
-  `/universe` 端点读路径（`_universe_cached`）在真实数据面进程重启后生效 → 重启 `stock-live-data`
-  由 systemd 拉起（pid 变、build 一致）。引擎未重启（`src/market.py` 改动需要重启 engine 才生效；
-  但今日无结算窗口，下口 2027-01-04 开盘前重启即可 —— 本轮**未**重启 engine，改的是读路径代码）。
+  已重启 `stock-live-data`（pid 190566 / imported_at 2027-01-01T14:40:36Z / sha 56bd2fbccb53 与磁盘一致）
+  与 `stock-live-engine`（pid 190691，重启后 phase=idle/asof=last_settled_asof=2026-12-31/46 活跃/n_leak=0，
+  coldstart_idempotency_check 后 skip「asof 与信号指纹均未变化」）。
+  生产实测：`/announcements?symbol=sz302132&…&limit=50` → `limit/true/total 59/rows 50`（旧缓存 expiry 后已重取成新形状）；
+  `/universe?date=2026-12-31&top=300` → `ok=true stale=None`、行内带 TRADE_DATE；
+  health 25 项仍原 3 个已知 WARN；weights sha 3c35aad99fe81986、mother_curve sha 5453e511c63f5155 未动。
