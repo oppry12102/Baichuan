@@ -160,6 +160,27 @@ def check():
     add("signals_silent_zero", OK if not (silent_zero or empty_target) else WARN,
         f"ok但n_scores=0且非合法空日 {silent_zero[:6]}；目标为空且未声明空/常数 {empty_target[:6]}")
     add("signals_absent", OK if not absent else WARN, f"{len(absent)} (已下架但在 registry 留档): {absent[:8]}")
+    # 同注双份预警（810f mail#3487 第3条）：两个活跃信号当日的 target_portfolio 几乎完全重合
+    # （overlap = |交集| / min(|A|,|B|) >= 0.9）→ 同一个注在池内吃两份资金权重，稀释火种。
+    # 只提示不阻断：平台不代裁、不撤信号（由作者自查去重）。同注不是故障 → 只进 detail
+    # 的「提示」位，不改 verdict（已知 6ce0↔c183__turnover_inv_20 = 1.00 已确认为同注）。
+    dup_note = ""
+    try:
+        tps = {k: (v.get("target_portfolio") or {}) for k, v in reg.items()
+               if v.get("present", True) and (v.get("target_portfolio") or {})}
+        dup_pairs = []
+        _ks = sorted(tps)
+        for _i in range(len(_ks)):
+            for _j in range(_i + 1, len(_ks)):
+                a, b = set(tps[_ks[_i]]), set(tps[_ks[_j]])
+                if a and b:
+                    ov = len(a & b) / float(min(len(a), len(b)))
+                    if ov >= 0.9:
+                        dup_pairs.append(f"{_ks[_i]}↔{_ks[_j]} {ov:.2f}")
+        dup_note = f"target_portfolio overlap>=0.9 的对 {len(dup_pairs)}: {dup_pairs[:6]}"
+    except Exception as e:
+        dup_note = f"check error {type(e).__name__}: {e}"
+    add("signals_duplicate_targets", OK, dup_note or "none")
 
     # F. weights
     w = C.read_json(os.path.join(BASE, "state", "weights.json"), {}) or {}
