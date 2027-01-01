@@ -152,6 +152,13 @@ def get_parse_cn_ts():
 
 
 def get_ca():
+    """公司行动模块（arena_actions）。
+
+    a1de mail#3226：CACHE_DIR 过去只在首次 import 时设一次并随 `_CA_MOD` 粘住——
+    任何隔离探针/单测在首次调用后把 `C.BASE` 切到 tempdir，`ca.CACHE_DIR` 仍指生产，
+    散表 `cache/actions/*.json` 就穿过 tempdir 落到生产。改为**每次调用都按当前
+    BASE 重锚**（一行、幂等、成本可忽略），使「切 BASE 的隔离调用绝不写生产」成为硬不变量。
+    """
     global _CA_MOD
     if _CA_MOD is None:
         cfg = load_config()
@@ -160,9 +167,9 @@ def get_ca():
         if srcd not in sys.path:
             sys.path.insert(0, srcd)
         import arena_actions as ca  # noqa: E402
-        ca.CACHE_DIR = os.path.join(BASE, "cache", "actions")
-        os.makedirs(ca.CACHE_DIR, exist_ok=True)
         _CA_MOD = ca
+    _CA_MOD.CACHE_DIR = os.path.join(BASE, "cache", "actions")
+    os.makedirs(_CA_MOD.CACHE_DIR, exist_ok=True)
     return _CA_MOD
 
 

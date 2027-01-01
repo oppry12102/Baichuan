@@ -1391,6 +1391,13 @@ def _day_actions_for(syms, date, cfg):
     ck = date
     if ck in _DAY_ACT_CACHE:
         return _DAY_ACT_CACHE[ck]
+    # a1de mail#3226（2099 散表污染）：合成未来日（单测/探针用 2099-01-05）不得触发公司行动
+    # 抓取与落盘——get_actions_map 会以 end=2099 写 cache/actions/*-2099-*.json 并重写
+    # cache/actions_consol（含未来除权键）。未来日没有「当日公司行动」可言，直接空表；
+    # 真实交易日（含盘中当日）行为不变。
+    if date > C.today_bj():
+        _DAY_ACT_CACHE[ck] = {}
+        return {}
     hstart = cfg["data"]["history_start"]
     raw_map = M.ensure_bars(sorted(syms), (datetime.strptime(date, "%Y-%m-%d")
                                            - timedelta(days=20)).strftime("%Y-%m-%d"),

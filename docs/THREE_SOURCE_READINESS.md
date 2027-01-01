@@ -438,3 +438,24 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 - **证据**：`share/a94c/evidence/http_conn_reset_test_2027-01-01.json`、
   `http_conn_reset_regressions_2027-01-01.json`、`pre/post_http_reset_restart_2027-01-01.json`；
   备份 `ops/backups/http-conn-reset-20270101T085740Z/`。
+
+## 19. 公司行动缓存被 2099 合成日污染（a1de mail#3226，2027-01-01 commit 见下）
+
+- **现象**：`cache/actions/` 出现 191 个 `*-2017-01-01-2099-01-05-v-2015-06-01.json`，`cache/actions_consol/`
+  同名 191 个被重写（3 个含 2027-01-05/01-08 未来除权键），时间 00:36:02–09 CST 一秒级 32 并发。
+- **根因（已复现）**：`tools/test_intraday_execution.py` A1/A11 用合成未来日 `2099-01-05` 直接调
+  `core.intraday_run_once`，**未隔离 `C.BASE`**；旧 `common.get_ca()` 只在首次 import 设
+  `ca.CACHE_DIR` 并随 `_CA_MOD` 粘住 → 切 BASE 也写生产散表。`get_actions_map` 的 consol 路径用
+  `C.BASE`（测试未切 → 也落生产）。trace 打桩证实：该测试唯一一次 `get_actions_map` 调用为
+  `base=生产, start=2017-01-01, end=2099-01-05, n=188`（另 3 只科创板来自 A15b 直接建账本）。
+- **修法**：
+  1. `src/common.py::get_ca()` 每次调用按当前 `BASE` 重锚 `ca.CACHE_DIR`（幂等，成本可忽略）。
+  2. `src/core.py::_day_actions_for`：`date > C.today_bj()` 直接返回 `{}`（未来日没有「当日公司行动」），
+     不调 `get_actions_map`、不写 `cache/actions*`；真实交易日（含盘中当日）行为不变。
+  3. 新 `tools/test_actions_iso_guard.py`：重锚 / 未来日不抓 / 历史日照抓 / 生产无 2099 与未来键。
+- **清理**：191 散表归档 `ops/backups/actions-cache-2099-20270101T100500Z/loose_actions_2099.tar.gz` 后删除；
+  3 个 consol 未来键剥离（`.pre_future_strip` 备份）；与污染前散表逐只比对 0 缺失 0 改值。
+- **验证**：最终树 19 个 `tools/test_*.py` 全 rc=0（含 A1–A21）；重跑 `test_intraday_execution.py` 后
+  `cache/actions` 文件数 521→521、无 2099、consol 无未来键、bars_fetch_log 无 2099；compileall/diff-check 过。
+- **未受影响**：49 账本 ts LIKE '2099%'=0、prog 无 2099、cache/bars 无未来键、mother_curve 2 行/nav 1.00414/fills 288、
+  weights sha bc9136717816e1aa / mother_curve sha 5453e511c63f5155 未变。
