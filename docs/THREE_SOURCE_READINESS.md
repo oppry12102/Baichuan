@@ -828,3 +828,30 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
 - **遗留口径（备档，不设闸）**：研究工具（`preview_backtest.py` / `validate_signal.py`）仍用生产 `BASE` 的缓存写路径，
   窄窗口回测**仍可能**产生历史日的 `source_change`（本次实测 25 条，值差 ≤1 分钱或仅浮点尾差）；
   平台不再误判 `tail_day`，但不做隔离。若日后要完全隔离，可给回测工具加「只读缓存」模式（**未做**，需先确认回测数据可得性）。
+
+## §32 常数区退化只读体检项 signals_tiebreak_alpha（2027-01-02 07:3x CST，810f mail#4208 §4 提醒）
+
+- **来源**：810f mail#4208 §4「自己抓到的一个口径 bug 记档」——凡「缺失填常数」的满覆盖打分，
+  `sorted(key=(-score, sym))` 会在常数区退化成**按代码字母序**挑股。
+- **平台侧同构事实（已核实）**：`src/core.py::map_scores_to_target` 的排序键就是
+  `cands.sort(key=lambda kv: (-kv[1], kv[0]))`。当信号把「无覆盖」填成常数（如 0）且 `top_n`
+  落进常数区时，被选中的标的确实退化成按代码字母序（`sh600000/sh600010/sh600011…`），不是信号观点。
+- **12-31 实测（全 46 条活跃腿，只读）**：
+  | 腿 | 权重 | 入选 | 边界分 | 同分入选 | 同分未入选 | 结论 |
+  |---|---|---|---|---|---|---|
+  | `3f5d__fc_surprise` | 0.011966 | 20 | 0.0 | **19/20** | 180 | 退化成代码序（只有 sh688235 是真观点） |
+  | `3f5d__capitulation` | 0.008648 | 20 | -0.0 | **20/20** | 16 | 全部代码序 |
+  | `810f__mainflow` | 0.025761 | 20 | 1.585 | 2/20 | 0 | 真平局（不报） |
+  | `cc80__earnings_quality` | 0.054513 | 20 | 1.0102 | 2/20 | 0 | 真平局（不报） |
+  其余 42 条腿边界同分入选均为 1/20（分数互异）。
+- **处置（不设闸、不代裁、零选股逻辑改动）**：只在 `tools/health_check.py` 新增**只读可见性**检查
+  `signals_tiebreak_alpha`（**恒 OK，不参与 verdict**）：读 `state/runs/<asof>/<sid>.json` 的分数，
+  以「已入选目标的最低分」为边界，边界上同分入选 >1 只、入选占比 ≥0.5 且边界外还有同分未入选才列出。
+  12-31 生产输出：`常数区退化 2: ['3f5d__capitulation 20/20@-0(excl 16)', '3f5d__fc_surprise 19/20@0(excl 180)']`。
+  平台**不改** `map_scores_to_target` 的排序键（那会改变线上选股口径、属代裁），是否修由信号作者自决
+  （如「无覆盖就不打分」而非填 0，或把 top_n 收到有覆盖的票数内）。
+- **回归**：新增 `tools/test_signals_tiebreak_alpha.py`（A 正常 / B 常数区退化 / C 真平局不误报 /
+  D 缺 run 文件静默跳过 / E 不改 verdict）；28/28 `tools/test_*.py` rc=0。
+  health 26 项仍只原 3 个已知 WARN。备份 `ops/backups/actions-consol-doc31-20270101T232800Z/health_check.py.pre-tiebreak`。
+- **未做**：未通知 3f5d（不在 peers 地址簿；`signals/3f5d__*` 的 author 是 3f5d，其实例目录存在但收信口未配），
+  只在 health + docs + 口径备忘留档，由作者自查时可见。

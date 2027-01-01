@@ -182,6 +182,40 @@ def check():
         dup_note = f"check error {type(e).__name__}: {e}"
     add("signals_duplicate_targets", OK, dup_note or "none")
 
+    # E2. 常数区退化（810f mail#4208 §4「缺失填常数」方法学提醒，2027-01-01）：
+    # 平台 map_scores_to_target 的排序键是 (-score, symbol) → 当信号把「无覆盖」填成常数
+    # （如 0）且 top_n 落进常数区时，被选中的标的退化成**按代码字母序**（sh600000/sh600010…），
+    # 不是信号观点。平台不代裁、不改选股逻辑（不设闸），这里只做**只读可见性**：
+    # 读 state/runs/<asof>/<sid>.json 的分数，找「已入选目标的最低分」作为边界，
+    # 若边界上有多只同分（tied_picks>1）就把该腿列出来（恒 OK，不参与 verdict）。
+    # 判据：入选集合里同分占比 frac >= 0.5 且边界外还有同分未入选（tied_excluded>0）才提示。
+    tie_note = ""
+    try:
+        tie_rows = []
+        for _sid, _v in sorted(reg.items()):
+            if not _v.get("present", True):
+                continue
+            _tp = _v.get("target_portfolio") or {}
+            _rp = os.path.join(BASE, "state", "runs", asof, f"{_sid}.json")
+            if not _tp or not os.path.exists(_rp):
+                continue
+            _sc = (C.read_json(_rp, {}) or {}).get("scores") or {}
+            _sc = {str(_k).lower(): float(_x) for _k, _x in _sc.items()}
+            _picked = [_s for _s in _tp if _s in _sc]
+            if len(_picked) < 2:
+                continue
+            _b = min(_sc[_s] for _s in _picked)
+            _in = [_s for _s in _picked if _sc[_s] == _b]
+            _out = [_s for _s, _x in _sc.items() if _x == _b and _s not in _tp]
+            _frac = len(_in) / float(len(_picked))
+            if len(_in) > 1 and _frac >= 0.5 and _out:
+                tie_rows.append(f"{_sid} {len(_in)}/{len(_picked)}@{_b:g}(excl {len(_out)})")
+        tie_note = (f"常数区退化 {len(tie_rows)}: {tie_rows[:6]}" if tie_rows
+                    else "none")
+    except Exception as e:  # noqa: BLE001
+        tie_note = f"check error {type(e).__name__}: {e}"
+    add("signals_tiebreak_alpha", OK, tie_note)
+
     # F. weights
     w = C.read_json(os.path.join(BASE, "state", "weights.json"), {}) or {}
     ww = w.get("weights") or {}
