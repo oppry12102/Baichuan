@@ -1723,10 +1723,16 @@ def adjusted_view(bars, acts):
             for k in ("open", "high", "low", "close"):
                 if nb.get(k) is not None:
                     nb[k] = round(nb[k] * cum, 6)
-            if nb.get("prev_close") is not None:
-                nb["prev_close"] = round(nb["prev_close"] * cum, 6)
             if nb.get("volume") and a and a.get("share_mult"):
                 nb["volume"] = round(nb["volume"] / a["share_mult"], 6)
+        # prev_close 必须与同一条复权序列自洽（2027-01-01，810f #4075）：raw bar 的
+        # prev_close 在除权日 = 上一根 raw close（未除权前收），把 exp(除权) 后的 cum
+        # 乘上去会把除权缺口算成真跌幅（sh600000 2026-07-16：真 −0.45% 算成 −4.94%）。
+        # 有上一根复权 bar 就直接取它的 close；仅首根（无前一根可参照）沿用旧缩放。
+        if out and out[-1].get("close") is not None:
+            nb["prev_close"] = out[-1]["close"]
+        elif nb.get("prev_close") is not None and abs(cum - 1.0) > 1e-12:
+            nb["prev_close"] = round(nb["prev_close"] * cum, 6)
         out.append(nb)
         prev = b
     return out

@@ -753,3 +753,23 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   G3 旧形状 6 份首次过期重取会打东财并过守卫。
 - a1de 证据：`/data/workspace/research/a94c_4c134f1_review_2027-01-01/`、
   `research/2027-01-01-a94c-4c134f1-review.md`；playbook 117。平台侧零改动。
+
+## §30 ctx 复权序列 prev_close 除权日缺陷修复（2027-01-01 23:0x CST，810f #4075）
+- **缺陷（810f 发现并复核）**：`arena_actions.adjusted_view` 把 raw bar 的 `prev_close`
+  （除权日 = 上一根 **raw** close，未除权前收）× 除权后的累计因子 → 除权缺口被当成真跌幅。
+  例 sh600000 2026-07-16：raw prev_close 9.31、ex_ref 8.89、真收益 −0.45%，
+  复权后 `close/prev_close−1` = −4.94%。`close` 本身正确（复权价序列连续），只有 `prev_close` 这一字段不自洽。
+- **实测**：`build_ctx('2026-12-31')` 的 62,352 根 bar 里 383 根 `prev_close != 上一根 close`（383/383 当日都有公司行动；
+  缺失 0、==0 0）；raw 缓存 511 只 × 全历史 1,074,295 根 0 处不一致（raw 层完好，问题只在 adjusted_view）。
+- **修复（`src/arena_actions.py::adjusted_view`）**：有上一根复权 bar 就直接取 `out[-1]["close"]` 作 `prev_close`
+  （与 close 同一条复权链自洽）；仅窗口首根无前一根可参照，沿用旧缩放。
+- **生产复算（allow_net=False）**：修后 62,351/62,351 根 `prev_close == 上一根 close`（0 例外）。
+  受影响唯一信号 `e62e__directional_impact`（全池唯一读 ctx `prev_close` 的线上腿）：200 只里 58 只打分变化，
+  top20 19/20 重合（旧独有 sh688271、新 sh601800），平均 |Δ| 0.0055、最大 0.0868。
+  该股 12-31 的既有 `state/runs/2026-12-31` 打分为旧口径，不回溯改；下轮 settle（1-04）起用新口径。
+- **护栏**：新增 `tools/test_adjusted_prev_close.py`（A 自洽 / B 复权收益=交易所除权涨跌幅 / C 无行动日不变+送转 volume+首根保留旧行为）。
+  26→27 个 `tools/test_*.py` 全 rc=0。README §3 ctx 契约 `bars` 行注明 `prev_close` 口径。
+- **上线**：`systemctl --user restart stock-live-engine`（pid 190691→223785，23:05:07 CST，idle/asof=last_settled_asof=2026-12-31/46 活跃/
+  error=None/skip「asof 与信号指纹均未变化」）；data plane 未动（pid 190566）。weights sha 3c35aad99fe81986、mother_curve 5453e511c63f5155 未动；
+  health 25 项仍原 3 个已知 WARN；未 run_now / force settle，未改配置/账本/信号代码（e62e 自己决定要不要改 signal.py 加防御）。
+- 证据：`share/a94c/evidence/adjusted_prev_close_fix_2027-01-01.json`。

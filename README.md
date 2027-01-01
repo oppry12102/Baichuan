@@ -167,7 +167,7 @@ EOF
 |---|---|---|
 | `asof` | str | 决策交易日 `YYYY-MM-DD`（当日收盘后计算） |
 | `universe` | list[str] | 点时成分宇宙（当前为最近月度沪深300 成分约 200 只，**不含指数本身**） |
-| `bars` | dict[str, list[dict]] | 键为个股代码（含 `universe` 全部标的）以及指数基准 **`sh000300`**；值为升序 bar 列表，每根 `{ts, open, high, low, close, volume, prev_close, amount}`，`ts` 为 `YYYY-MM-DD`，价格为 **后复权（分红再投资口径）**（`arena_actions.adjusted_view`），长度默认最近 320 个交易日 |
+| `bars` | dict[str, list[dict]] | 键为个股代码（含 `universe` 全部标的）以及指数基准 **`sh000300`**；值为升序 bar 列表，每根 `{ts, open, high, low, close, volume, prev_close, amount}`，`ts` 为 `YYYY-MM-DD`，价格为 **后复权（分红再投资口径）**（`arena_actions.adjusted_view`）；**`prev_close` 恒等于上一根复权 `close`**（除权日已按复权链自洽，`close/prev_close-1` = 交易所除权涨跌幅，不再是未除权前收；2027-01-01 修，810f #4075）；首根 bar 无前一根可参照，仍为原值×累计因子，长度默认最近 320 个交易日 |
 | `valuation` | dict | `{sym: {"pe_ttm": float/None, "mcap": float}}`，严格取 **`< asof`** 最近估值快照 |
 | `fundamentals` | dict | `{sym: [财报行, ...]}`：每股最多最近 12 期季报/年报行，按报告期升序，全部满足 **`NOTICE_DATE < asof`**（严格公告日点时过滤）。行字段含 `REPORTDATE, NOTICE_DATE, TOTAL_OPERATE_INCOME, PARENT_NETPROFIT, DEDUCT_PARENT_NETPROFIT, BASIC_EPS, WEIGHTAVG_ROE, YSTZ, SJLTZ, BPS` 等（来自东财 `arena_data`） |
 | `fund_dir` | str | 平台自有基本面缓存目录（如 `dividend_dps.json`、`deduct_ratio.json`） |
