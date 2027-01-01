@@ -549,8 +549,10 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   （total 可得且 rows<total），`arena_actions._ANN_LAST` 记 `stop_reason/total_mismatch/legacy_cache`，
   total_mismatch 单独 stderr 留痕（证据没缺，只是数据质量标记）。
 - 现状 cninfo 的 total 与 rows 一致（170/170、320/320、103/103、79/79），新口径在生产不改变任何一次结果。
-- 回归 `tools/test_ann_truncated_residuals.py` 加 G–K（done+total 虚高 / 首页空 total=0 / 中途空页 /
-  首页空 total>0 / total 缺失+done）。
+- 回归 `tools/test_ann_truncated_residuals.py` 加 G–L（done+total 虚高 / 首页空 total=0 / 中途空页 /
+  首页空 total>0 / total 缺失+done / 端点形状：旧缓存 `legacy_cache=true`、中间版本缓存现算 total_mismatch）。
+- 端点形状由 `arena_data._ann_response_shape(d)` 统一：data 仍为列表，顶层
+  total/truncated/stop_reason/total_mismatch/legacy_cache 五项**形状恒定**（缺哪项补哪项）。
 
 ### C. /health build：区分「文件已改」与「进程已重启」；旧缓存标记（a1de mail#3610 补充3(b)）
 - `build.sha256_12/mtime` 改为 **import 时快照**（本进程真正在跑的代码），另给 `pid`、`imported_at`、

@@ -490,6 +490,27 @@ def _health_payload():
         "note": "财报/公告/估值；同一份缓存给所有仓主；读接口免票公开"}
 
 
+def _ann_response_shape(d):
+    """把 _cached 的返回整理成端点响应：data 仍为列表，顶层带 total/truncated/stop_reason/total_mismatch。
+
+    - 命中修复前写的缓存（无 stop_reason）→ `legacy_cache=true`，truncated 是旧判据的值，原样返回；
+    - 中间版本写的缓存（有 stop_reason、无 total_mismatch）→ 按 total/rows 现算 total_mismatch，
+      保证响应形状一致（a1de mail#3610 补充3）。
+    """
+    if not (isinstance(d, dict) and isinstance(d.get("data"), dict)):
+        return d
+    d = dict(d)
+    meta = d.pop("data")
+    d["data"] = meta.pop("rows", [])
+    d.update(meta)
+    if "stop_reason" not in meta:
+        d["legacy_cache"] = True
+    if "total_mismatch" not in meta:
+        total = d.get("total")
+        d["total_mismatch"] = bool(isinstance(total, int) and total >= 0 and len(d["data"]) < total)
+    return d
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -552,15 +573,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 数百页请求。TTL 内命中修复前写的缓存时标 legacy_cache=true（a1de mail#3610 补充3(b)）。
                 d = _cached("announcements", code, f"{start}_{end}_l{lim}_v2",
                             fetch=lambda: fetch_announcements_payload(code, mkt, start, end, lim))
-                if isinstance(d, dict) and isinstance(d.get("data"), dict):
-                    d = dict(d)
-                    meta = d.pop("data")
-                    d["data"] = meta.pop("rows", [])
-                    d.update(meta)
-                    if "stop_reason" not in meta:
-                        # 修复前写的缓存：truncated 按旧判据算，不可当作新口径读
-                        d["legacy_cache"] = True
-                return self._json(d)
+                return self._json(_ann_response_shape(d))
             if path == "/industry":
                 d = _cached("industry", code, fetch=lambda: fetch_industry(code, mkt))
                 return self._json(d)

@@ -20,6 +20,7 @@ a1de mail#3610 补充3(a) 追加（truncated = 我们主动停；服务端自相
   I. 中途空页（第 3 页空，total 虚高）→ truncated=True、total_mismatch=True
   J. 首页即空但 total>0 → truncated=True
   K. total 不可得 + done → truncated=False（服务端明确取完）
+  L. 端点形状：修复前写的缓存 → legacy_cache=true（truncated 原样）；中间版本缓存 → 现算 total_mismatch
 """
 import importlib.util
 import json
@@ -27,6 +28,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -219,8 +221,45 @@ def case_k_total_missing_done():
     return {"stop_reason": r["stop_reason"], "truncated": r["truncated"]}
 
 
+def case_l_legacy_cache_shape():
+    """端点形状：修复前写的缓存 → legacy_cache=true（truncated 原样）；中间版本缓存 → 现算 total_mismatch。"""
+    td = tempfile.mkdtemp(prefix="ann-legacy-")
+    old_cache = A.CACHE
+    try:
+        A.CACHE = td
+        legacy = {"ok": True, "as_of": "2027-01-01T11:00:00Z", "_ts": time.time(),
+                  "data": {"rows": [{"id": str(i), "time": "2026-12-30", "title": "t"} for i in range(1, 31)],
+                           "total": 30, "pages": 1, "has_more": False, "truncated": False}}
+        path = os.path.join(td, "announcements-600031-2025-01-01_2026-12-31_l400_v2.json")
+        json.dump(legacy, open(path, "w"), ensure_ascii=False)
+
+        def _no_fetch():
+            raise AssertionError("不该重取：缓存应命中")
+
+        d = A._cached("announcements", "600031", "2025-01-01_2026-12-31_l400_v2", fetch=_no_fetch)
+        r = A._ann_response_shape(d)
+        assert isinstance(r["data"], list) and len(r["data"]) == 30, r
+        assert r.get("legacy_cache") is True and r["truncated"] is False, r
+        assert r["total_mismatch"] is False, r
+        assert "stop_reason" not in r, r
+
+        mid = {"ok": True, "as_of": "2027-01-01T11:40:00Z", "_ts": time.time(),
+               "data": {"rows": [{"id": str(i)} for i in range(1, 46)], "total": 500, "pages": 2,
+                        "has_more": False, "truncated": True, "stop_reason": "done"}}
+        json.dump(mid, open(path, "w"), ensure_ascii=False)
+        r2 = A._ann_response_shape(A._cached("announcements", "600031", "2025-01-01_2026-12-31_l400_v2",
+                                             fetch=_no_fetch))
+        assert "legacy_cache" not in r2 and r2["stop_reason"] == "done", r2
+        assert r2["truncated"] is True and r2["total_mismatch"] is True, r2   # truncated 保持缓存里的值
+        return {"legacy_flag": True, "mid_version_total_mismatch": r2["total_mismatch"]}
+    finally:
+        A.CACHE = old_cache
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def main():
     res = {
+        "l_legacy_cache_shape": case_l_legacy_cache_shape(),
         "g_done_but_total_overcounts": case_g_done_but_total_overcounts(),
         "h_first_page_empty_total_zero": case_h_first_page_empty_total_zero(),
         "i_midway_empty": case_i_midway_empty(),
