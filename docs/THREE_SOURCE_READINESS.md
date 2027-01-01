@@ -413,3 +413,28 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   17 个 `tools/test_*.py` 全 rc=0，观澜 H9 7 residual、H8 5 residual 全 false，idle-errors
   探针 `--expect-fixed` rc=0；compileall / git diff --check 过。
 - 备份：`ops/backups/health-waiting-h9d-<UTC>/`。
+
+## 18. HTTP 客户端中途断开不刷服务端 traceback（司衡 a94c 自审，2027-01-01 commit d90c3a9）
+
+- **现象**：2027-01-01 16:27:06 / 16:27:07 / 16:30:39 / 16:47:05 多次 journal 出现
+  `/status` do_GET → `_json` → `wfile.write` → `ConnectionResetError` 的完整 traceback（外部客户端
+  短超时先断开）。纯日志噪声，不影响状态与控制面，但污染 journal 并可能遮蔽真异常。
+- **修法（src/server.py）**：
+  - 新增 `QuietThreadingHTTPServer.handle_error`：仅 `ConnectionResetError/BrokenPipeError/ConnectionAbortedError/TimeoutError`
+    静默返回；其它异常仍走 `super().handle_error`（不吞真问题）。`main()` 的 ctrl/web 两个 server 换用该类。
+  - `Handler._write_bytes` 对 `wfile.write` 的上述断开异常静默；`_json` 在 header 写阶段同样捕获。
+    HTML（`/`、`/index.html`）与 `/reports/latest.md` 两处裸 `wfile.write` 改走 `_write_bytes`。
+  - 端点行为、状态/账本/调度/结算逻辑零改动；health 检查项未变（仍 23 项）。
+- **验证**：新 `tools/test_http_conn_reset.py` 5 组断言全过——正常 GET 200+响应体完整；Quiet 对四类
+  断开异常 stderr=0 字节；旧 `ThreadingHTTPServer` 同异常仍打 381 字节 traceback（噪声正控制）；
+  真实 `RuntimeError` Quiet 仍打印 traceback（不吞正控制）；`_write_bytes` 对断开不抛异常。
+  最终树 **18 个 `tools/test_*.py` 全 rc=0**（含 A1–A21），compileall / git diff --check 过。
+- **上线**：17:00:13 BJ 正常 restart → PID **3758459**，idle/error=None，asof=last_settled_asof=2026-12-31，
+  47/47 active，n_leak=0。重启后 48 账本 BOOT、0 非 BOOT（`sig_2ea3__forecast_dip_rebound` 空仓日
+  不写 BOOT 属既有行为）；weights 文件 sha bc9136717816e1aa、mother_curve sha 5453e511c63f5155 未变，
+  mother DAY_SNAPSHOT=2/ORDER_FILLED=285/ORDER_PART=3 未变，无 close_confirmation_* 文件；
+  health 仅原 3 个已知 WARN。修后实测：5 次对 /status 主动 RST 客户端后 journal traceback 计数 7→7（无新增），
+  随后正常 /status 仍 200。
+- **证据**：`share/a94c/evidence/http_conn_reset_test_2027-01-01.json`、
+  `http_conn_reset_regressions_2027-01-01.json`、`pre/post_http_reset_restart_2027-01-01.json`；
+  备份 `ops/backups/http-conn-reset-20270101T085740Z/`。
