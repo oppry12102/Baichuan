@@ -21,7 +21,8 @@
     "smooth": 5,
     "z_window": 20,
     "max_single": 0.15,
-    "ret_scale_floor": 0.004
+    "ret_scale_floor": 0.004,
+    "cold_start_scale": "cs_sd"
   },
   "engine_common": {
     "max_single_weight": 0.1,

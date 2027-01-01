@@ -335,7 +335,14 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
     lim = max(1, int(limit))
     rows, seen = [], set()
     total, has_more, page = None, None, 1
-    while len(rows) < lim and page <= ANN_MAX_PAGES:
+    stop = "done"
+    while True:
+        if len(rows) >= lim:
+            stop = "limit"
+            break
+        if page > ANN_MAX_PAGES:
+            stop = "max_pages"
+            break
         j = _ann_query(stock, column, start, end, page)
         if total is None:
             total = j.get("totalAnnouncement")
@@ -344,6 +351,7 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
         has_more = bool(j.get("hasMore"))
         anns = j.get("announcements") or []
         if not anns:
+            stop = "empty"
             break
         new = 0
         for a in anns:
@@ -353,12 +361,24 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
             seen.add(aid)
             rows.append(_ann_norm(a))
             new += 1
-        if not new or not has_more:      # 翻不动了 / 到窗口末尾
+        if not new:                      # 翻不动了（服务端忽略 pageNum，返回同一批）
+            stop = "no_new"
+            break
+        if not has_more:                 # 到窗口末尾
+            stop = "done"
             break
         page += 1
-    truncated = bool(has_more) and len(rows) >= lim
+    # a1de mail#3518：truncated 旧判据 `has_more and len(rows) >= lim` 在两条静默路径上
+    # 会假报 false（翻不动 no_new 但 total 远大于 rows；撞 ANN_MAX_PAGES 保险丝）。
+    # 改以服务端 total 为准：len(rows) < total 即「没取全」；total 不可得时退回旧判据。
+    if stop == "limit":
+        truncated = True
+    elif isinstance(total, int) and total >= 0:
+        truncated = len(rows[:lim]) < total
+    else:
+        truncated = bool(has_more) or stop in ("max_pages", "no_new")
     return {"rows": rows[:lim], "total": total, "pages": page,
-            "has_more": has_more, "truncated": truncated}
+            "has_more": has_more, "truncated": truncated, "stop_reason": stop}
 
 
 def fetch_announcements(code, mkt, start, end, limit=30):

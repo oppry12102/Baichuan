@@ -30,14 +30,50 @@ import market as M
 import allocator as A
 import minute as MIN
 
-STATE_DIR = os.path.join(C.BASE, "state")
-LEDGERS_DIR = os.path.join(STATE_DIR, "ledgers")
-REGISTRY_P = os.path.join(STATE_DIR, "registry.json")
-PERF_P = os.path.join(STATE_DIR, "perf.json")
-MCURVE_P = os.path.join(STATE_DIR, "mother_curve.json")
-WEIGHTS_P = os.path.join(STATE_DIR, "weights.json")
-STATUS_P = os.path.join(STATE_DIR, "status.json")
-LOCK_P = os.path.join(STATE_DIR, ".settle.lock")
+def _derive_state_paths(base):
+    """九个 state 路径常量由 base 派生的唯一来源（anchor_base 与 import 时共用）。"""
+    sd = os.path.join(base, "state")
+    return {
+        "STATE_DIR": sd,
+        "LEDGERS_DIR": os.path.join(sd, "ledgers"),
+        "REGISTRY_P": os.path.join(sd, "registry.json"),
+        "PERF_P": os.path.join(sd, "perf.json"),
+        "MCURVE_P": os.path.join(sd, "mother_curve.json"),
+        "WEIGHTS_P": os.path.join(sd, "weights.json"),
+        "STATUS_P": os.path.join(sd, "status.json"),
+        "LOCK_P": os.path.join(sd, ".settle.lock"),
+        "INTRADAY_STATUS_P": os.path.join(sd, "intraday_status.json"),
+    }
+
+
+_PATH_CONSTS = ("STATE_DIR", "LEDGERS_DIR", "REGISTRY_P", "PERF_P", "MCURVE_P",
+                "WEIGHTS_P", "STATUS_P", "LOCK_P", "INTRADAY_STATUS_P")
+_ANCHOR_BASE = C.BASE
+globals().update(_derive_state_paths(_ANCHOR_BASE))
+
+
+def anchor_base(base=None, force=False):
+    """把九个 state 路径常量随 C.BASE 重锚（a1de mail#3518 新发现1）。
+
+    背景：这九个常量在 import 时按当时的 C.BASE 算好并冻结；之后任何 `C.BASE = td`
+    的隔离调用（新测试/探针）都不会改动它们 → K.settle()/K.write_status() 会静默
+    写进生产 state/（LOCK_P 还是裸 open，打桩 atomic_write_json 也拦不住）。
+    修法：每次调用入口先 anchor_base()——若某常量仍等于「上次锚定的 base 派生值」（即
+    没人显式改过它），就随当前 C.BASE 重锚；被显式改过（测试里 K.STATE_DIR = ... 的
+    老写法）则原样保留，不破坏既有隔离用例。C.BASE 没变时是常数时间 no-op。
+    """
+    global _ANCHOR_BASE
+    b = base or C.BASE
+    changed = []
+    if b != _ANCHOR_BASE or force:
+        old_d = _derive_state_paths(_ANCHOR_BASE)
+        new_d = _derive_state_paths(b)
+        for k in _PATH_CONSTS:
+            if force or globals()[k] == old_d[k]:
+                globals()[k] = new_d[k]
+                changed.append(k)
+        _ANCHOR_BASE = b
+    return changed
 
 SID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
@@ -65,6 +101,7 @@ def intraday_now(now=None):
 
 
 def write_status(**kw):
+    anchor_base()
     cur = C.read_json(STATUS_P, {}) or {}
     cur.update(kw)
     cur["updated_at"] = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
@@ -77,6 +114,7 @@ def get_engine(key, kind, cfg, meta=None):
     信号子账户支持 meta["engine_cfg"] 自定义覆盖其独立子引擎参数（如 max_single_weight），
     且若 meta["max_single_target"] 高于引擎单票上限，自动把子引擎上限放宽到其上方 2% 余量。
     """
+    anchor_base()
     ck = f"{kind}:{key}"
     e = _ENG_CACHE.get(ck)
     d = os.path.join(LEDGERS_DIR, "mother" if kind == "mother" else f"sig_{key}")
@@ -640,6 +678,7 @@ def compute_signals_fingerprint(signals_map, cfg):
 
 def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="auto"):
     """结算入口（带文件排他锁，重入安全）。返回 dict 摘要。"""
+    anchor_base()
     os.makedirs(STATE_DIR, exist_ok=True)
     lockf = open(LOCK_P, "w")
     try:
@@ -1105,6 +1144,7 @@ def peer_recipients():
 
 def deliver_report_once(board, md, cfg, fp):
     """Deliver each report key once per recipient; retry only failed/new inboxes."""
+    anchor_base()
     path = os.path.join(STATE_DIR, "last_peer_report.json")
     last_pr = C.read_json(path, {}) or {}
     asof = board["asof"]
@@ -1225,6 +1265,7 @@ def _heal_missing_open_orders_locked(cfg=None):
 
 def heal_missing_open_orders(cfg=None):
     """Serialized heartbeat: never overlap another heal or a formal settlement."""
+    anchor_base()
     if not _HEAL_THREAD_LOCK.acquire(blocking=False):
         return {"skipped": "another_heal_running"}
     lockf = None
@@ -1266,6 +1307,7 @@ def _intraday_cfg(cfg):
 
 
 def write_intraday_status(**kw):
+    anchor_base()
     cur = C.read_json(INTRADAY_STATUS_P, {}) or {}
     cur.update(kw)
     cur["updated_at"] = C.now_bj().strftime("%Y-%m-%d %H:%M:%S")
@@ -1458,6 +1500,7 @@ def intraday_run_once(date=None, now=None, allow_net=True, cfg=None,
     返回摘要 dict（供测试与 /status 使用）。
     """
     cfg = cfg or C.load_config()
+    anchor_base()
     ex = _intraday_cfg(cfg)
     now = now or C.now_bj()
     date = date or now.strftime("%Y-%m-%d")

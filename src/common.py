@@ -40,7 +40,7 @@ DEFAULTS = {
     "signal": {"default_top_n": 20, "min_top_n": 3, "max_top_n": 80, "target_exposure": 0.92,
                "max_single_target": 0.095, "timeout_s": 12, "mem_mb": 1536},
     "fixed_share": {"alpha": 0.15, "eta": 1.2, "smooth": 5, "z_window": 20, "max_single": 0.15,
-                    "ret_scale_floor": 0.004},
+                    "ret_scale_floor": 0.004, "cold_start_scale": "cs_sd"},
     "engine_common": {
         "max_single_weight": 0.10, "sector_cap": 1.0, "cash_floor": 0.05,
         "daily_loss_breaker": 0.5, "total_drawdown_breaker": 0.8, "total_drawdown_release": 0.78,

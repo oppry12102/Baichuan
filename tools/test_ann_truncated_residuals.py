@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""公告分页 truncated 残留（a1de mail#3518 新发现2 → 司衡 2027-01-01）。
+
+旧判据 `truncated = bool(has_more) and len(rows) >= lim` 在两条「静默没取全」路径上假报 false：
+  A. 翻不动（服务端忽略 pageNum，每页同一批 id），total 远大于 rows；
+  B. 撞 ANN_MAX_PAGES 保险丝（rows=6000 / total=9000）且 limit 很大。
+修法：truncated 以服务端 total 为准（len(rows) < total 即 true）；stop=="limit" 必 true；
+      返回体加 stop_reason ∈ {done,limit,no_new,max_pages,empty}。
+断言（全打桩，不联网）：
+  A. 翻不动 → stop_reason=no_new、truncated=True（rows 30 / total 500）
+  B. 撞 max_pages → stop_reason=max_pages、truncated=True
+  C. 正常取完 rows==total → truncated=False、stop_reason=done
+  D. 撞 limit → truncated=True、stop_reason=limit
+  E. total 不可得（None）→ 退回旧判据（has_more 或 stop∈{max_pages,no_new}）
+  F. /announcements 端点把 total/truncated/stop_reason 透传，data 仍为列表
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE / "src"))
+sys.path.insert(0, str(BASE / "data_plane"))
+
+spec = importlib.util.spec_from_file_location("arena_data_annt", BASE / "data_plane" / "arena_data.py")
+A = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(A)
+
+
+def _page(ids, total=None, has_more=True):
+    return {"announcements": [{"announcementId": str(i), "announcementTitle": "t",
+                               "announcementTime": 1798700000000, "secCode": "600031",
+                               "secName": "x", "adjunctUrl": "x.PDF"} for i in ids],
+            "totalAnnouncement": total, "hasMore": has_more}
+
+
+def _with_get(fake_get, fn):
+    old_get, old_sl = A._get, A._stock_list
+    A._get = fake_get
+    A._stock_list = lambda: [{"code": "600031", "orgId": "org600031"}]
+    try:
+        return fn()
+    finally:
+        A._get, A._stock_list = old_get, old_sl
+
+
+def case_a_stuck_repeating():
+    same = list(range(1, 31))
+
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page(same, total=500, has_more=True)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=500))
+    assert len(r["rows"]) == 30 and r["total"] == 500, r
+    assert r["stop_reason"] == "no_new", r
+    assert r["truncated"] is True, r          # 旧代码这里假报 False
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"], "rows": len(r["rows"])}
+
+
+def case_b_max_pages():
+    calls = {"n": 0}
+
+    def fake_get(url, timeout=15, data=None, headers=None):
+        calls["n"] += 1
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        ids = list(range((pn - 1) * 30 + 1, pn * 30 + 1))
+        return _page(ids, total=99999, has_more=True)
+
+    old_mp = A.ANN_MAX_PAGES
+    A.ANN_MAX_PAGES = 200
+    try:
+        r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+            "600031", "SH", "2025-01-01", "2026-12-31", limit=9000))
+    finally:
+        A.ANN_MAX_PAGES = old_mp
+    assert r["stop_reason"] == "max_pages", r
+    assert len(r["rows"]) == 6000 and r["total"] == 99999, (len(r["rows"]), r["total"])
+    assert r["truncated"] is True, r          # 旧代码这里假报 False
+    assert calls["n"] == 200, calls
+    return {"stop_reason": r["stop_reason"], "rows": len(r["rows"]), "truncated": r["truncated"]}
+
+
+def case_c_complete():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        ids = list(range(1, 31)) if pn == 1 else list(range(31, 46))
+        return _page(ids, total=45, has_more=pn == 1)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert len(r["rows"]) == 45 and r["total"] == 45, r
+    assert r["truncated"] is False and r["stop_reason"] == "done", r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"], "rows": len(r["rows"])}
+
+
+def case_d_limit_hit():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        return _page(list(range((pn - 1) * 30 + 1, pn * 30 + 1)), total=500, has_more=True)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=45))
+    assert len(r["rows"]) == 45 and r["truncated"] is True and r["stop_reason"] == "limit", r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"], "rows": len(r["rows"])}
+
+
+def case_e_total_missing():
+    same = list(range(1, 31))
+
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page(same, total=None, has_more=True)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=500))
+    assert r["total"] is None and r["stop_reason"] == "no_new", r
+    assert r["truncated"] is True, r          # total 不可得时不让「翻不动」沉默
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"], "total": r["total"]}
+
+
+def case_f_endpoint_passthrough():
+    td = tempfile.mkdtemp(prefix="ann-ep-")
+    old_cache = A.CACHE
+    rows = [{"id": str(i), "time": "2026-12-30", "title": "t"} for i in range(1, 31)]
+
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page(list(range(1, 31)), total=500, has_more=True)   # 形态同 A
+
+    A.CACHE = td
+    try:
+        payload = _with_get(fake_get, lambda: A.fetch_announcements_payload(
+            "600031", "SH", "2025-01-01", "2026-12-31", 400))
+        assert payload["truncated"] is True and payload["stop_reason"] == "no_new", \
+            {k: v for k, v in payload.items() if k != "rows"}
+        d = A._cached("announcements", "600031", "2025-01-01_2026-12-31_l400_v2",
+                      fetch=lambda: payload)
+        assert isinstance(d["data"], dict) and d["data"]["total"] == 500
+        assert d["data"]["truncated"] is True and d["data"]["stop_reason"] == "no_new"
+        return {"payload_keys": sorted(k for k in payload if k != "rows"),
+                "cache_file": os.path.basename(
+                    next(f for f in os.listdir(td) if f.startswith("announcements-600031")))}
+    finally:
+        A.CACHE = old_cache
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def main():
+    res = {
+        "a_stuck_repeating": case_a_stuck_repeating(),
+        "b_max_pages": case_b_max_pages(),
+        "c_complete": case_c_complete(),
+        "d_limit_hit": case_d_limit_hit(),
+        "e_total_missing": case_e_total_missing(),
+        "f_endpoint_passthrough": case_f_endpoint_passthrough(),
+    }
+    print(json.dumps({"ok": True, "case": "ann_truncated_residuals", "result": res},
+                     ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
