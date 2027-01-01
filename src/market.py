@@ -888,24 +888,40 @@ def universe_asof(asof, cfg=None):
     else:
         u = []
     if not u:
+        # 回退：公开市值接口的按日快照。e62e mail#3602「200 + 完整数据 ≠ 数据属于请求的那一天」——
+        # 这里不轻信请求成功：响应必须是 {ok, data:{date, rows}}、date 必须等于 asof，且每行 SECUCODE
+        # 能解析，否则宁可回 []（由调用方 core.settle 的空宇宙闸拒绝结算），绝不拿别一天的名单当点时宇宙。
+        # 旧实现的 `j.get("universe") or j.get("rows") or j.get("data")` 对真实响应（data 是 dict）
+        # 永远取不到 list → 回退其实一直是空；现在按真实形状解析并补上日期校验。
         try:
             url = f"{cfg['data']['arena_data_url']}/universe?date={asof}&top=300"
             with urllib.request.urlopen(url, timeout=15) as r:
                 j = json.loads(r.read().decode("utf-8"))
-            rows = j.get("universe") or j.get("rows") or j.get("data") or []
-            if isinstance(rows, list):
-                for it in rows:
-                    if isinstance(it, str):
-                        u.append(it.lower())
-                    elif isinstance(it, dict) and (it.get("symbol") or it.get("code")):
-                        s = str(it.get("symbol") or it.get("code"))
-                        try:
-                            u.append(split_symbol(s)[0] + split_symbol(s)[1])
-                        except Exception:
-                            pass
+            data = j.get("data") if isinstance(j, dict) else None
+            if isinstance(data, dict):
+                if str(data.get("date") or "")[:10] != asof:
+                    raise RuntimeError(f"universe date mismatch: want {asof} got {data.get('date')}")
+                rows = data.get("rows") or []
+            else:
+                rows = []                             # 其它形状（含无日期可验的旧形状）一律不认
+            for it in rows:
+                if isinstance(it, dict):
+                    sc = str(it.get("SECUCODE") or it.get("symbol") or it.get("code") or "")
+                elif isinstance(it, str):
+                    sc = it
+                else:
+                    continue
+                try:
+                    if "." in sc:
+                        code, mkt = sc.split(".", 1)
+                        u.append(mkt.lower() + code)
+                    else:
+                        u.append(split_symbol(sc)[0] + split_symbol(sc)[1])
+                except Exception:
+                    continue
             u = sorted(set(u))
         except Exception:
-            pass
+            u = []
     return u
 
 

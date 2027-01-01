@@ -269,13 +269,40 @@ def fetch_valuation_history(code, mkt, start, end, limit=5000):
             "count": len(rows), "rows": rows[:limit]}
 
 
+def _universe_key_rows(rows):
+    """整表指纹用的行键：(SECUCODE, CLOSE_PRICE, TOTAL_MARKET_CAP)。"""
+    return sorted((str(r.get("SECUCODE") or r.get("SECURITY_CODE") or ""),
+                   r.get("CLOSE_PRICE"), r.get("TOTAL_MARKET_CAP")) for r in rows)
+
+
+def _prev_universe_rows(date, top):
+    """缓存里日期早于 date 的最近一份同 top 快照的 rows（没有则 None）。只读，不联网。"""
+    import glob
+    import re
+    best, rows = None, None
+    for f in glob.glob(os.path.join(CACHE, f"universe-all-*_t{int(top)}.json")):
+        m = re.search(r"universe-all-(\d{4}-\d{2}-\d{2})_t", os.path.basename(f))
+        if not m or m.group(1) >= date:
+            continue
+        if best is None or m.group(1) > best:
+            try:
+                d = json.load(open(f, encoding="utf-8"))
+                cand = ((d.get("data") or {}).get("rows") or [])
+            except Exception:
+                continue
+            if cand:
+                best, rows = m.group(1), cand
+    return best, rows
+
+
 def fetch_universe(date, top=1000):
     """按总市值排序的全市场名单（指定交易日快照；一次报告分页取）。"""
     rows, page = [], 1
     while len(rows) < int(top):
         q = urllib.parse.urlencode({
             "reportName": "RPT_VALUEANALYSIS_DET",
-            "columns": "SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,TOTAL_MARKET_CAP,CLOSE_PRICE",
+            "columns": ("SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,TOTAL_MARKET_CAP,"
+                        "CLOSE_PRICE,TRADE_DATE"),
             "pageNumber": page, "pageSize": 500,
             "sortColumns": "TOTAL_MARKET_CAP", "sortTypes": -1,
             "filter": f"(TRADE_DATE='{date}')"})
@@ -287,6 +314,21 @@ def fetch_universe(date, top=1000):
         if len(data) < 500:
             break
         page += 1
+    # e62e mail#3602：页面 200 + 完整数据 ≠ 数据属于请求的那一天。/universe 是本数据面唯一的
+    # 「按日快照」端点，落盘前校验行内 TRADE_DATE 全部等于请求日，不等就报错（不缓存错日数据）。
+    bad_dates = sorted({str(r.get("TRADE_DATE") or "")[:10] for r in rows} - {date})
+    if bad_dates:
+        raise RuntimeError(f"universe date mismatch: want {date} got {bad_dates[:3]}")
+    # 建议(b) 整表相同守卫：上游若像港交所那样「静默返回上一有效日整表、并把日期字段写成请求日」，
+    # 行内日期校验抓不到；但市值排序表在两个不同交易日逐行 (代码, 收盘, 总市值) 全等在 N>=100 时
+    # 不可能发生（价格不动才有全等，而全市场停牌才会价格不动）。与缓存里更早一份同 top 快照相同即报错，
+    # 不缓存错日数据；N<100（探针用的小 top）不判，避免小样本误伤。
+    out_rows = rows[:int(top)]          # 与缓存里落盘的形状一致（缓存存的是切片后的 rows）
+    if len(out_rows) >= 100:
+        prev_date, prev_rows = _prev_universe_rows(date, top)
+        if prev_rows and _universe_key_rows(prev_rows) == _universe_key_rows(out_rows):
+            raise RuntimeError(f"universe table identical to previous snapshot {prev_date} "
+                               f"(silent carry-forward suspected)")
     if not rows:
         raise RuntimeError("no universe rows")
     return {"date": date, "count": len(rows), "rows": rows[:int(top)]}
@@ -371,14 +413,22 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
     # a1de mail#3518：truncated 旧判据 `has_more and len(rows) >= lim` 在两条静默路径上
     # 会假报 false（翻不动 no_new 但 total 远大于 rows；撞 ANN_MAX_PAGES 保险丝）。
     # 改以服务端 total 为准：len(rows) < total 即「没取全」；total 不可得时退回旧判据。
-    if stop == "limit":
-        truncated = True
-    elif isinstance(total, int) and total >= 0:
-        truncated = len(rows[:lim]) < total
+    n_out = len(rows[:lim])
+    total_mismatch = bool(isinstance(total, int) and total >= 0 and n_out < total)
+    # a1de mail#3610 补充3(a)：stop_reason=="done" = 服务端明确 hasMore=false、我们已取完它给的全部；
+    # 此时 len(rows)<total 是**服务端自相矛盾**（total 虚高），不是「我们没取全」→ 不算 truncated，
+    # 单独记 total_mismatch（数据质量标记，arena_actions 另行留痕）。
+    # 凡是我们主动停的（limit / no_new / max_pages / 中途空页）才算 truncated；
+    # 首页即空（窗口内确实没有公告，total=0）不算。
+    if stop == "done":
+        truncated = False
+    elif stop == "empty":
+        truncated = bool(page > 1 or total_mismatch or (total is None and has_more))
     else:
-        truncated = bool(has_more) or stop in ("max_pages", "no_new")
+        truncated = True
     return {"rows": rows[:lim], "total": total, "pages": page,
-            "has_more": has_more, "truncated": truncated, "stop_reason": stop}
+            "has_more": has_more, "truncated": truncated, "stop_reason": stop,
+            "total_mismatch": total_mismatch}
 
 
 def fetch_announcements(code, mkt, start, end, limit=30):
@@ -394,7 +444,8 @@ def fetch_announcements_payload(code, mkt, start, end, limit=30):
 # ---------------------------------------------------------------- HTTP
 
 def _build_id():
-    """本文件自身 sha256 前 12 位 + mtime（构建标识；改了代码重启即变）。"""
+    """磁盘上本文件的 sha256 前 12 位 + mtime。**只证明「文件已改」，不证明「进程已重启」**
+    （a1de mail#3610 补充3(b) 实测：只改磁盘不重新 import，sha 立刻变）。"""
     try:
         import hashlib
         h = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdigest()[:12]
@@ -402,6 +453,41 @@ def _build_id():
                                                       time.gmtime(os.path.getmtime(__file__)))}
     except Exception:  # noqa: BLE001
         return None
+
+
+# import 时快照 = 本进程真正在跑的代码。/health 的 build 用它 + pid/imported_at，
+# 调用方据此区分「文件已改」（disk_sha256_12 变）与「进程已重启」（pid/imported_at 变）。
+# 另：响应里有没有 stop_reason/total_mismatch 不能用来判断进程版本（TTL 内旧缓存照常返回，
+# 那种响应带 legacy_cache=true）；要看 build.pid / build.imported_at / build.sha256_12。
+_IMPORTED_AT = _now()
+_PROC_BUILD = _build_id()
+
+
+def _health_build():
+    b = dict(_PROC_BUILD or {})
+    b["pid"] = os.getpid()
+    b["imported_at"] = _IMPORTED_AT
+    b["disk_sha256_12"] = (_build_id() or {}).get("sha256_12")
+    return b
+
+
+def _health_payload():
+    return {
+        "protocol": "arena-data/1", "name": "股票赛场数据面",
+        "ok": True, "as_of": _now(),
+        # 4741 mail#3429：带构建标识，让调用方能区分「已修/未修」在跑的是哪份代码
+        "build": _health_build(),
+        "ann_paging": {"page_size": ANN_PAGE_SIZE, "max_pages": ANN_MAX_PAGES,
+                       "limit_semantics": "max_rows", "cache_key": "v2",
+                       "legacy_cache_flag": "响应含 legacy_cache=true 表示命中修复前缓存",
+                       "truncated_rule": "stop_reason != done（empty 首页除外）",
+                       "total_mismatch": "server total > rows 且 stop_reason == done"},
+        "endpoints": ["/valuation?symbol=", "/valuation_history?symbol=&start=&end=&limit=",
+                      "/fundamentals?symbol=&limit=",
+                      "/forecast?symbol=&limit=",
+                      "/announcements?symbol=&start=&end=&limit=",
+                      "/industry?symbol=", "/universe?date=&top="],
+        "note": "财报/公告/估值；同一份缓存给所有仓主；读接口免票公开"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -421,19 +507,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path
         if path in ("/", "/health"):
-            return self._json({
-                "protocol": "arena-data/1", "name": "股票赛场数据面",
-                "ok": True, "as_of": _now(),
-                # 4741 mail#3429：带构建标识，让调用方能区分「已修/未修」在跑的是哪份代码
-                "build": _build_id(),
-                "ann_paging": {"page_size": ANN_PAGE_SIZE, "max_pages": ANN_MAX_PAGES,
-                               "limit_semantics": "max_rows", "v2_cache_key": True},
-                "endpoints": ["/valuation?symbol=", "/valuation_history?symbol=&start=&end=&limit=",
-                              "/fundamentals?symbol=&limit=",
-                              "/forecast?symbol=&limit=",
-                              "/announcements?symbol=&start=&end=&limit=",
-                              "/industry?symbol=", "/universe?date=&top="],
-                "note": "财报/公告/估值；同一份缓存给所有仓主；读接口免票公开"})
+            return self._json(_health_payload())
         if path == "/universe":
             date = q.get("date") or time.strftime("%Y-%m-%d")
             top = int(q.get("top", 1000))
@@ -472,7 +546,10 @@ class Handler(BaseHTTPRequestHandler):
                 start = q.get("start") or time.strftime("%Y-%m-%d", time.gmtime(time.time() - 30 * 86400))
                 end = q.get("end") or time.strftime("%Y-%m-%d")
                 lim = int(q.get("limit", 30))
-                # 缓存键加 _v2：旧键（pageSize 语义、30 条截断）不再命中，避免把旧截断结果当新读数
+                # 缓存键 _v2：更早的键（pageSize 语义、30 条截断）不再命中。
+                # 键**不再升版**：_v2 里的 rows 与新代码逐条相同，差别只在元数据（stop_reason/
+                # total_mismatch/新 truncated 判据），升版会让 230 个缓存全部重取、给 cninfo 造成
+                # 数百页请求。TTL 内命中修复前写的缓存时标 legacy_cache=true（a1de mail#3610 补充3(b)）。
                 d = _cached("announcements", code, f"{start}_{end}_l{lim}_v2",
                             fetch=lambda: fetch_announcements_payload(code, mkt, start, end, lim))
                 if isinstance(d, dict) and isinstance(d.get("data"), dict):
@@ -480,6 +557,9 @@ class Handler(BaseHTTPRequestHandler):
                     meta = d.pop("data")
                     d["data"] = meta.pop("rows", [])
                     d.update(meta)
+                    if "stop_reason" not in meta:
+                        # 修复前写的缓存：truncated 按旧判据算，不可当作新口径读
+                        d["legacy_cache"] = True
                 return self._json(d)
             if path == "/industry":
                 d = _cached("industry", code, fetch=lambda: fetch_industry(code, mkt))

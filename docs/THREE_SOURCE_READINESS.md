@@ -528,3 +528,57 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 ### D. health 新增提示项
 - `signals_duplicate_targets`（OK 档，只写 detail，不改 verdict）：活跃信号 target_portfolio overlap≥0.9 的对；
   当前 1 对 `6ce0__hb_rev ↔ c183__turnover_inv_20 = 1.00`。health 检查项 23 → **24**。
+
+## §23 anchor 覆盖面补全 + 公告 truncated 口径分离 + 按日快照「日期/整表相同」守卫（2027-01-01 20:4x CST）
+
+来源：a1de mail#3610（补充 1/3）、a1de mail#3625、e62e mail#3602、810f mail#3614。全部只改隔离缝/元数据/守卫，
+不改分配参数、不改历史账本、不改任何 bar 数值。
+
+### A. core：三个「直接用九常量却不经七个入口」的函数自身也 anchor（a1de mail#3610 补充1）
+- `cancel_retired_signal_orders`（LEDGERS_DIR）、`_heal_missing_open_orders_locked`（REGISTRY_P/WEIGHTS_P）、
+  `_intraday_engine_targets`（REGISTRY_P）函数体首行补 `anchor_base()`。C.BASE 未变时常数时间 no-op；
+  显式改过的常量（老测试写法）不覆盖。生产 C.BASE 恒定 → 零行为变化。
+- `tools/test_core_state_iso_guard.py` 加 G：AST 静态核对「所有引用九常量的函数都调 anchor_base」+
+  C.BASE=td 下直接调这三个函数只读 td 的 registry、零生产读。a1de 的
+  `skills/core_state_anchor_scope_probe.py`（read_prod_registry=true）现在应得 false。
+
+### B. 公告 truncated：把「服务端自相矛盾」与「我们没取全」分开（a1de mail#3610 补充3(a)）
+- 旧（§22.C）：`len(rows) < total` 即 truncated → 服务端 total 虚高（但 hasMore=false、我们已取完）会假报 true。
+- 新：`stop_reason == "done"` → `truncated=False`；我们主动停的（limit / no_new / max_pages / 中途空页）→ True；
+  首页即空且 total=0（窗口内确实没有公告）→ False；首页即空但 total>0 → True。返回体增 `total_mismatch`
+  （total 可得且 rows<total），`arena_actions._ANN_LAST` 记 `stop_reason/total_mismatch/legacy_cache`，
+  total_mismatch 单独 stderr 留痕（证据没缺，只是数据质量标记）。
+- 现状 cninfo 的 total 与 rows 一致（170/170、320/320、103/103、79/79），新口径在生产不改变任何一次结果。
+- 回归 `tools/test_ann_truncated_residuals.py` 加 G–K（done+total 虚高 / 首页空 total=0 / 中途空页 /
+  首页空 total>0 / total 缺失+done）。
+
+### C. /health build：区分「文件已改」与「进程已重启」；旧缓存标记（a1de mail#3610 补充3(b)）
+- `build.sha256_12/mtime` 改为 **import 时快照**（本进程真正在跑的代码），另给 `pid`、`imported_at`、
+  `disk_sha256_12`（磁盘现状）。判断进程版本看 pid/imported_at/sha256_12，不再用「响应里有没有 stop_reason」。
+- 公告缓存键**保持 `_v2` 不升版**：_v2 里的 rows 与新代码逐条相同，差别只在元数据；升版会让 230 个缓存
+  全部重取、给 cninfo 造成数百页请求。TTL 内命中修复前写的缓存时响应带 `legacy_cache=true`。
+
+### D. 按日快照「200 + 完整数据 ≠ 数据属于请求的那一天」（e62e mail#3602）
+- `data_plane.fetch_universe`：① 落盘前校验每行 `TRADE_DATE` 都等于请求日（不等或缺失即报错，不缓存）；
+  ② **整表相同守卫**：与缓存里日期更早的最近一份同 top 快照逐行 (SECUCODE, CLOSE_PRICE, TOTAL_MARKET_CAP)
+  全等即报错（rows≥100 才判；上游「静默结转 + 日期写成请求日」的特征）。实测 12-30/12-31 两份 top=1000
+  快照 463/236 只可对标的 close **0 处不符**（`share/a94c/evidence/anchor_ann_universe_2027-01-01/universe_cache_date_audit.json`）。
+- `market.universe_asof` 回退：旧实现 `j.get("universe") or j.get("rows") or j.get("data")` 对真实响应
+  （data 是 dict）**永远取不到 list → 回退其实一直是空**。改为只认 `{ok, data:{date, rows}}` 且 date == asof，
+  否则回 []。
+- `core.settle`：u 为空 → 抛错拒绝结算（phase=error，调度器下一轮重试），零账本写入。
+  旧行为是「只拿指数结算」：信号全部空分、母目标清空 = 无声清仓。生产 membership.json 108 期快照
+  （最近 2026-12-11），正常路径不走回退，零行为变化。
+- 新回归 `tools/test_universe_date_guard.py`（A–E）。**24/24 tools/test_*.py rc=0**。
+
+### E. 只登记、不改参数（810f mail#3614；a1de mail#3610 补充2）
+- 交接点（自平滑序列第 6 点起）`self_sd` 含部分窗口均值 → |r_z| 被压 0.86x（第 6 天）→ 1.00（第 25 天），
+  无跳变；旧口径同样如此。不改 `hist_s` 构造。
+- 冷启动分母 σ/√k 的 iid 假设：AR(1) ρ=0.2/0.3/0.5 时 k=5 真实分母是代码值的 1.17/1.27/1.49 倍；
+  k=5 时 23% 被 `ret_scale_floor=0.004` 夹住。01-04 起 t=2 交接会真实发生一次。登记备查，未改公式。
+- 母组合行业暴露：12-31 母目标 195 只，电子设备 31.03%（面板等权 20.00%，+11.03pp），隐含 20 日超额 sd ≈ 98bp
+  （母历史超额 sd ~460bp，约 1/4 方差）；`engine_common.sector_cap=1.0` 目前无约束。810f 自己的池级分解显示
+  行业倾斜是 alpha 来源（tilt 20.8bp t2.40；行业中性化后全池 59.3→39.9bp，多数更差）→ **不加行业软顶**。
+- `ANN_LOOKBACK_LIMIT` 50→400 属第三条腿证据源口径变更但**未升 ACTIONS_VERSION**（a1de mail#3625）：
+  已核验现有 7 个候选 (标的,日) 对在 50/400 下关键词集合与 raw.ann 前 2 条标题逐对相同、分类结果不变，
+  557 个散表无需失效；升版本会触发全量重取并破坏 r13 定稿冻结。已写进 `src/arena_actions.py` 注释。

@@ -14,6 +14,12 @@
   D. 撞 limit → truncated=True、stop_reason=limit
   E. total 不可得（None）→ 退回旧判据（has_more 或 stop∈{max_pages,no_new}）
   F. /announcements 端点把 total/truncated/stop_reason 透传，data 仍为列表
+a1de mail#3610 补充3(a) 追加（truncated = 我们主动停；服务端自相矛盾单记 total_mismatch）：
+  G. stop=done（hasMore=false，已取完）但 total 虚高 → truncated=False、total_mismatch=True
+  H. 首页即空且 total=0（窗口内确实没有公告）→ truncated=False
+  I. 中途空页（第 3 页空，total 虚高）→ truncated=True、total_mismatch=True
+  J. 首页即空但 total>0 → truncated=True
+  K. total 不可得 + done → truncated=False（服务端明确取完）
 """
 import importlib.util
 import json
@@ -141,6 +147,7 @@ def case_f_endpoint_passthrough():
                       fetch=lambda: payload)
         assert isinstance(d["data"], dict) and d["data"]["total"] == 500
         assert d["data"]["truncated"] is True and d["data"]["stop_reason"] == "no_new"
+        assert d["data"]["total_mismatch"] is True
         return {"payload_keys": sorted(k for k in payload if k != "rows"),
                 "cache_file": os.path.basename(
                     next(f for f in os.listdir(td) if f.startswith("announcements-600031")))}
@@ -149,8 +156,76 @@ def case_f_endpoint_passthrough():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def case_g_done_but_total_overcounts():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        ids = list(range(1, 31)) if pn == 1 else list(range(31, 46))
+        return _page(ids, total=500, has_more=pn == 1)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert len(r["rows"]) == 45 and r["total"] == 500 and r["stop_reason"] == "done", r
+    assert r["truncated"] is False, r            # 服务端自相矛盾 ≠ 我们没取全
+    assert r["total_mismatch"] is True, r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"],
+            "total_mismatch": r["total_mismatch"], "rows": len(r["rows"])}
+
+
+def case_h_first_page_empty_total_zero():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page([], total=0, has_more=False)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2027-01-01", "2027-01-01", limit=400))
+    assert r["rows"] == [] and r["stop_reason"] == "empty" and r["pages"] == 1, r
+    assert r["truncated"] is False and r["total_mismatch"] is False, r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"]}
+
+
+def case_i_midway_empty():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        if pn <= 2:
+            return _page(list(range((pn - 1) * 30 + 1, pn * 30 + 1)), total=500, has_more=True)
+        return _page([], total=500, has_more=True)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert len(r["rows"]) == 60 and r["stop_reason"] == "empty" and r["pages"] == 3, r
+    assert r["truncated"] is True and r["total_mismatch"] is True, r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"], "rows": len(r["rows"])}
+
+
+def case_j_first_page_empty_total_positive():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page([], total=12, has_more=False)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert r["stop_reason"] == "empty" and r["truncated"] is True and r["total_mismatch"] is True, r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"]}
+
+
+def case_k_total_missing_done():
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        ids = list(range(1, 31)) if pn == 1 else list(range(31, 46))
+        return _page(ids, total=None, has_more=pn == 1)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert r["total"] is None and r["stop_reason"] == "done", r
+    assert r["truncated"] is False and r["total_mismatch"] is False, r
+    return {"stop_reason": r["stop_reason"], "truncated": r["truncated"]}
+
+
 def main():
     res = {
+        "g_done_but_total_overcounts": case_g_done_but_total_overcounts(),
+        "h_first_page_empty_total_zero": case_h_first_page_empty_total_zero(),
+        "i_midway_empty": case_i_midway_empty(),
+        "j_first_page_empty_total_positive": case_j_first_page_empty_total_positive(),
+        "k_total_missing_done": case_k_total_missing_done(),
         "a_stuck_repeating": case_a_stuck_repeating(),
         "b_max_pages": case_b_max_pages(),
         "c_complete": case_c_complete(),

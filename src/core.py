@@ -183,7 +183,11 @@ def cancel_retired_signal_orders(registry, cfg):
     open 买单既不会成交也不会 TTL 过期（TTL 只在喂 bar 时判），投影里长期挂僵尸单。
     只对 present=false 的账本撤单（reason=signal_retired 留痕）；present=true 的活跃
     账本不受影响。返回 {sid: n_canceled}。
+
+    a1de mail#3610 补充1：本函数直接用 LEDGERS_DIR，原先只靠调用方（settle/heal，已锚）间接重锚；
+    这里补 anchor_base()——C.BASE 未变时是常数时间 no-op，显式改过的常量不会被覆盖。
     """
+    anchor_base()
     out = {}
     for sid, ent in sorted((registry or {}).items()):
         if ent.get("present", True):
@@ -723,6 +727,11 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         tdates = [d for d in tdates if d <= asof]
         lookback = int(cfg["universe"]["lookback_bars"])
         u = M.universe_asof(asof, cfg)
+        if not u:
+            # 司衡 2027-01-01（e62e mail#3602 同类「静默错」防护）：membership.json 缺 ≤asof 快照
+            # 且 /universe 回退失败/日期不符时 u 为空 → 旧行为是「只拿指数结算」：信号全部空分、
+            # 母目标清空 = 无声清仓。这里直接拒绝结算（phase=error，调度器下一轮重试），不写任何账本。
+            raise RuntimeError("universe_asof 为空：拒绝在空宇宙上结算（membership 缺失且 /universe 回退不可用）")
         u_set = set(u)
         extra_u = list(cfg["universe"].get("extra_universe_symbols") or [])
         all_syms = sorted(u_set | {"sh000300"} | set(extra_u))
@@ -1218,7 +1227,10 @@ def _heal_missing_open_orders_locked(cfg=None):
     """兜底自愈：母组合与已决策信号的挂单若在重启/中断中丢失且未成交，补挂 target。
 
     安全条件：open/pending 挂单数为 0（不存在旧挂单，_diff_orders 只按真实持仓差分下单，绝不重买）。
+
+    a1de mail#3610 补充1：直接用 REGISTRY_P/WEIGHTS_P，函数体首行也 anchor_base()。
     """
+    anchor_base()
     cfg = cfg or C.load_config()
     registry = C.read_json(REGISTRY_P, {}) or {}
     healed = {}
@@ -1319,7 +1331,10 @@ def _intraday_engine_targets(cfg):
     """哪些账本需要盘中喂：母组合 + 所有已决策且有目标的活跃信号子账户。
 
     返回 {key: (kind, sid_or_mother)}。
+
+    a1de mail#3610 补充1：直接用 REGISTRY_P，函数体首行也 anchor_base()。
     """
+    anchor_base()
     out = {"mother": ("mother", "mother")}
     registry = C.read_json(REGISTRY_P, {}) or {}
     for sid, ent in sorted(registry.items()):

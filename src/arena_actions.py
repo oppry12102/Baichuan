@@ -819,6 +819,10 @@ def _tencent_qfq_fetch(symbol, start, end):
 
 ANN_LOOKBACK_LIMIT = 400   # 400 天窗口最多取多少条公告（4741 mail#3392：cninfo 单页硬上限 30 条，
                            # 窗口内公告数中位 132 / max 343 → 旧 limit=50 静默截断；data_plane 现按页翻）
+                           # a1de mail#3625：limit 50→400 属第三条腿证据源口径变更，但**未升 ACTIONS_VERSION**——
+                           # 已核验现有 7 个候选 (标的,日) 对在 50/400 下关键词集合与 raw.ann 前 2 条标题逐对相同、
+                           # 分类结果不变，557 个散表无需失效；升版本会触发全量重取并破坏 r13 定稿冻结。
+                           # 将来若再改这条腿的口径，仍须升版本。
 
 
 def _announcements(symbol, start, end, limit=ANN_LOOKBACK_LIMIT):
@@ -839,12 +843,18 @@ def _announcements(symbol, start, end, limit=ANN_LOOKBACK_LIMIT):
     if not isinstance(j, dict) or not j.get("ok"):
         raise ThirdLegError("announcements:" + str(j.get("error") if isinstance(j, dict) else j)[:60])
     _ANN_LAST = {"symbol": str(symbol), "window": [start, end], "rows": len(j.get("data") or []),
-                 "total": j.get("total"), "truncated": bool(j.get("truncated"))}
+                 "total": j.get("total"), "truncated": bool(j.get("truncated")),
+                 "stop_reason": j.get("stop_reason"),
+                 "total_mismatch": bool(j.get("total_mismatch")),
+                 "legacy_cache": bool(j.get("legacy_cache"))}
     out = [(str(a.get("time") or "")[:10], str(a.get("title") or ""))
            for a in (j.get("data") or []) if isinstance(a, dict)]
     if _ANN_LAST["truncated"]:
         # 取不全 → 标题证据可能缺（第三条腿的除权/复牌/重整判定会落「没证据」分支）。留痕不臆造。
         sys.stderr.write(f"[arena_actions] announcements truncated: {_ANN_LAST}\n")
+    elif _ANN_LAST["total_mismatch"]:
+        # a1de mail#3610 补充3(a)：服务端 total 虚高但已明确 hasMore=false → 证据没缺，只是数据质量标记。
+        sys.stderr.write(f"[arena_actions] announcements total_mismatch: {_ANN_LAST}\n")
     return out
 
 

@@ -167,13 +167,23 @@ def test_actions_announcements_default_limit():
 
 
 def test_health_build_id_and_ann_paging():
-    """/health 带 build（sha12+mtime）与 ann_paging 参数，调用方能区分已修/未修。"""
+    """/health 带 build（进程内 sha12+mtime+pid+imported_at+磁盘 sha12）与 ann_paging 参数。
+
+    a1de mail#3610 补充3(b)：build 原来每次请求现读磁盘 → 只证明「文件已改」不证明「进程已重启」。
+    现在 sha256_12/mtime 是 import 时快照（进程真正在跑的代码），disk_sha256_12 才是磁盘现状。
+    """
     b = A._build_id()
     assert isinstance(b, dict) and len(b.get("sha256_12") or "") == 12, b
     assert A.ANN_PAGE_SIZE == 30 and A.ANN_MAX_PAGES >= 100
+    hb = A._health_build()
+    assert hb["sha256_12"] == b["sha256_12"] and hb["disk_sha256_12"] == b["sha256_12"], hb
+    assert isinstance(hb["pid"], int) and hb["imported_at"], hb
+    hp = A._health_payload()
+    assert hp["build"] == hb and hp["ann_paging"]["cache_key"] == "v2", hp["ann_paging"]
     src = (BASE / "data_plane" / "arena_data.py").read_text(encoding="utf-8")
-    assert '"build": _build_id()' in src and '"ann_paging"' in src
-    return {"build": b, "ann_paging_declared": True}
+    assert '"build": _health_build()' in src and '"ann_paging"' in src
+    assert '"legacy_cache"] = True' in src
+    return {"build": hb, "ann_paging_declared": True}
 
 
 def test_module_base_not_src():
