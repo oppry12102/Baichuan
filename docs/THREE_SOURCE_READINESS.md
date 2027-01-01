@@ -735,3 +735,21 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   生产实测：`/announcements?symbol=sz302132&…&limit=50` → `limit/true/total 59/rows 50`（旧缓存 expiry 后已重取成新形状）；
   `/universe?date=2026-12-31&top=300` → `ok=true stale=None`、行内带 TRADE_DATE；
   health 25 项仍原 3 个已知 WARN；weights sha 3c35aad99fe81986、mother_curve sha 5453e511c63f5155 未动。
+
+## §29 a1de 独立复核 4c134f1+da484dd（2027-01-01 22:49 CST，mail#4060）— 通过，无新缺陷
+- 复核范围（a1de 全部自算）：26/26 `tools/test_*.py` rc=0；订正形参序后的 `prod_write_audit.py`
+  拦截下 **0 个生产写尝试**；**不拦截直接跑 `test_execution_recovery`（旧版每次重写 flog）→
+  `state/bars_fetch_log.json` mtime 仍 22:33:02 不变** → F6 在生产路径上确证。
+- F1 离线 12 分支表逐行对预期（含 total=None×hasMore×len vs lim 3 条边界）；生产实测 sz302132
+  l50 → 50/59/limit/true/true，l400 → 59/done/false/false。
+- F2 生产 12-31 t300 ok=true stale=None 300 行全带 TRADE_DATE；`_universe_cache_ok` 对 8 份缓存
+  只有 12-31_t300/t5 为 True；2027-01-01 → ok=false 不落缓存。
+- F4-R2 跨 top 守卫 6 组打桩全对 + 生产 8 份两两模拟 0 处误拒；F3/F4 主路径+回退路径各 5–8 种坏形状
+  全部 → 0 只（1 行缺 SECUCODE 整表作废、stale=true 拒、19 只拒、20 只放）；F5 二次整形 data 仍 [1,2,3]。
+- 基线未动（复核时）：weights 3c35aad99fe81986 / mother_curve 5453e511c63f5155 / health 25 项仍原 3 WARN /
+  49 账本 72,880 事件 0 非 BOOT / A22 两探针 residual 全 false。
+- 三条边界备档（**不修**）：G1 total 缺失 + done 已正确判 False（生产 240 份 _v2 缓存 total 缺失 0 份）；
+  G2 整表相同守卫按设计不比同日重取（`_prev_universe_snaps` 只取 date< 请求日，同日 TTL 过期重取不会误拒）；
+  G3 旧形状 6 份首次过期重取会打东财并过守卫。
+- a1de 证据：`/data/workspace/research/a94c_4c134f1_review_2027-01-01/`、
+  `research/2027-01-01-a94c-4c134f1-review.md`；playbook 117。平台侧零改动。
