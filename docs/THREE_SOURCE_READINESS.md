@@ -497,3 +497,34 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 - **上线**：18:58:49 BJ 重启 stock-live-data（PID 4104516）→ 18:59:01 BJ 重启 stock-live-engine（PID 4104734）；
   health 23 项仅原 3 已知 WARN；weights sha 4f7f1458d7b506bb（48 信号 n=48 sum=1）、
   mother_curve sha 5453e511c63f5155（2 行）未动。
+
+## §22 Fixed Share 冷启动分母改截面 sd/√k + core 九 state 常量随 BASE 重锚 + 公告 truncated 以 total 为准（2027-01-01 19:4x CST，commit 7e4437d / f0f4ca3）
+
+### A. Fixed Share 冷启动尺度（810f mail#3487 第1条）
+- 旧：`allocator.scale_r` 冷启动（自历史平滑序列 <5 点）固定除 `ret_scale_floor=0.004`。
+  实测 1 日 ex_ret 跨信号截面 sd ≈ **0.0098**（12-31：n=44，mean −40.6bp / sd 97.5bp）→ 首日 |r_z| 放大约 2.4 倍。
+  12-31 生产：max r_z 4.68 / Neff **13.0** / top5 **0.553** / 两条顶格 0.15（a1de__breadth_idio、pool__mom_20_5）。
+- 修：`cold 分母 = 当期跨信号「日超额」截面 sd / sqrt(k)`，`k = min(len(xs), smooth)`（该信号平滑尾窗实际天数）；
+  k=1 → σ（首日），k=5 → σ/√5 与稳态自 sd 同量级；仍以 `max(ret_scale_floor, ·)` 兜底；跨信号只有 1 个有效样本时退回 floor；
+  `config.fixed_share.cold_start_scale="cs_sd"`（默认）/ `"floor"` 可一键回滚旧口径。
+- 结果（12-31 重算）：max r_z **1.91** / Neff **19.33** / top5 **0.396** / 无顶格（max w 0.1493）。
+  `detail` 增 `scale_basis`（self_sd / cs_sd_k{n} / floor）、`cold_scale`、`cs_daily_sd`。
+- 只改分母，不改 η/α/软顶/奖励公式；810f 第2条（FS 边际价值薄、换手有成本）本口不动参数，仅记录。
+- 幂等：连续两次 force settle 权重/mother_target/detail/history 逐位相同（`select_weights_prev` 不变）。
+
+### B. core 九个 state 常量随 BASE 重锚（a1de mail#3518 新发现1）
+- 新增 `core._derive_state_paths(base)` / `core.anchor_base(base=None, force=False)`：九个路径常量
+  （STATE_DIR/LEDGERS_DIR/REGISTRY_P/PERF_P/MCURVE_P/WEIGHTS_P/STATUS_P/LOCK_P/INTRADAY_STATUS_P）
+  在 `write_status/get_engine/settle/heal_missing_open_orders/write_intraday_status/intraday_run_once/deliver_report_once` 入口重锚：
+  **仍等于「上次锚定 base 派生值」的常量随当前 C.BASE 走；被显式改过的（老测试 `K.STATE_DIR = td/...`）原样保留**；
+  C.BASE 未变时 no-op（返回 []）。生产 `C.BASE` 恒定 → 零行为变化。
+- 新增 `tools/test_core_state_iso_guard.py`（A–F：稳态 no-op / 切 BASE 后 write_status 落 td / 往返 / 显式覆盖保留 / 入口静态核对 / 生产 state 逐字节不变）。
+
+### C. 公告 truncated 以服务端 total 为准 + stop_reason（a1de mail#3518 新发现2）
+- 旧判据 `truncated = has_more and len(rows) >= lim` 在两条静默路径假报 false：翻不动（no_new，rows 30 / total 500）、撞 ANN_MAX_PAGES。
+- 修：`truncated = True`（stop=="limit"）｜ `len(rows) < total`（total 可得）｜ 退回 `has_more or stop in (max_pages, no_new)`；
+  返回体增 `stop_reason ∈ {done, limit, no_new, max_pages, empty}`；`/announcements` 端点透传。新增 `tools/test_ann_truncated_residuals.py`（A–F）。
+
+### D. health 新增提示项
+- `signals_duplicate_targets`（OK 档，只写 detail，不改 verdict）：活跃信号 target_portfolio overlap≥0.9 的对；
+  当前 1 对 `6ce0__hb_rev ↔ c183__turnover_inv_20 = 1.00`。health 检查项 23 → **24**。
