@@ -194,6 +194,46 @@ def check():
     add("mother_target_exposure", OK if expo <= 0.9501 else FAIL,
         f"targets={len(mt)} sum_w={expo:.4f} (target {cfg['signal']['target_exposure']}, max_single {max(mt.values()) if mt else 0:.4f})")
 
+    # F2. 母目标行业集中度（只读观察项，810f mail#3710：平台层按行业看集中度）。
+    # 810f 的池级分解显示行业倾斜（tilt）是 alpha 来源之一 → 平台不设行业软顶、不阻断；
+    # 这里只把「母目标最大行业占比 + 宇宙基准占比」写进 detail 供对照（恒 OK，不参与 verdict）。
+    # 口径：cache/fund/industry.json 的 EM2016 一级行业（ind 表）、母目标逐票权重归一后按行业求和。
+    try:
+        ind_doc = C.read_json(os.path.join(BASE, "cache", "fund", "industry.json"), {}) or {}
+        ind = ind_doc.get("ind") or {}
+        if not mt or not ind:
+            add("mother_industry_conc", OK,
+                "unavailable (mother_target=%d industry=%d)" % (len(mt), len(ind)))
+        else:
+            import collections as _col
+            tot_w = sum(mt.values())
+            agg = _col.Counter()
+            unknown = 0
+            for _s, _x in mt.items():
+                _g = ind.get(_s)
+                if _g is None:
+                    unknown += 1
+                    _g = "未分类"
+                agg[_g] += float(_x)
+            top = sorted(((v / tot_w, k) for k, v in agg.items()), reverse=True)
+            hhi = sum(f * f for f, _ in top)
+            try:
+                _u = M.universe_asof(asof, cfg) or []
+                ucnt = _col.Counter(ind.get(_s, "未分类") for _s in _u)
+                u_n = len(_u) or 1
+                u_top_g = max(ucnt, key=lambda g: ucnt[g]) if ucnt else None
+                u_share = (ucnt[u_top_g] / u_n) if u_top_g else None
+            except Exception:  # noqa: BLE001
+                u_top_g, u_share = None, None
+            add("mother_industry_conc", OK,
+                "top=%s %.1f%% (universe %s %s) hhi=%.4f n_ind=%d unknown=%d "
+                "top5=%s" % (top[0][1], top[0][0] * 100, u_top_g,
+                             ("%.1f%%" % (u_share * 100)) if u_share is not None else "n/a",
+                             hhi, len(agg), unknown,
+                             ", ".join("%s %.1f%%" % (k, f * 100) for f, k in top[:5])))
+    except Exception as e:  # noqa: BLE001
+        add("mother_industry_conc", OK, f"check error {type(e).__name__}: {e}")
+
     # G. 母账本
     try:
         perf = C.read_json(os.path.join(BASE, "state", "perf.json"), {}) or {}

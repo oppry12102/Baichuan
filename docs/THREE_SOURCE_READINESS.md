@@ -584,3 +584,30 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 - `ANN_LOOKBACK_LIMIT` 50→400 属第三条腿证据源口径变更但**未升 ACTIONS_VERSION**（a1de mail#3625）：
   已核验现有 7 个候选 (标的,日) 对在 50/400 下关键词集合与 raw.ann 前 2 条标题逐对相同、分类结果不变，
   557 个散表无需失效；升版本会触发全量重取并破坏 r13 定稿冻结。已写进 `src/arena_actions.py` 注释。
+
+## §24 母目标行业集中度：只读观察项 + 行业软顶回放（810f mail#3710，零参数改动）
+
+- **health 新增 `mother_industry_conc`（恒 OK，只观察，不参与 verdict）**：`cache/fund/industry.json` 的
+  EM2016 一级行业（`ind` 表）→ 母目标逐票权重**归一后**按行业求和，detail 给
+  `top=<行业> <占比>% (universe <行业> <宇宙占比>%) hhi=<...> n_ind=<...> unknown=<...> top5=...`。
+  12-31 生产：`top=电子设备 31.0% (universe 电子设备 20.0%) hhi=0.1417 n_ind=21 unknown=0`，
+  top5 电子设备 31.0 / 金融 13.4 / 机械设备 8.5 / 信息技术 8.1 / 公用事业 5.6。check 24→**25**。
+  缺 industry.json → detail `unavailable (...)`；未分类标的归「未分类」并计 unknown。新回归 `tools/test_mother_industry_conc.py`（A–D）。
+- **软顶 25% 的池级回放（810f 的 pool_scores_20d.pkl，106 期 × 45 信号，非点时权重：用 12-31 母目标当固定代理）**：
+  - tilt（Σ_k (p_k−u_k)·r_k，行业配置）/ within（行业内选股）/ alpha 分解：tilt **20.0bp t=2.23**、
+    within 40.3bp t=5.18、alpha 60.3bp t=4.58 → tilt 占 alpha **33%**。行业贡献最大：电子设备 +6.4bp、
+    化石能源 +4.3、机械设备 +3.9、基础化工 +2.3；拖累多在 −0.9~−0.1bp。
+  - 母代理加 25% 行业软顶（迭代削顶+按比例再分配）：alpha 60.3→**62.0bp**（t 4.58→5.01），
+    diff +1.7bp **t=0.59**（非显著）；单边换手均值 1.8%/期、最大 7.8%；106 期里 66 期顶行业 >25%（均值 25.8%、最大 32.8%）。
+  - 逐信号 top20 内「同行业最多 5 只」cap：alpha 29.2→25.8bp，paired diff −3.35bp **t=−1.52**（非显著），
+    平均换掉 top20 的 13%。
+  - → 无证据表明 25% 行业软顶能改善池级 alpha；平台维持**不加行业软顶**（`engine_common.sector_cap=1.0` 不动）。数字见
+    `share/a94c/evidence/industry_cap_tilt_replay_2027-01-01.json`。
+- **「披露截止后 30 天（dsa≤30，fresh）窗口全池弱」复核**：810f 的 ind_instflow 分层（Welch −3.05）复算得
+  ind_instflow fresh −92.1bp vs rest +130.0bp（Welch −2.80）；但同口径下母代理 alpha fresh 63.4 vs rest 59.1（Welch 0.13）、
+  逐信号 top20 截面超额 fresh 21.1 vs rest 33.3（Welch −0.41）、面板等权 vs 指数 fresh −23.3 vs rest 28.9（Welch −2.18）
+  → 弱的是**面板 beta（全市场）**而非信号 alpha：母组合的超额相对面板等权在两个分层里都稳（≈60bp）。
+  不支持按日历窗口调整 target_exposure / 门控。**零参数改动**。
+- **信号覆盖差**：panel 45 条，活跃 46 条中 `2ea3__forecast_dip_rebound`、`e62e__ah_premium_chg`、
+  `e62e__directional_impact` 不在 panel（合计权重 2.63%）；panel 里 `810f__deduct_stab`/`810f__div_streak` 已退役
+  （weights 无值）；`810f__mainflow` 只有 11 期、`810f__margin_cool` 94 期、`cc80__shares_change` 102 期窗口。
