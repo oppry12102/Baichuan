@@ -123,6 +123,48 @@ def main():
             assert health["selected_sources"][SYM][DAY] == "mkt"
             assert health["cache_guard"]["source_counts_on_health_date"] == {"mkt": 1}
 
+            # tail_day 只在窗口终点=本地最新一天时成立：研究员回测窄窗口（end 早于本地最新日）
+            # 的历史日不得被当作「尾部」走 d093→mkt 受控升级（2027-01-01 事故：175 条历史
+            # source_upgrade + 326 根 bar 换源）。窗口终点早于 local max → 普通 source_change。
+            hist_day = "2023-12-29"
+            local = M.load_local_bars(SYM)
+            local[hist_day] = dict(daily(hist_day, 6.62, 33801429.0, "d093"))
+            M.save_local_bars(SYM, local)
+
+            def hist_pair(sym, start, end, cfg=None, timeout=20, include_d093=True):
+                b = daily(hist_day, 6.63, 33801429.0, "mkt")
+                return ({hist_day: b}, {"selected": "mkt", "errors": {}},
+                        {"mkt": {hist_day: b}, "d093": {}})
+            M.fetch_remote_pair = hist_pair
+            M._FETCHED_TAIL.clear()
+            flog = {}
+            _, local = M._update_one_symbol(SYM, "2017-01-01", hist_day, CFG, force=True,
+                                            fetch_log=flog)
+            hb = local[hist_day]
+            assert hb["src"] == "mkt" and hb["close"] == 6.63, hb
+            assert "source_upgraded" not in hb, "历史日被误当尾部走了受控升级"
+            ev = [e for e in flog[SYM]["cache_changes"] if e.get("day") == hist_day]
+            assert ev and ev[0]["kind"] == "source_change", ev
+            # 本地最新一天（= end）仍是升级：把 hist_day 当作本地最新
+            M._BARS_MEM.clear(); M._BARS_STAT.clear()
+            local = {hist_day: dict(daily(hist_day, 6.62, 33801429.0, "d093"))}
+            M.save_local_bars(SYM, local)
+            def hist_pair_same(sym, start, end, cfg=None, timeout=20, include_d093=True):
+                b = daily(hist_day, 6.62, 33801429.0, "mkt")   # 同值才走 tail_day 受控升级
+                return ({hist_day: b}, {"selected": "mkt", "errors": {}},
+                        {"mkt": {hist_day: b}, "d093": {}})
+            M.fetch_remote_pair = hist_pair_same
+            M._FETCHED_TAIL.clear(); flog = {}
+            _, local = M._update_one_symbol(SYM, "2017-01-01", hist_day, CFG, force=True,
+                                            fetch_log=flog)
+            assert (local[hist_day].get("source_upgraded") or {}).get("reason") == \
+                "tail_day_source_preferred_upgrade", local[hist_day]
+            # 还原成 DAY 场景（后续两条用例依赖）
+            M._BARS_MEM.clear(); M._BARS_STAT.clear()
+            M.save_local_bars(SYM, {PREV: daily(PREV, 1568, 4165456, "d093"),
+                                    DAY: daily(DAY, 1568, 2882499, "mkt")})
+            M.fetch_remote_pair = official_returns
+
             # 已做 A22 确认的聚合仍需保留元数据；mkt 再次瞬断也不得降级。
             C.atomic_write_json(str(Path(td) / f"cache/minute/{DAY}/{SYM}.json"),
                                 minute_doc(confirmed=True))

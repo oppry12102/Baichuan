@@ -1441,8 +1441,8 @@ _DAY_ACT_CACHE = {}
 def _day_actions_for(syms, date, cfg):
     """取当日公司行动（含 D 日除权的标的），供挂到第一根分钟 bar。
 
-    窗口必须从 history_start 起：get_actions_map 会把合并表截断到 [start, end] 落盘，
-    传窄窗口会删掉历史事件表。allow_net=True 走每日一次增量刷新（今日已刷过则不再拉网）。
+    窗口从 history_start 起（历史表已修成不再按调用窗口截断，见 market.get_actions_map
+    2027-01-01；这里的宽窗口只是保证当日事件不漏）。allow_net=True 走每日一次增量刷新（今日已刷过则不再拉网）。
     进程内按 (date) 记忆：39 个账本共享同一份当日事件（只在首 tick 算一次）。
     """
     ck = date

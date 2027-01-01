@@ -190,6 +190,62 @@ def test_real_day_still_fetches():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_actions_consol_not_truncated_by_window():
+    """E（2027-01-01 生产事故）：get_actions_map 的持久合并表是全量并集，不得按调用窗口
+    [start,end] 截断落盘；点时口径只由返回的 out 切片体现。
+
+    事故：研究员跑 tools/preview_backtest.py --end 2023-12-29（窗口 2017-01-01..2023-12-29），
+    旧代码 merged = {k: v for ... if start <= k <= end} 后写回 cache/actions_consol/<sym>.json
+    → 8 只票丢掉 2024/2025 共 20 条公司行动。
+    """
+    td = tempfile.mkdtemp(prefix="act-consol-nowin-")
+    old_base = C.BASE
+    old_ca = C.get_ca
+    try:
+        C.BASE = td
+        for sub in ("cache/actions", "cache/actions_consol", "cache/bars", "state"):
+            os.makedirs(os.path.join(td, sub), exist_ok=True)
+        sym = "sh600009"
+        seed = {
+            "2019-08-22": {"date": "2019-08-22", "share_mult": 1.0, "cash_div": 0.66,
+                           "source": "eastmoney", "validated": True},
+            "2025-08-08": {"date": "2025-08-08", "share_mult": 1.0, "cash_div": 0.3,
+                           "source": "eastmoney", "validated": True},
+        }
+        C.atomic_write_json(os.path.join(td, "cache", "actions_consol", f"{sym}.json"),
+                            {"symbol": sym, "acts": seed})
+
+        class _StubCA:
+            @staticmethod
+            def load_actions(s, start, end, bars=None, refresh=False, ttl=86400, vstart=None):
+                # remote 只给窗口内的新事件（2024 年一条，窗口 2017..2023 内看不到）
+                return {"2022-05-06": {"date": "2022-05-06", "share_mult": 1.0, "cash_div": 0.11,
+                                       "source": "eastmoney", "validated": True}}
+
+        C.get_ca = lambda: _StubCA
+        # 清空 refresh 状态，强制走「重新合并+落盘」分支
+        C.atomic_write_json(os.path.join(td, "state", "actions_refreshed.json"), {})
+
+        out = M.get_actions_map([sym], "2017-01-01", "2023-12-29", {sym: {}}, cfg=C.load_config())
+        # 1) 返回给调用方的窗口切片仍严格点时（2025-08-08 不在返回里）
+        assert "2025-08-08" not in out[sym], sorted(out[sym])
+        assert "2019-08-22" in out[sym] and "2022-05-06" in out[sym], sorted(out[sym])
+        assert all("2017-01-01" <= k <= "2023-12-29" for k in out[sym]), sorted(out[sym])
+        # 2) 落盘表必须保留窗外既有事件（2025-08-08 不能被删）
+        disk = json.load(open(os.path.join(td, "cache", "actions_consol", f"{sym}.json"),
+                              encoding="utf-8"))["acts"]
+        assert "2025-08-08" in disk, sorted(disk)
+        assert {"2019-08-22", "2022-05-06", "2025-08-08"} <= set(disk), sorted(disk)
+        # 3) 之后用宽窗口读回来，三个键都在（表没被删过）
+        out2 = M.get_actions_map([sym], "2017-01-01", "2026-12-31", {sym: {}}, cfg=C.load_config())
+        assert {"2019-08-22", "2022-05-06", "2025-08-08"} <= set(out2[sym]), sorted(out2[sym])
+        return {"window_slice": sorted(out[sym]), "disk_keys": sorted(disk)}
+    finally:
+        C.get_ca = old_ca
+        C.BASE = old_base
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def test_production_clean():
     """生产 cache/actions* 应无 2099 残留、consol 无未来键（只看，不改）。"""
     asof = json.load(open(BASE / "state/weights.json", encoding="utf-8"))["asof"]
@@ -212,6 +268,7 @@ if __name__ == "__main__":
            "prod_tq_snapshots_present": test_prod_tq_snapshots_present(),
            "future_day_skipped": test_future_day_actions_no_fetch(),
            "real_day_still_fetches": test_real_day_still_fetches(),
+           "actions_consol_not_truncated_by_window": test_actions_consol_not_truncated_by_window(),
            "production_clean": test_production_clean()}
     print(json.dumps({"ok": True, "case": "actions_iso_guard", "result": res},
                      ensure_ascii=False))

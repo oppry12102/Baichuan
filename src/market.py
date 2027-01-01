@@ -760,9 +760,15 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
             if allow_sina_fill or new_bars or cache_events:
                 _FETCHED_TAIL.add((sym, end))
             if new_bars:
+                # tail_day（就绪日 mkt 优先受控升级）只对该标的**本地最新一天**成立；
+                # 研究员回测传窄窗口（如 preview_backtest --end 2023-12-29）时，end 只是
+                # 窗口终点并非尾部——旧写法 tail_day=(k == end) 会把历史日误当尾部，
+                # 2027-01-01 因此产生 175 条无意义 source_upgrade 与 326 根历史 bar 换源。
+                _local_max = max(local) if local else None
                 for k, v in new_bars.items():
                     if req_start <= k <= end:
-                        event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=(k == end))
+                        _tail = (k == end) and (_local_max is None or end >= _local_max)
+                        event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=_tail)
                         if event.get("kind") != "refresh":
                             cache_events.append(event)
                 keys = sorted(local.keys())
@@ -1101,8 +1107,11 @@ def get_actions_map(symbols, start, end, raw_map, cfg=None, allow_net=True, refr
             for s, fresh in ex.map(_fetch, need_fetch):
                 merged = dict(consol.get(s) or {})
                 _merge_act_dicts(merged, fresh or {})
-                # 截断到 [start, end] 保证点时口径（窗外日期本就不进窗口 bars）
-                merged = {k: v for k, v in merged.items() if start <= k <= end}
+                # 持久合并表是**全量并集**，绝不按调用窗口截断（2027-01-01 生产事故：
+                # 研究员跑 tools/preview_backtest.py --end 2023-12-29，这里把 consol 截到
+                # [2017-01-01, 2023-12-29] 落盘 → 8 只票丢掉 2024/2025 共 20 条公司行动）。
+                # 点时口径由下面的 out 切片保证（只把 [start,end] 返回给调用方），
+                # 与落盘表无关。窗外的既有事件原样保留；fresh 只覆盖 [start,end]。
                 C.atomic_write_json(_consol_path(s), {"symbol": s, "acts": merged})
                 consol[s] = merged
                 refreshed[s] = today_key

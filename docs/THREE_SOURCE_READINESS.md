@@ -791,3 +791,40 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
 - **口径备忘**：`share/a94c/stock-live-caliber-notes.md` §26；备份 `ops/backups/prev-close-docs-b1b4-20270101T153650Z/`。
 - **其它复核点备档（不改）**：Q2 `need_dates` 无调用方、extra_future>0 时 asof 前差异 0；Q3 `preview_backtest` 全历史 cum 锚 vs build_ctx 窗口首根重置锚
   的价差水平差修复前即存在（收益率序列不受影响）；引擎撮合走 `attach_actions`（raw 价 + ex_ref），本修复不触碰涨跌停价/成交/净值。
+
+## §31 研究工具窄窗口写穿生产缓存事故（2027-01-01 23:5x–00:2x CST，e62e round68h）— 已修 + 数据已恢复
+
+- **事故链**：研究员跑 `tools/preview_backtest.py --end 2023-12-29`（窗口 2017-01-01..2023-12-29）。
+  该工具直接用生产 `BASE` 的缓存写路径，窄窗口调用 `M.ensure_bars` / `M.build_panels`
+  → 触发两个独立缺陷：
+  1. **`get_actions_map` 按调用窗口截断持久合并表**：`merged = {k: v for k, v in merged.items() if start <= k <= end}`
+     后原子写回 `cache/actions_consol/<sym>.json` → **8 只票丢掉 2024/2025 共 20 条公司行动**
+     （sh601788/sh603195/sh603392/sh600048/sz002179/sh600009/sz000768/sh601018）。
+  2. **`_update_one_symbol` 的 `tail_day=(k == end)`**：窄窗口的 `end` 只是窗口终点、并非该标的本地最新一天
+     → 历史日 2023-12-29 被当成「尾部」走 d093→mkt 受控升级 → **175 条无意义 `source_upgrade`**（并连带 326 根历史 bar 换源）。
+  目击证据：`state/bar_source_events.jsonl` 23:36–23:45 出现 175 条 day=2023-12-29 的 source_upgrade；
+  `cache/actions_consol` 45 个文件在 23:39 被重写。
+- **修复（`src/market.py`，零参数/零配置改动）**：
+  1. `get_actions_map`：**持久合并表是全量并集，绝不按调用窗口截断**；点时口径只由返回给调用方的 `out` 切片保证
+     （窗外的既有事件原样保留，`fresh` 只覆盖 `[start,end]`）。
+  2. `_update_one_symbol`：`tail_day` 只在 `k == end` **且** `end >= 本地最新一天` 时成立
+     （`_local_max = max(local)`）；窄窗口回测的历史日一律走普通 `source_change`，不再伪造受控升级。
+  3. `src/core.py::_day_actions_for` 注释同步为实情（宽窗口只是保证当日事件不漏，不再是「必须」以免截断）。
+- **数据恢复**：20 条丢失事件已全部回到 `cache/actions_consol`（`share/a94c/evidence/actions_consol_trunc_2027-01-01/restored.json`）。
+  改前备份 `ops/backups/actions-consol-trunc-20270101T155730Z/`（8 个截断后文件）、改后备份
+  `ops/backups/actions-consol-nontrunc-20270101T161456Z/`（market.py / 测试 / 本文档）。
+- **独立复核（本口，2027-01-02 07:2x CST）**：
+  · `consol`(511 只) vs `cache/actions` 原始窗口表(487 只)：**consol 缺失日期 0 条**（20/20 已恢复，逐符号核对）；
+  · 事件日志今日 608 条：555 条 `source_upgrade` 全为 `tail_day_source_preferred_upgrade`，
+    **值变更仅 32 条**（28 条是 12-31 官方收盘修正、4 条是指数 4 位小数舍入），2023-12-29 的 175 条**值变更 0**（纯换源标记，修复前产生）；
+  · 27/27 `tools/test_*.py` rc=0；`cache/bars` 12-31 200/200 `src=mkt`；
+  · 50 个账本 `PRAGMA integrity_check` 全 ok；`state/weights.json` sha 3c35aad99fe81986、`mother_curve` 2 行未动；
+  · health 25 项仍原 3 个已知 WARN。
+- **上线**：`src/market.py` mtime 00:22:23 CST，00:23:38 CST `systemctl --user restart stock-live-engine` + `stock-live-data`；
+  随后**宿主机重启**（journal `Boot 3c2194ca…`，服务 07:19:51 CST 自恢复，engine pid 2157 / data pid 2156）。
+  冷启动幂等：BOOT 后 0 个新账本事件，`last_skip_reason="asof 与信号指纹均未变化"`，46/46 active、n_leak=0。
+- **新增回归**：`tools/test_actions_iso_guard.py::test_actions_consol_not_truncated_by_window`（落盘表保留窗外事件 + 返回切片仍严格点时）；
+  `tools/test_sina_cache_guard.py` 增窄窗口用例（历史日不得 `source_upgraded`，必须为 `source_change`；`end`=本地最新日时仍走受控升级）。
+- **遗留口径（备档，不设闸）**：研究工具（`preview_backtest.py` / `validate_signal.py`）仍用生产 `BASE` 的缓存写路径，
+  窄窗口回测**仍可能**产生历史日的 `source_change`（本次实测 25 条，值差 ≤1 分钱或仅浮点尾差）；
+  平台不再误判 `tail_day`，但不做隔离。若日后要完全隔离，可给回测工具加「只读缓存」模式（**未做**，需先确认回测数据可得性）。
