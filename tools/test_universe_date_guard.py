@@ -99,6 +99,7 @@ def case_b_universe_asof_fallback():
     old_cfg = C.load_config
     cfg = C.load_config()
     cfg["data"] = dict(cfg["data"], arena_data_url="http://127.0.0.1:9")
+    cfg["universe"] = dict(cfg.get("universe") or {}, membership_min_rows=2)
 
     class _Resp:
         def __init__(self, obj):
@@ -121,6 +122,7 @@ def case_b_universe_asof_fallback():
         C.BASE = td
         C.load_config = lambda: cfg
         # membership.json 不存在 → 走回退
+        # a1de mail#3920 F3：主/回退都过质量闸（membership_min_rows，测试 cfg 调成 2 便于小样本）
         good = {"ok": True, "data": {"date": "2026-12-31", "count": 3,
                                      "rows": [_row("600000", "2026-12-31"),
                                               _row("000001", "2026-12-31", "SZ"),
@@ -128,6 +130,27 @@ def case_b_universe_asof_fallback():
         u = _with(good, lambda: M.universe_asof("2026-12-31", cfg))
         assert u == ["sh600000", "sh600519", "sz000001"], u
         out["good"] = u
+
+        # F4-R1：任一行解析不了 → 整表作废（旧代码 continue 静默丢行 = 部分宇宙）
+        partial = {"ok": True, "data": {"date": "2026-12-31", "count": 3,
+                                        "rows": [_row("600000", "2026-12-31"),
+                                                 _row("000001", "2026-12-31", "SZ"),
+                                                 {"TODO": "no code"}]}}
+        assert _with(partial, lambda: M.universe_asof("2026-12-31", cfg)) == []
+        out["partial_rows_rejected"] = True
+
+        # F2-R4b：数据面回 stale 旧表（stale=true）→ 不认
+        stale = {"ok": True, "stale": True, "stale_reason": "RuntimeError: identical",
+                 "data": {"date": "2026-12-31", "count": 3,
+                          "rows": [_row("600000", "2026-12-31"), _row("000001", "2026-12-31", "SZ")]}}
+        assert _with(stale, lambda: M.universe_asof("2026-12-31", cfg)) == []
+        out["stale_payload_rejected"] = True
+
+        # F3：回退拿到少于 membership_min_rows 行 → 空（不拿小样本当宇宙）
+        tiny = {"ok": True, "data": {"date": "2026-12-31", "count": 1,
+                                     "rows": [_row("600000", "2026-12-31")]}}
+        assert _with(tiny, lambda: M.universe_asof("2026-12-31", cfg)) == []
+        out["tiny_fallback_rejected"] = True
 
         wrong = {"ok": True, "data": {"date": "2026-12-30", "count": 1, "rows": [_row("600000", "2026-12-30")]}}
         assert _with(wrong, lambda: M.universe_asof("2026-12-31", cfg)) == []
@@ -148,11 +171,23 @@ def case_b_universe_asof_fallback():
         out["transport_error_empty"] = True
 
         # membership.json 有 ≤asof 快照 → 不走回退（urlopen 打桩成抛错也能拿到名单）
+        # a1de mail#3920 F3：生产 108 期全 200 只；这里 membership_min_rows=2 下 2 只仍算合格快照。
         C.atomic_write_json(os.path.join(td, "cache", "membership.json"),
                             {"2026-11-30": ["sh600000", "sz000001"], "2026-12-31": ["sh600519"]})
-        assert M.universe_asof("2026-12-31", cfg) == ["sh600519"]
+        # 12-31 那期只有 1 只 → 过不了闸（< 2）→ 视同缺失 → 回退（urlopen 已打桩抛错）→ []
+        assert M.universe_asof("2026-12-31", cfg) == []
         assert M.universe_asof("2026-12-15", cfg) == ["sh600000", "sz000001"]
         assert M.universe_asof("2026-10-01", cfg) == []          # 早于最早快照 → 回退 → 报错 → []
+        # 值不是 list（字符串）→ 旧代码迭代字符得到 4 个「符号」；现在整期作废
+        C.atomic_write_json(os.path.join(td, "cache", "membership.json"),
+                            {"2026-12-31": "sh600000"})
+        assert M.universe_asof("2026-12-31", cfg) == []
+        out["membership_string_value_rejected"] = True
+        # 混进坏符号 → 整期作废
+        C.atomic_write_json(os.path.join(td, "cache", "membership.json"),
+                            {"2026-12-31": ["sh600000", "sz000001", "BAD", "x"]})
+        assert M.universe_asof("2026-12-31", cfg) == []
+        out["membership_bad_symbol_rejected"] = True
         out["membership_preferred"] = True
     finally:
         urllib.request.urlopen = old_urlopen
@@ -248,23 +283,39 @@ def case_e_identical_table_guard():
         A._get = _mk(_rows("2027-01-04", n=5))
         assert A.fetch_universe("2027-01-04", top=5)["count"] == 5
         out["small_top_not_guarded"] = True
-        # 不同 top 的快照不互相比较（12-30 的 top=200 不应挡住 top=300 的同表）
+        # a1de mail#3920 F4-R2：跨 top 也要判（旧代码只比同 top → t300→t1000 漏判）。
+        # 表按市值降序，t300 应是 t1000[:300] → 与任意更早快照的「重叠前缀」全等即判静默结转。
         A._get = _mk(_rows("2027-01-05"))
+        try:
+            A.fetch_universe("2027-01-05", top=300)
+            raise AssertionError("跨 top 整表相同（12-30 t200 的前缀）竟被接受")
+        except RuntimeError as e:
+            assert "identical to previous snapshot 2026-12-30" in str(e), e
+        out["other_top_identical_rejected"] = True
+        # 换 top 但表变了 → 放行
+        A._get = _mk(_rows("2027-01-05", bump=0.02))
         assert A.fetch_universe("2027-01-05", top=300)["count"] == 120
-        out["other_top_not_compared"] = True
-        # top 不是 500 的整数倍时，rows 会多于 top（页大小 500）——守卫比较的必须是切片后的 rows
-        A._get = _mk(_rows("2027-01-06"))                 # 与 12-30 同表
-        assert A.fetch_universe("2027-01-06", top=120)["count"] == 120
-        A._get = _mk(_rows("2027-01-07"))                 # 12-30 的 top=120 键不存在 → 无从比较
+        out["other_top_differs_accepted"] = True
+        # top 不是 500 的整数倍时，rows 会多于 top（页大小 500）——守卫比较的必须是切片后的 rows。
+        # a1de mail#3920 F4-R2 之后：跨 top 也判 → 01-06 的 120 行与 12-30 的前 120 行全等 → 拒
+        A._get = _mk(_rows("2027-01-06"))
+        try:
+            A.fetch_universe("2027-01-06", top=120)
+            raise AssertionError("跨 top 前缀整表相同竟被接受")
+        except RuntimeError as e:
+            assert "identical to previous snapshot 2026-12-30" in str(e), e
+        out["sliced_rows_compared"] = True
+        # 01-07 表变了 → 放行并落盘；01-08 与 01-07 同表 → 拒（同 top 整表相同）
+        A._get = _mk(_rows("2027-01-07", bump=0.03))
         assert A.fetch_universe("2027-01-07", top=120)["count"] == 120
         _seed("2027-01-07", 120, None)
-        A._get = _mk(_rows("2027-01-08"))                 # 与 01-07 同表 → 报错
+        A._get = _mk(_rows("2027-01-08", bump=0.03))
         try:
             A.fetch_universe("2027-01-08", top=120)
             raise AssertionError("切片后整表相同竟被接受")
         except RuntimeError as e:
             assert "identical to previous snapshot 2027-01-07" in str(e), e
-        out["sliced_rows_compared"] = True
+        out["same_top_after_slice_rejected"] = True
     finally:
         A.CACHE, A._get = old_cache, old_get
         import shutil

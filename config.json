@@ -2,7 +2,8 @@
   "universe": {
     "lookback_bars": 320,
     "index_symbol": "sh000300",
-    "extra_universe_symbols": []
+    "extra_universe_symbols": [],
+    "membership_min_rows": 20
   },
   "signal": {
     "default_top_n": 20,

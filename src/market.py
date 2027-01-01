@@ -25,6 +25,7 @@ import bisect
 import glob
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -794,6 +795,7 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True,
     out = {}
     workers = int(cfg["data"].get("fetch_workers", 24))
     flog = _fetch_log()
+    flog0 = dict(flog)                # a1de mail#3920 F6：本批开始时的快照（判定「我们改了什么」）
     changes_by_sym = {}
 
     def _wrap(s):
@@ -805,11 +807,16 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True,
         for s, loc in ex.map(_wrap, syms):
             out[s] = loc
     # 持久化取数记录（只更新本批 syms 对应键，避免覆盖其它并发写入）
+    # a1de mail#3920 F6：旧代码无条件重写 state/bars_fetch_log.json——allow_net=False 什么都没
+    # 改成也照样原子重写（回归测试因此触碰生产 state 的 mtime）。只为真变了的键落盘。
     disk_log = _fetch_log()
+    changed = False
     for s in syms:
-        if s in flog:
+        if s in flog and flog.get(s) != flog0.get(s):
             disk_log[s] = flog[s]
-    _save_fetch_log(disk_log)
+            changed = True
+    if changed:
+        _save_fetch_log(disk_log)
     events = [dict(event, symbol=sym) for sym, changes in changes_by_sym.items()
               for event in changes]
     _record_cache_events(events)
@@ -875,18 +882,52 @@ def complete_asof(cfg=None, now=None, readiness=True):
                 return latest, full
     return latest, info
 
+_SYM_RE = re.compile(r"^(sh|sz|bj)\d{6}$")
+
+
+def _valid_universe_symbols(v):
+    """membership 一期快照的质量闸（a1de mail#3920 F3）：必须是 list、非空、每项都是规范符号。
+
+    值不是 list（如字符串）→ 迭代会得到字符「符号」；混进坏项 → 部分宇宙。这里任一不满足
+    就整期作废（返回 None，调用方走回退/空宇宙闸），绝不静默用残缺名单结算。
+    """
+    if not isinstance(v, list) or not v:
+        return None
+    out = set()
+    for it in v:
+        if isinstance(it, dict):
+            it = it.get("symbol") or it.get("code") or it.get("SECUCODE") or ""
+        sym = str(it).strip().lower().replace(".", "")
+        if not _SYM_RE.match(sym):
+            return None
+        out.add(sym)
+    return sorted(out)
+
+
 def universe_asof(asof, cfg=None):
-    """点时成分宇宙：cache/membership.json 中 ≤ asof 最近一期快照；缺失回退公开市值接口。"""
+    """点时成分宇宙：cache/membership.json 中 ≤ asof 最近一期快照；缺失回退公开市值接口。
+
+    a1de mail#3920 F3/F4 加固：
+      - 主路径（membership.json）过质量闸 `_valid_universe_symbols`（类型/规范符号/非空）
+        且行数 ≥ cfg.universe.membership_min_rows（默认 20；生产 108 期全 200 只）——
+        旧代码只剩 1 期 3 只、或值是字符串，都会「非空 → 照常结算」。
+      - 回退路径遇任何一行解析失败 → 整表作废（旧代码静默丢弃那行 = 部分宇宙）。
+      - 响应带 stale（数据面取数失败回落旧缓存）→ 不认（旧代码只看 date 相符就接受）。
+    """
     cfg = cfg or C.load_config()
     m = C.read_json(os.path.join(C.BASE, "cache", "membership.json"), {}) or {}
-    best = None
-    for k in m:
-        if k <= asof and (best is None or k > best):
-            best = k
+    min_rows = int((cfg.get("universe") or {}).get("membership_min_rows") or 20)
+    best, u = None, []
+    if isinstance(m, dict):
+        for k in sorted(m):
+            if k <= asof:
+                best = k
     if best:
-        u = sorted({str(s).lower() for s in m[best]})
-    else:
-        u = []
+        cand = _valid_universe_symbols(m[best])
+        if cand is not None and len(cand) >= min_rows:
+            u = cand
+        else:
+            best = None
     if not u:
         # 回退：公开市值接口的按日快照。e62e mail#3602「200 + 完整数据 ≠ 数据属于请求的那一天」——
         # 这里不轻信请求成功：响应必须是 {ok, data:{date, rows}}、date 必须等于 asof，且每行 SECUCODE
@@ -897,6 +938,8 @@ def universe_asof(asof, cfg=None):
             url = f"{cfg['data']['arena_data_url']}/universe?date={asof}&top=300"
             with urllib.request.urlopen(url, timeout=15) as r:
                 j = json.loads(r.read().decode("utf-8"))
+            if not isinstance(j, dict) or not j.get("ok") or j.get("stale"):
+                raise RuntimeError("universe fallback not ok/stale")
             data = j.get("data") if isinstance(j, dict) else None
             if isinstance(data, dict):
                 if str(data.get("date") or "")[:10] != asof:
@@ -904,22 +947,30 @@ def universe_asof(asof, cfg=None):
                 rows = data.get("rows") or []
             else:
                 rows = []                             # 其它形状（含无日期可验的旧形状）一律不认
+            got, dropped = [], 0
             for it in rows:
                 if isinstance(it, dict):
                     sc = str(it.get("SECUCODE") or it.get("symbol") or it.get("code") or "")
                 elif isinstance(it, str):
                     sc = it
                 else:
-                    continue
+                    sc = ""
                 try:
+                    if not sc:
+                        raise ValueError("no code")
                     if "." in sc:
-                        code, mkt = sc.split(".", 1)
-                        u.append(mkt.lower() + code)
+                        code, mk = sc.split(".", 1)
+                        got.append(mk.lower() + code)
                     else:
-                        u.append(split_symbol(sc)[0] + split_symbol(sc)[1])
+                        got.append(split_symbol(sc)[0] + split_symbol(sc)[1])
                 except Exception:
-                    continue
-            u = sorted(set(u))
+                    dropped += 1
+            # a1de mail#3920 F4-R1：有一行解析不了 → 整表作废（旧代码 continue 静默丢行 = 部分宇宙）
+            if dropped:
+                raise RuntimeError(f"universe fallback dropped {dropped} rows")
+            u = sorted(set(got))
+            if len(u) < min_rows:
+                u = []
         except Exception:
             u = []
     return u

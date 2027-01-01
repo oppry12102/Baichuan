@@ -80,14 +80,20 @@ def _cache_path(key, symbol, extra=""):
     return os.path.join(CACHE, safe + ".json")
 
 
-def _cached(key, symbol, extra="", ttl=None, fetch=None):
-    """读缓存；过期或缺损则取数并回写。取不到回 stale 缓存。"""
+def _cached(key, symbol, extra="", ttl=None, fetch=None, validate=None, no_stale=False):
+    """读缓存；过期或缺损则取数并回写。取不到回 stale 缓存。
+
+    validate(d) -> bool：a1de mail#3920 F2（R4a）——「读缓存不重验」的补口：未过期的命中
+    也要过一遍验；验不过就当没命中（继续走 fetch 重取/重验），不再拿修复前的旧形状当有效。
+    no_stale=True：a1de mail#3920 F2（R4b）——取数失败时**不**回 stale 旧表，直接回 ok=False
+    （守卫拒绝 = 拒绝；调用方据此走超时/空宇宙闸，而不是静默拿上一份表）。
+    """
     path = _cache_path(key, symbol, extra)
     ttl = ttl or TTL.get(key, 3600)
     if os.path.exists(path):
         try:
             d = json.load(open(path))
-            if time.time() - d.get("_ts", 0) < ttl:
+            if time.time() - d.get("_ts", 0) < ttl and (validate is None or validate(d)):
                 return d
         except Exception:
             pass
@@ -99,7 +105,7 @@ def _cached(key, symbol, extra="", ttl=None, fetch=None):
         json.dump(out, open(path, "w"), ensure_ascii=False)
         return out
     except Exception as e:
-        if os.path.exists(path):
+        if os.path.exists(path) and not no_stale:
             d = json.load(open(path))
             d["stale"] = True
             d["stale_reason"] = f"{type(e).__name__}: {e}"
@@ -269,18 +275,28 @@ def fetch_valuation_history(code, mkt, start, end, limit=5000):
             "count": len(rows), "rows": rows[:limit]}
 
 
+def _uk_num(v):
+    """指纹用的数值归一（a1de mail#3920 F4-R3）：None/非数不参与比较也不抛 TypeError。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
 def _universe_key_rows(rows):
     """整表指纹用的行键：(SECUCODE, CLOSE_PRICE, TOTAL_MARKET_CAP)。"""
     return sorted((str(r.get("SECUCODE") or r.get("SECURITY_CODE") or ""),
-                   r.get("CLOSE_PRICE"), r.get("TOTAL_MARKET_CAP")) for r in rows)
+                   _uk_num(r.get("CLOSE_PRICE")), _uk_num(r.get("TOTAL_MARKET_CAP")))
+                  for r in rows if isinstance(r, dict))
 
 
-def _prev_universe_rows(date, top):
-    """缓存里日期早于 date 的最近一份同 top 快照的 rows（没有则 None）。只读，不联网。"""
+def _prev_universe_rows(date, top=None):
+    """缓存里日期早于 date 的最近一份快照的 rows（top=None → 不限 top）。只读，不联网。"""
     import glob
     import re
     best, rows = None, None
-    for f in glob.glob(os.path.join(CACHE, f"universe-all-*_t{int(top)}.json")):
+    pat = f"universe-all-*_t{int(top)}.json" if top is not None else "universe-all-*_t*.json"
+    for f in glob.glob(os.path.join(CACHE, pat)):
         m = re.search(r"universe-all-(\d{4}-\d{2}-\d{2})_t", os.path.basename(f))
         if not m or m.group(1) >= date:
             continue
@@ -293,6 +309,26 @@ def _prev_universe_rows(date, top):
             if cand:
                 best, rows = m.group(1), cand
     return best, rows
+
+
+def _prev_universe_snaps(date):
+    """缓存里日期早于 date 的全部快照 [(date, top, rows)]（a1de mail#3920 F4-R2：跨 top 也要判）。"""
+    import glob
+    import re
+    out = []
+    for f in glob.glob(os.path.join(CACHE, "universe-all-*_t*.json")):
+        m = re.search(r"universe-all-(\d{4}-\d{2}-\d{2})_t(\d+)\.json$", os.path.basename(f))
+        if not m or m.group(1) >= date:
+            continue
+        try:
+            d = json.load(open(f, encoding="utf-8"))
+            rows = ((d.get("data") or {}).get("rows") or [])
+        except Exception:
+            continue
+        if rows:
+            out.append((m.group(1), int(m.group(2)), rows))
+    out.sort(key=lambda x: x[0], reverse=True)
+    return out
 
 
 def fetch_universe(date, top=1000):
@@ -325,13 +361,50 @@ def fetch_universe(date, top=1000):
     # 不缓存错日数据；N<100（探针用的小 top）不判，避免小样本误伤。
     out_rows = rows[:int(top)]          # 与缓存里落盘的形状一致（缓存存的是切片后的 rows）
     if len(out_rows) >= 100:
-        prev_date, prev_rows = _prev_universe_rows(date, top)
-        if prev_rows and _universe_key_rows(prev_rows) == _universe_key_rows(out_rows):
-            raise RuntimeError(f"universe table identical to previous snapshot {prev_date} "
-                               f"(silent carry-forward suspected)")
+        # a1de mail#3920 F4-R2：旧守卫只比「同 top 的更早一份」→ 换 top（t300→t1000）或没有更早
+        # 同 top 缓存就漏判。改为与任意更早快照比「重叠前缀」（同 top 即整表；不同 top 取两边
+        # 等长的前缀 —— 表按市值降序，t300 应是 t1000[:300]）。全等即判静默结转。
+        for prev_date, _ptop, prev_rows in _prev_universe_snaps(date):
+            n = min(len(prev_rows), len(out_rows))
+            if n < 100:
+                continue
+            if _universe_key_rows(prev_rows[:n]) == _universe_key_rows(out_rows[:n]):
+                raise RuntimeError(f"universe table identical to previous snapshot {prev_date} "
+                                   f"(silent carry-forward suspected)")
     if not rows:
         raise RuntimeError("no universe rows")
     return {"date": date, "count": len(rows), "rows": rows[:int(top)]}
+
+
+def _universe_cache_ok(d):
+    """a1de mail#3920 F2(R4a)：/universe 缓存命中也要重验，不能拿「修复前写的形状」当有效。
+
+    要求：data 是 dict、data.date 存在、rows 非空、**每行 TRADE_DATE 都在且等于 data.date**。
+    修复前写的缓存行内没有 TRADE_DATE → 验不过 → 当未命中重取（重取仍会走 fetch_universe 的守卫）。
+    """
+    try:
+        dd = (d or {}).get("data")
+        if not isinstance(dd, dict):
+            return False
+        date = str(dd.get("date") or "")[:10]
+        rows = dd.get("rows") or []
+        if not date or not rows:
+            return False
+        for r in rows:
+            if not isinstance(r, dict):
+                return False
+            if str(r.get("TRADE_DATE") or "")[:10] != date:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _universe_cached(date, top):
+    """/universe 端点统一入口：读缓存也要重验 + 守卫拒绝时不回 stale（F2 R4a/R4b）。"""
+    return _cached("universe", "all", f"{date}_t{int(top)}",
+                   fetch=lambda: fetch_universe(date, top),
+                   validate=_universe_cache_ok, no_stale=True)
 
 
 ANN_PAGE_SIZE = 30   # cninfo 硬上限（4741 mail#3392 实测）：pageSize>30 时服务端**忽略 pageNum**
@@ -413,6 +486,11 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
     # a1de mail#3518：truncated 旧判据 `has_more and len(rows) >= lim` 在两条静默路径上
     # 会假报 false（翻不动 no_new 但 total 远大于 rows；撞 ANN_MAX_PAGES 保险丝）。
     # 改以服务端 total 为准：len(rows) < total 即「没取全」；total 不可得时退回旧判据。
+    # a1de mail#3920 F1：stop=="done" 只在「服务端 hasMore=false 且没被我们切过」时才算取全。
+    # 末页跨过 limit（len(rows) > lim 且该页 hasMore=false）时，我们在 rows[:lim] 里切掉了尾部
+    # → 必须记成 limit（我们自己主动停），不能报 done/false（那是补充3(a) 想消灭的假阴）。
+    if len(rows) > lim:
+        stop = "limit"
     n_out = len(rows[:lim])
     total_mismatch = bool(isinstance(total, int) and total >= 0 and n_out < total)
     # a1de mail#3610 补充3(a)：stop_reason=="done" = 服务端明确 hasMore=false、我们已取完它给的全部；
@@ -420,12 +498,17 @@ def fetch_announcements_full(code, mkt, start, end, limit=30):
     # 单独记 total_mismatch（数据质量标记，arena_actions 另行留痕）。
     # 凡是我们主动停的（limit / no_new / max_pages / 中途空页）才算 truncated；
     # 首页即空（窗口内确实没有公告，total=0）不算。
+    # a1de mail#3920 F1②：主动停的分支不再一律 True——只有真没取全
+    # （total 说还缺 / 服务端还报 has_more / total 不可得）才算；no_new 但 rows==total（服务端
+    # 重复末页、其实已取完）不再假阳报 truncated。
     if stop == "done":
         truncated = False
     elif stop == "empty":
         truncated = bool(page > 1 or total_mismatch or (total is None and has_more))
+    elif isinstance(total, int) and total >= 0:
+        truncated = bool(total_mismatch)        # 服务端给了 total：只有真还缺才算
     else:
-        truncated = True
+        truncated = bool(has_more or stop in ("max_pages", "no_new", "limit"))
     return {"rows": rows[:lim], "total": total, "pages": page,
             "has_more": has_more, "truncated": truncated, "stop_reason": stop,
             "total_mismatch": total_mismatch}
@@ -499,8 +582,10 @@ def _ann_response_shape(d):
     """
     if not (isinstance(d, dict) and isinstance(d.get("data"), dict)):
         return d
+    # a1de mail#3920 F5：`dict(d)` 是浅拷贝，pop("rows") 会改到调用方持有的内层 dict
+    # → 同一个返回对象二次整形时 data 变 []。这里先整层深拷一份 meta 再 pop。
     d = dict(d)
-    meta = d.pop("data")
+    meta = dict(d.pop("data") or {})
     d["data"] = meta.pop("rows", [])
     d.update(meta)
     if "stop_reason" not in meta:
@@ -532,9 +617,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/universe":
             date = q.get("date") or time.strftime("%Y-%m-%d")
             top = int(q.get("top", 1000))
-            d = _cached("universe", "all", f"{date}_t{top}",
-                        fetch=lambda: fetch_universe(date, top))
-            return self._json(d)
+            return self._json(_universe_cached(date, top))
         sym = q.get("symbol", "")
         if not sym:
             return self._json({"ok": False, "error": "symbol required"}, 400)
@@ -576,12 +659,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(_ann_response_shape(d))
             if path == "/industry":
                 d = _cached("industry", code, fetch=lambda: fetch_industry(code, mkt))
-                return self._json(d)
-            if path == "/universe":
-                date = q.get("date") or time.strftime("%Y-%m-%d")
-                top = int(q.get("top", 1000))
-                d = _cached("universe", "all", f"{date}_t{top}",
-                            fetch=lambda: fetch_universe(date, top))
                 return self._json(d)
             return self._json({"ok": False, "error": "not_found"}, 404)
         except Exception as e:

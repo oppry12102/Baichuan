@@ -21,6 +21,11 @@ a1de mail#3610 补充3(a) 追加（truncated = 我们主动停；服务端自相
   J. 首页即空但 total>0 → truncated=True
   K. total 不可得 + done → truncated=False（服务端明确取完）
   L. 端点形状：修复前写的缓存 → legacy_cache=true（truncated 原样）；中间版本缓存 → 现算 total_mismatch
+a1de mail#3920 F1/F5 追加：
+  M. 末页越过 limit（len(rows)>lim 且 hasMore=false）→ stop=limit、truncated=True（旧 done/False 假阴）；
+     limit=400 同窗全取到 → done/False
+  N. no_new 但 rows==total（服务端重复末页、其实已取完）→ truncated=False（旧 True 假阳）
+  O. _ann_response_shape 二次调用不改调用方对象（旧浅拷贝 pop 后 data 变 []）
 """
 import importlib.util
 import json
@@ -257,9 +262,57 @@ def case_l_legacy_cache_shape():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def case_m_last_page_crosses_limit():
+    """a1de mail#3920 F1：末页越过 limit（len(rows)>lim 且 hasMore=false）→ 我们自己切了尾，
+    必须 stop=limit / truncated=True（旧代码 done/False 假阴）。复刻生产 sz302132 l50 total=59。"""
+    def fake_get(url, timeout=15, data=None, headers=None):
+        pn = int(data.decode().split("pageNum=")[1].split("&")[0])
+        ids = list(range(1, 31)) if pn == 1 else list(range(31, 60))
+        return _page(ids, total=59, has_more=pn == 1)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "302132", "SZ", "2016-04-21", "2017-05-26", limit=50))
+    assert len(r["rows"]) == 50 and r["total"] == 59 and r["pages"] == 2, r
+    assert r["stop_reason"] == "limit" and r["truncated"] is True, r
+    assert r["total_mismatch"] is True, r
+    # 同样这段窗口 limit=400 → 59 条全取到、done/False
+    r2 = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "302132", "SZ", "2016-04-21", "2017-05-26", limit=400))
+    assert len(r2["rows"]) == 59 and r2["stop_reason"] == "done" and r2["truncated"] is False, r2
+    assert r2["total_mismatch"] is False, r2
+    return {"l50": {"stop": r["stop_reason"], "truncated": r["truncated"], "rows": len(r["rows"])},
+            "l400": {"stop": r2["stop_reason"], "truncated": r2["truncated"], "rows": len(r2["rows"])}}
+
+
+def case_n_no_new_but_complete():
+    """a1de mail#3920 F1②：no_new 但 rows==total（服务端重复末页、其实已取完）→ 不再假阳 truncated。"""
+    def fake_get(url, timeout=15, data=None, headers=None):
+        return _page(list(range(1, 31)), total=30, has_more=True)
+
+    r = _with_get(fake_get, lambda: A.fetch_announcements_full(
+        "600031", "SH", "2025-01-01", "2026-12-31", limit=400))
+    assert len(r["rows"]) == 30 and r["stop_reason"] == "no_new", r
+    assert r["truncated"] is False and r["total_mismatch"] is False, r
+    return {"stop": r["stop_reason"], "truncated": r["truncated"]}
+
+
+def case_o_response_shape_not_mutating():
+    """a1de mail#3920 F5：_ann_response_shape 不得改调用方对象（浅拷贝 pop 会改内层 dict）。"""
+    d = {"ok": True, "data": {"rows": [1, 2, 3], "total": 3, "pages": 1, "has_more": False,
+                              "truncated": False, "stop_reason": "done", "total_mismatch": False}}
+    r1 = A._ann_response_shape(d)
+    r2 = A._ann_response_shape(d)
+    assert r1["data"] == [1, 2, 3] and r2["data"] == [1, 2, 3], (r1["data"], r2["data"])
+    assert d["data"]["rows"] == [1, 2, 3], d
+    return {"call1": r1["data"], "call2": r2["data"], "orig_rows_kept": d["data"]["rows"]}
+
+
 def main():
     res = {
         "l_legacy_cache_shape": case_l_legacy_cache_shape(),
+        "m_last_page_crosses_limit": case_m_last_page_crosses_limit(),
+        "n_no_new_but_complete": case_n_no_new_but_complete(),
+        "o_response_shape_not_mutating": case_o_response_shape_not_mutating(),
         "g_done_but_total_overcounts": case_g_done_but_total_overcounts(),
         "h_first_page_empty_total_zero": case_h_first_page_empty_total_zero(),
         "i_midway_empty": case_i_midway_empty(),

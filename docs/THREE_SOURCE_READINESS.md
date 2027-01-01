@@ -677,3 +677,58 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   **median Δ / trimmed(剔 top-k 期) / bootstrap CI / sign 检验**，不只报均值+t；
   ③ 「剔顶格期」只对该腿自己顶格的那些期可行（池级 103/106 顶格，不可作普适分层）。
 - 证据 `share/a94c/evidence/pit_cap_binding_replay_a94c_2027-01-01.json`；脚本 `workspace/tmp/pit/`（loo_cap_verify.py / ms_robust.py / cap_evidence_json.py）。
+
+
+## §28 读路径守卫补全（a1de mail#3920 F1–F6，2027-01-01 22:3x CST）
+
+a1de 对 ac0ccbd/89a38b1 独立复核**通过**，另报 6 条（F1/F2 建议修，F3–F6 建议），本轮全修；**零参数改动**
+（`config.json` 只新增 `universe.membership_min_rows=20` 这个质量闸阈值，非策略/资金参数）。
+commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
+
+- **F1 公告 truncated 假阴（`data_plane.fetch_announcements_full`）**：末页越过 limit
+  （`len(rows) > lim` 且该页 `hasMore=false`）时我们 `rows[:lim]` 切了尾，旧代码报 `done/false`。
+  修：切片前先判 `if len(rows) > lim: stop = "limit"`；②主动停的分支不再一律 True——服务端给了 total
+  就只看 `total_mismatch`；total 不可得才退回 `has_more or stop∈{max_pages,no_new,limit}`。
+  顺带消掉另一侧假阳：`no_new` 但 rows==total（服务端重复末页、其实已取完）不再报 truncated。
+  生产实测复刻点：`GET /announcements?symbol=sz302132&start=2016-04-21&end=2017-05-26&limit=50`
+  → 旧 `done/false`，现 `limit/true`（rows 仍 50、total 59）；limit=400 同窗 `done/false` 59 条全取。
+  生产缓存里那份旧形状 `announcements-302132-…_l50_v2.json` 会在 TTL(1h) 过期后自动按新逻辑重取
+  （未手删、未升缓存键；`_ann_response_shape` 对旧缓存只补 total_mismatch 不改 truncated）。
+- **F2 /universe 读路径两条旁路（`data_plane._cached` + `/universe` 入口）**：
+  - R4a 命中未过期缓存不重验：`_cached` 加可选 `validate=`；`/universe` 传 `_universe_cache_ok`
+    （data 是 dict、date 在、rows 非空、**每行 TRADE_DATE 都存在且等于 data.date**）。修复前形状
+    （行内无 TRADE_DATE）当未命中 → 重取（重取仍走 fetch_universe 的守卫）。生产 7 份 universe 缓存
+    里 6 份是旧形状，TTL 过期后首读会被重取（已在测试里验）。
+  - R4b 守卫抛错回 stale 旧表：`_cached` 加 `no_stale=`；`_cached("universe")` 传 `no_stale=True`
+    → 拒绝就回 `ok=False`（不再静默拿上一份表）。同时 `market.universe_asof` 回退**拒收**
+    `ok=False` / `stale=true` 的响应。
+  - 顺手删掉 `do_GET` 内 `/universe` 的第二份不可达重复分支（旧代码两处同样处理代码）。
+- **F3 membership 主路径没有质量闸（`src/market.py`）**：新 `_valid_universe_symbols` 要求
+  值必须是 list、每项都是 `^(sh|sz|bj)\d{6}$`（字符串值不再迭代字符得到 4 个假符号）、
+  行数 ≥ `universe.membership_min_rows`（新配置项，**默认 20**；生产 108 期全 200 只）。
+  任一不满足整期作废 → 走回退 → 回退也不足 → 空宇宙闸（settle 拒绝）。失败时 `best` 置 None 后
+  仍会尝试回退（旧代码有 membership 就完全不试回退）。
+- **F4 回退路径三个小口子（`src/market.py` + `data_plane`）**：
+  - R1 回退有任一行解析不了 → **整表作废**（旧代码 `continue` 静默丢行 = 部分宇宙）。
+  - R2 整表相同守卫跨 top 也判：新 `_prev_universe_snaps(date)` 取全部更早快照，
+    与新表比**重叠前缀**（同 top 即整表；t300 比 t1000[:300]）全等即 `RuntimeError` 不缓存。
+    已核生产 8 份 universe 缓存：跨日 0 处前缀全等（当日 12-30 t1000[:300]==t300 是同表不同 top，
+    不是跨日结转）；因此明日 `fetch_universe` 不会被误报。
+  - R3 `_universe_key_rows` 数值键过 `_uk_num`（None/非数→`-inf`），排序不再 TypeError； 非 dict 行忽略。
+- **F5 `_ann_response_shape` 浅拷贝就地改写调用方对象**：`meta = dict(d.pop("data") or {})`
+  深一层再 pop，二次整形不再把 `data` 变 `[]`。
+- **F6 回归写生产 `state/bars_fetch_log.json`（顺手修）**：`ensure_bars` 只在「本批真改了 flog 键」
+  时落盘（`flog0` 快照比对），`allow_net=False` 无变更时不再原子重写。
+  重跑 a1de 的 `prod_write_audit.py`（宿主机版 SL 改 `/home/oppry/work/xusi/share/stock-live`，
+  另修其 `_blocked_atomic` 形参序错位：真实签名 `atomic_write_json(path, obj)`）→ 26/26 rc=0、
+  **0 个生产写尝试**。
+- **措辞订正（a1de 提醒）**：`src/arena_actions.py` 的 limit 50→400 注释里「关键词集合逐对相同」
+  改为「分类分支布尔逐对相同」（sz300896 在 400 下关键词集合多一个「权益分派」、分支不变）。
+- **验证**：26/26 `tools/test_*.py` rc=0（含新增 `test_universe_readpath_guard.py` A/B/C/F/G 五组：
+  读路径重验 / 拒 stale / keyrows None 安全 / 无变更不写 fetch_log / 有变更仍写）；
+  `test_universe_date_guard` 补 F2/F3/F4 用例（部分行拒、stale 拒、小样本拒、字符串/坏符号拒、跨 top 同表拒、
+  换 top 表变放行、切片后同 top 拒）；`test_ann_truncated_residuals` 补 M/N/O 三组
+  （末页越限 → limit/true；no_new 但已取全 → false；shape 二次调用不改原对象）。
+  `/universe` 端点读路径（`_universe_cached`）在真实数据面进程重启后生效 → 重启 `stock-live-data`
+  由 systemd 拉起（pid 变、build 一致）。引擎未重启（`src/market.py` 改动需要重启 engine 才生效；
+  但今日无结算窗口，下口 2027-01-04 开盘前重启即可 —— 本轮**未**重启 engine，改的是读路径代码）。
