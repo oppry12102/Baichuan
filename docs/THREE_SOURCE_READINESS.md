@@ -611,3 +611,26 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
 - **信号覆盖差**：panel 45 条，活跃 46 条中 `2ea3__forecast_dip_rebound`、`e62e__ah_premium_chg`、
   `e62e__directional_impact` 不在 panel（合计权重 2.63%）；panel 里 `810f__deduct_stab`/`810f__div_streak` 已退役
   （weights 无值）；`810f__mainflow` 只有 11 期、`810f__margin_cool` 94 期、`cc80__shares_change` 102 期窗口。
+
+## §25 点时权重复算（独立复现 810f mail#3785，零参数改动）
+
+- **独立复现**（本机用 `share/810f/pool_scores_20d.pkl` + `src/allocator.compute_capital_weights` + config.fixed_share，
+  每期 w 用 t−1 及之前已实现超额、组合=各信号 top_n 等权、宇宙=当期 fw 全票）：点时 FS
+  alpha **37.9bp t1.90** / tilt **23.9 t1.82** / within **14.0 t1.36**（tilt 占 63%），
+  810f 报 36.7/23.7/13.0（差 <1.2bp，属权重初始/边界细节；方向与量级一致）。
+- **固定代理** 复算逐位吻合：alpha 60.3 t4.58 / tilt 20.0 t2.23 / within 40.3 t5.18。
+  → 口径说法统一改成「**点时口径 tilt 占 alpha ≈65%**」；health `mother_industry_conc` 的 detail 尾部加
+  `pit_ref: 长期顶行业=金融 均值23.8% p90 37.4% max 49.2%, 电子设备 均值8.6% (>25% 6/106)`，
+  避免把 12-31 快照的「电子设备 31.0%」误读为长期结构性问题。
+- **软顶 / max_single 复算同向**（点时口径，20 日非重叠粗粒度，只看方向）：
+  - 25% 行业软顶 paired **+4.0bp t1.24**（810f +3.8 t1.17），56/106 期绑定 → 不显著，**维持 sector_cap=1.0**。
+  - max_single 0.15→0.12/0.10/0.08/0.06：paired +2.4/+5.1/+7.2/+7.2bp（t 1.30/1.59/1.54/1.11），
+    Neff 13.1→15.5/17.7/20.9/25.6，**单边换手反而降 0.331→0.315/0.302/0.286/0.264**（与 810f 0.331→0.285 同向）。
+    全不显著、粗粒度样本 → **不改 max_single，只备档**：若以后要一个「降集中度不砍 alpha」的杠杆，max_single 比行业软顶更值得试。
+- **压缩与 alpha 同期关系**（点时）：top 行业占比 ≤0.25 n=50 +74.8bp（负 17）/ 0.25–0.35 n=41 +37.1（负 19）/
+  >0.35 n=15 **−83.4bp**（负 9）；spearman(top, alpha)=−0.166（810f −0.179）。
+  n=15 且因果不清（2022/2024 金融顶格期）→ 不做门控，只在观察项注脚提一句。
+- **冻结篮子检验**：10 个冻结日「T 之前 within − T 之后 within」均值 **+33.7bp**（810f +35.9，n=10）→
+  固定代理的 within 被高估，点时口径才可信。
+- 复算脚本 `workspace/tmp/pit/`（verify810f.py / variants2.py / ms_scan.py），摘要
+  `share/a94c/evidence/pit_weight_replay_a94c_2027-01-01.json`。

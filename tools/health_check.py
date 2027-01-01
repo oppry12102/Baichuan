@@ -225,9 +225,14 @@ def check():
                 u_share = (ucnt[u_top_g] / u_n) if u_top_g else None
             except Exception:  # noqa: BLE001
                 u_top_g, u_share = None, None
+            # 口径注脚（810f mail#3785 点时权重回放，2027-01-01）：单日快照不是长期常态——
+            # 点时口径 106 期里顶行业 83/106 是金融（均值 23.8%、p90 37.4%、max 49.2%），
+            # 电子设备长期只有 8.6%、>25% 仅 6/106；12-31 的「电子设备 31.0%」是快照离群值。
+            # 只作对照参考，不改判级、不门控（点时 tilt 占 alpha 65% 是 alpha 来源之一）。
             add("mother_industry_conc", OK,
                 "top=%s %.1f%% (universe %s %s) hhi=%.4f n_ind=%d unknown=%d "
-                "top5=%s" % (top[0][1], top[0][0] * 100, u_top_g,
+                "top5=%s | pit_ref: 长期顶行业=金融 均值23.8%% p90 37.4%% max 49.2%%, "
+                "电子设备 均值8.6%% (>25%% 6/106)" % (top[0][1], top[0][0] * 100, u_top_g,
                              ("%.1f%%" % (u_share * 100)) if u_share is not None else "n/a",
                              hhi, len(agg), unknown,
                              ", ".join("%s %.1f%%" % (k, f * 100) for f, k in top[:5])))
