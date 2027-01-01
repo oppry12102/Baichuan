@@ -373,6 +373,17 @@ def fetch_announcements_payload(code, mkt, start, end, limit=30):
 
 # ---------------------------------------------------------------- HTTP
 
+def _build_id():
+    """本文件自身 sha256 前 12 位 + mtime（构建标识；改了代码重启即变）。"""
+    try:
+        import hashlib
+        h = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdigest()[:12]
+        return {"sha256_12": h, "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                      time.gmtime(os.path.getmtime(__file__)))}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -393,6 +404,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "protocol": "arena-data/1", "name": "股票赛场数据面",
                 "ok": True, "as_of": _now(),
+                # 4741 mail#3429：带构建标识，让调用方能区分「已修/未修」在跑的是哪份代码
+                "build": _build_id(),
+                "ann_paging": {"page_size": ANN_PAGE_SIZE, "max_pages": ANN_MAX_PAGES,
+                               "limit_semantics": "max_rows", "v2_cache_key": True},
                 "endpoints": ["/valuation?symbol=", "/valuation_history?symbol=&start=&end=&limit=",
                               "/fundamentals?symbol=&limit=",
                               "/forecast?symbol=&limit=",

@@ -166,8 +166,31 @@ def test_actions_announcements_default_limit():
         ca._http_json = old
 
 
+def test_health_build_id_and_ann_paging():
+    """/health 带 build（sha12+mtime）与 ann_paging 参数，调用方能区分已修/未修。"""
+    b = A._build_id()
+    assert isinstance(b, dict) and len(b.get("sha256_12") or "") == 12, b
+    assert A.ANN_PAGE_SIZE == 30 and A.ANN_MAX_PAGES >= 100
+    src = (BASE / "data_plane" / "arena_data.py").read_text(encoding="utf-8")
+    assert '"build": _build_id()' in src and '"ann_paging"' in src
+    return {"build": b, "ann_paging_declared": True}
+
+
+def test_module_base_not_src():
+    """直接 import arena_actions（不经 get_ca）时三处路径默认也不在 src/ 下（除 CORRECTIONS_FILE 约定在 <BASE>/src）。"""
+    import arena_actions as ca
+    b = os.path.abspath(ca._BASE0)
+    assert ca.CACHE_DIR == os.path.join(b, "cache", "actions"), ca.CACHE_DIR
+    assert ca.TENCENT_QFQ_SNAP_DIR == os.path.join(b, "cache", "tencent_qfq"), ca.TENCENT_QFQ_SNAP_DIR
+    assert ca.CORRECTIONS_FILE == os.path.join(b, "src", "corporate_action_corrections.json")
+    assert not ca.TENCENT_QFQ_SNAP_DIR.startswith(os.path.join(b, "src")), ca.TENCENT_QFQ_SNAP_DIR
+    return {"base": b, "paths": [ca.CACHE_DIR, ca.TENCENT_QFQ_SNAP_DIR, ca.CORRECTIONS_FILE]}
+
+
 if __name__ == "__main__":
-    res = {"page_size_fixed_30": test_page_size_fixed_30(),
+    res = {"module_base_not_src": test_module_base_not_src(),
+           "health_build_id_and_ann_paging": test_health_build_id_and_ann_paging(),
+           "page_size_fixed_30": test_page_size_fixed_30(),
            "paging_union_and_limit": test_paging_union_and_limit_semantics(),
            "paging_stops_on_repeat": test_paging_stops_when_repeating(),
            "endpoint_v2_cache_key": test_endpoint_v2_cache_key_and_shape(),

@@ -459,3 +459,41 @@ G2 及未重放/持仓/挂单保险）；原 15 个回归含 `test_intraday_exec
   `cache/actions` 文件数 521→521、无 2099、consol 无未来键、bars_fetch_log 无 2099；compileall/diff-check 过。
 - **未受影响**：49 账本 ts LIKE '2099%'=0、prog 无 2099、cache/bars 无未来键、mother_curve 2 行/nav 1.00414/fills 288、
   weights sha bc9136717816e1aa / mother_curve sha 5453e511c63f5155 未变。
+
+## 20. 同源残留隔离缝：公司行动另两处常量也随 BASE 重锚（a1de mail#3340，2027-01-01）
+
+- **残留**：e549382 只把 `arena_actions.CACHE_DIR` 按 `C.BASE` 重锚；另两处仍锚在 `HERE=src/`：
+  `TENCENT_QFQ_SNAP_DIR=<BASE>/src/cache/tencent_qfq`（**会写**，30 天信期）、
+  `CORRECTIONS_FILE=<BASE>/src/corporate_action_corrections.json`（只读，当前不存在）。
+  任何 `C.BASE=tempdir` 的隔离调用走第三条腿（`_classify_stock_jumps`）就会写穿生产快照。
+- **修法**：`arena_actions.anchor_base(base)` 一次重锚三处路径（CACHE_DIR / TENCENT_QFQ_SNAP_DIR /
+  CORRECTIONS_FILE），`CORRECTIONS_FILE` 变则清 `_CORR_CACHE`；`common.get_ca()` 每次调用都调它。
+- **迁移**：4 个 r13 前复权快照从 `src/cache/tencent_qfq/` **逐字节同 sha 复制**到 `<BASE>/cache/tencent_qfq/`
+  （旧目录暂留作只读兜底，未删）；新路径读同键 → 冻结口径不失效、不重取。
+  `ARENA_ACTIONS` 模块级默认值改为 `_module_base()`（STOCK_LIVE_HOME > HERE 父目录 > HERE）——直接
+  `import arena_actions` 不经 `get_ca()` 时也不默认锚 `src/`。
+- **回归**（`tools/test_actions_iso_guard.py` 增）：BASE=td 时三处路径全在 td 内且切回生产指回生产；
+  第三条腿 `atomic_json_dump` 落点在 `<td>/cache/tencent_qfq/...`（打桩 fetch、不联网）；生产 4 个快照在位。
+- **生产**：`cache/tencent_qfq` 4 个 sha 与备份 `ops/backups/actions-snap-anchor-20270101T105014Z/manifest.sha256` 一致；
+  weights sha 4f7f1458d7b506bb、mother_curve sha 5453e511c63f5155 未动。
+
+## 21. 公告接口静默截断：cninfo pageSize>30 忽略 pageNum（4741 mail#3392/#3417/#3429）
+
+- **事实**（4741 实测，本口复验）：cninfo `hisAnnouncement/query` 单请求硬上限 30 条，`pageSize=31/50/100`
+  时服务端**忽略 pageNum**（page1/2/3 回同一批 30 条）；`pageSize=30` 时三页互不相同（pn 1..20 共 600 条无重复）。
+  旧 `data_plane.fetch_announcements` 用 `pageSize=min(limit,50)`、`pageNum=1` → 每窗口只回最新 30 条。
+  400 天窗口内 universe 公告数 min 48 / 中位 132 / max 343 → 200/200 只全被截断（21.2% 可取）。
+- **修法（data_plane）**：`ANN_PAGE_SIZE=30`，`_ann_query` 把 pageSize 钳到 30；`fetch_announcements_full`
+  按 pageNum 逐页翻、按 `announcementId` 去重、无新 id 或 `hasMore=false` 即停、`ANN_MAX_PAGES=200` 保险丝；
+  `limit` 语义改为「最多取多少条」，返回 `total/pages/has_more/truncated`；`/announcements` 缓存键加 `_v2`
+  （旧截断缓存不再命中），`data` 仍为列表、顶层附 `total/truncated/pages/has_more/page_size`（向后兼容）。
+  `/health` 增 `build`（自身 sha256_12 + mtime）与 `ann_paging` 声明，调用方可区分「已修/未修」。
+- **修法（arena_actions）**：`_announcements` 默认 `limit` 50→400（覆盖 400 天窗口 max 343），timeout 30→60，
+  截断时 `_ANN_LAST` 留痕 + stderr 告警（不沉默、不臆造）。
+- **实测**（重启后 :9560）：`/announcements?symbol=sh600031&start=2025-11-01&end=2026-12-31&limit=400`
+  → n=173、total=173、pages=6、truncated=False（旧：n=30）；`limit=45` → 45 条 truncated=True。
+- **回归**：新 `tools/test_announcements_paging.py` 7 组：pageSize 恒 30 / 翻页 union 与 limit 语义 /
+  重复页即停 / 端点 `_v2` 键与形状 / arena_actions 默认 400+截断留痕 / `_module_base` 不在 src / health build 声明。
+- **上线**：18:58:49 BJ 重启 stock-live-data（PID 4104516）→ 18:59:01 BJ 重启 stock-live-engine（PID 4104734）；
+  health 23 项仅原 3 已知 WARN；weights sha 4f7f1458d7b506bb（48 信号 n=48 sum=1）、
+  mother_curve sha 5453e511c63f5155（2 行）未动。

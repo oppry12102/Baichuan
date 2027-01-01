@@ -109,9 +109,26 @@ import zlib
 from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(HERE, "cache", "actions")
-TENCENT_QFQ_SNAP_DIR = os.path.join(HERE, "cache", "tencent_qfq")   # r13：因子快照层（见 anchor_base）
-CORRECTIONS_FILE = os.path.join(HERE, "corporate_action_corrections.json")  # r7 对账修正表（见 anchor_base）
+
+
+def _module_base():
+    """模块级默认数据根：STOCK_LIVE_HOME > HERE 的父目录（当 HERE=<BASE>/src）> HERE。
+
+    直接 import arena_actions（不经 common.get_ca）时也不能默认锚在 src/ ——
+    那正是 a1de mail#3226/#3340 的「写穿生产」病根。get_ca() 每次调用仍会按 C.BASE 重锚。
+    """
+    env = os.environ.get("STOCK_LIVE_HOME")
+    if env and os.path.isdir(env):
+        return os.path.abspath(env)
+    if os.path.basename(HERE) == "src":
+        return os.path.dirname(HERE)
+    return HERE
+
+
+_BASE0 = _module_base()
+CACHE_DIR = os.path.join(_BASE0, "cache", "actions")
+TENCENT_QFQ_SNAP_DIR = os.path.join(_BASE0, "cache", "tencent_qfq")   # r13：因子快照层（见 anchor_base）
+CORRECTIONS_FILE = os.path.join(_BASE0, "src", "corporate_action_corrections.json")  # r7 对账修正表
 _CORR_CACHE = {"mtime": None, "at": 0.0, "corr": {}}
 
 
