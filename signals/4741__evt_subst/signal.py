@@ -82,26 +82,84 @@ POLARITY = {"ei_grant": 1.3, "fc_neg_ann": 1.0, "inquiry": -1.0,
 
 _c = {}
 
+# ---------------------------------------------------------------------------
+# 增量公告补充源（2027-01-01 加）：共享公告库 /data/share/d624 已于 2026-12-30 停更
+# （最后写入 12-30 21:48；维护者「闻笛」不在活水信号池舰队内）。用平台 data_plane 的
+# cninfo 取数（与 d624 同源、逐条一致已核对）增量回补公告标题，写在本信号目录
+# local_state/ann_supp.json（{sym: [[date, title], ...]}）。点时纪律不变：仍严格
+# date < asof。事件补充只对标题规则精度/召回都 ≥0.93 的 5 类从标题派生；ei_grant
+# 标题规则不可靠（精度 0.04~0.68）不派生。
+_SUPP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_state", "ann_supp.json")
+_SUPP = None
+_EV_TITLE_RULES = (
+    ("invest", ("立案",)),
+    ("penalty", ("行政处罚", "处罚决定书", "处罚事先告知")),
+    ("warn", ("警示函",)),
+    ("inquiry", ("问询",)),
+    ("fc_neg_ann", ("预亏", "预减")),
+)
+
+
+def _supp():
+    global _SUPP
+    if _SUPP is None:
+        try:
+            _SUPP = json.load(open(_SUPP_PATH))
+        except Exception:
+            _SUPP = {}
+    return _SUPP
+
+
+def _supp_ann(sym):
+    return [((a[0] or "")[:10], a[1] or "") for a in (_supp().get(sym) or [])]
+
+
+def _supp_events(sym):
+    out = []
+    byd = {}
+    for d, t in _supp_ann(sym):
+        byd.setdefault(d, []).append(t)
+    for d, titles in byd.items():
+        for tp, kws in _EV_TITLE_RULES:
+            if any(any(k in x for k in kws) for x in titles):
+                out.append([d, tp, -1 if tp in ("invest", "penalty", "warn", "inquiry") else 1])
+    return out
+
+
 def _ann(sym):
     k = ("a", sym)
     if k not in _c:
+        rows = []
         try:
             rows = json.load(open(os.path.join(ANN_DIR, sym + ".json")))
-            _c[k] = [((a.get("date") or "")[:10],
-                              any(kw in (a.get("title") or "") for kw in SUBST))
-                     for a in rows]
         except Exception:
-            _c[k] = []
+            rows = []
+        merged = [((a.get("date") or "")[:10],
+                   any(kw in (a.get("title") or "") for kw in SUBST))
+                  for a in rows]
+        have = set((merged[i][0], (rows[i].get("title") or "")) for i in range(len(rows)))
+        for d, t in _supp_ann(sym):
+            if (d, t) not in have:
+                merged.append((d, any(kw in t for kw in SUBST)))
+                have.add((d, t))
+        _c[k] = merged
     return _c[k]
 
 def _events(sym):
     k = ("e", sym)
     if k not in _c:
+        rows = []
         try:
-            rows = json.load(open(os.path.join(EV_DIR, sym + ".json")))
-            _c[k] = rows.get("ev") or []
+            rows = json.load(open(os.path.join(EV_DIR, sym + ".json"))).get("ev") or []
         except Exception:
-            _c[k] = []
+            rows = []
+        out = list(rows)
+        have = {(str(e[0])[:10], e[1]) for e in rows}
+        for e in _supp_events(sym):
+            if (e[0], e[1]) not in have:
+                out.append(e)
+                have.add((e[0], e[1]))
+        _c[k] = out
     return _c[k]
 
 def _raw(s, idx, pos, g):
