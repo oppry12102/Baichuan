@@ -168,7 +168,9 @@ def get_ca():
             sys.path.insert(0, srcd)
         import arena_actions as ca  # noqa: E402
         _CA_MOD = ca
-    _CA_MOD.CACHE_DIR = os.path.join(BASE, "cache", "actions")
+    # a1de mail#3340：三处路径常量一起按当前 BASE 重锚（actions 散表 / 腾讯前复权快照层 /
+    # 对账修正表）——任一处留在 HERE(=src/) 都会让「切 BASE 的隔离调用」写穿或读穿生产。
+    _CA_MOD.anchor_base(BASE)
     os.makedirs(_CA_MOD.CACHE_DIR, exist_ok=True)
     return _CA_MOD
 

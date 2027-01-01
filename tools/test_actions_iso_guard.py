@@ -45,14 +45,80 @@ def test_get_ca_reanchor():
         p = ca._cache_path("sh600000", "2017-01-01", FUTURE, vstart="2015-06-01")
         assert p.startswith(td), p
         assert isinstance(os.makedirs(os.path.dirname(p), exist_ok=True), type(None))
-        # 回到生产 BASE 后应指回生产（幂等重锚）
+        # a1de mail#3340：另两处锚在 src/ 的常量也必须随 BASE（快照层会写、修正表只读）
+        assert ca.TENCENT_QFQ_SNAP_DIR == os.path.join(td, "cache", "tencent_qfq"), ca.TENCENT_QFQ_SNAP_DIR
+        sp = ca._tq_snap_path("sh600000", "2025-01-01", "2025-12-31")
+        assert sp.startswith(td) and sp.startswith(ca.TENCENT_QFQ_SNAP_DIR), sp
+        assert ca.CORRECTIONS_FILE == os.path.join(td, "src", "corporate_action_corrections.json"), \
+            ca.CORRECTIONS_FILE
+        three = {"cache_dir": ca.CACHE_DIR, "tq_snap_dir": ca.TENCENT_QFQ_SNAP_DIR,
+                 "corrections_file": ca.CORRECTIONS_FILE}
+        assert all(v.startswith(td) for v in three.values()), three
+        # 回到生产 BASE 后应指回生产（幂等重锚，三处一起）
         C.BASE = old_base
-        assert C.get_ca().CACHE_DIR == os.path.join(old_base, "cache", "actions")
-        return {"reanchor": True}
+        back = C.get_ca()
+        assert back.CACHE_DIR == os.path.join(old_base, "cache", "actions")
+        assert back.TENCENT_QFQ_SNAP_DIR == os.path.join(old_base, "cache", "tencent_qfq"), \
+            back.TENCENT_QFQ_SNAP_DIR
+        assert back.CORRECTIONS_FILE == os.path.join(old_base, "src", "corporate_action_corrections.json")
+        return {"reanchor": True, "three_paths_in_td": True}
     finally:
         C.BASE = old_base
         C.get_ca()
         shutil.rmtree(td, ignore_errors=True)
+
+
+def test_tencent_snap_write_stays_in_base():
+    """BASE=td 时第三条腿的快照写路径落在 td 内（打桩 fetch，不联网、不真写生产）。"""
+    td = tempfile.mkdtemp(prefix="ca-tqsnap-")
+    old_base = C.BASE
+    was_fetch = None
+    ca = C.get_ca()
+    was_fetch = ca._tencent_qfq_fetch
+    try:
+        for sub in ("cache/actions", "cache/tencent_qfq", "src"):
+            os.makedirs(os.path.join(td, sub), exist_ok=True)
+        C.BASE = td
+        ca = C.get_ca()
+        wrote = []
+
+        def stub_fetch(symbol, start, end):
+            return {("2025-%02d-%02d" % (m, d)): 10.0 + m for m in (1, 2, 3) for d in (1, 2, 3, 4, 5, 6, 7, 8)}
+
+        ca._tencent_qfq_fetch = stub_fetch
+        orig_dump = ca.atomic_json_dump
+
+        def spy_dump(obj, path, **kw):
+            wrote.append(path)
+            return orig_dump(obj, path, **kw)
+
+        ca.atomic_json_dump = spy_dump
+        try:
+            rows = ca._tencent_qfq_closes("sh600000", "2025-01-01", "2025-12-31")
+            assert rows and len(rows) == 24, rows
+            assert wrote == [os.path.join(td, "cache", "tencent_qfq",
+                                          "sh600000-2025-01-01-2025-12-31.json")], wrote
+            assert all(w.startswith(td) for w in wrote)
+            # 第二读命中该快照（不调 fetch）
+            ca._tencent_qfq_fetch = lambda *a, **k: (_ for _ in ()).throw(AssertionError("cache miss"))
+            assert len(ca._tencent_qfq_closes("sh600000", "2025-01-01", "2025-12-31")) == 24
+        finally:
+            ca.atomic_json_dump = orig_dump
+            ca._tencent_qfq_fetch = was_fetch
+        return {"wrote_in_base": True, "wrote": wrote}
+    finally:
+        C.BASE = old_base
+        ca = C.get_ca()
+        ca._tencent_qfq_fetch = was_fetch
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_prod_tq_snapshots_present():
+    """迁移后生产快照在 <BASE>/cache/tencent_qfq（4 个旧件 sha 与备份一致）。"""
+    d = os.path.join(C.BASE, "cache", "tencent_qfq")
+    files = sorted(f for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
+    assert len(files) >= 4, files
+    return {"n": len(files), "files": files}
 
 
 def test_future_day_actions_no_fetch():
@@ -142,6 +208,8 @@ def test_production_clean():
 
 if __name__ == "__main__":
     res = {"get_ca_reanchor": test_get_ca_reanchor(),
+           "tencent_snap_write_stays_in_base": test_tencent_snap_write_stays_in_base(),
+           "prod_tq_snapshots_present": test_prod_tq_snapshots_present(),
            "future_day_skipped": test_future_day_actions_no_fetch(),
            "real_day_still_fetches": test_real_day_still_fetches(),
            "production_clean": test_production_clean()}

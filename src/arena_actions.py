@@ -100,6 +100,7 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -109,6 +110,35 @@ from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(HERE, "cache", "actions")
+TENCENT_QFQ_SNAP_DIR = os.path.join(HERE, "cache", "tencent_qfq")   # r13：因子快照层（见 anchor_base）
+CORRECTIONS_FILE = os.path.join(HERE, "corporate_action_corrections.json")  # r7 对账修正表（见 anchor_base）
+_CORR_CACHE = {"mtime": None, "at": 0.0, "corr": {}}
+
+
+def anchor_base(base):
+    """把「应该跟着数据根 BASE 走」的路径常量重锚到 base（`common.get_ca()` 每次调用都会调）。
+
+    a1de mail#3226 / #3340：这三处过去锚在模块自身目录 HERE（= <BASE>/src），
+    隔离探针/单测把 C.BASE 切到 tempdir 后仍指生产 → 会写穿生产：
+      CACHE_DIR            <BASE>/cache/actions                  （散表，会写；e549382 已按 BASE 重锚）
+      TENCENT_QFQ_SNAP_DIR <BASE>/cache/tencent_qfq               （r13 因子快照，会写；本口治）
+      CORRECTIONS_FILE     <BASE>/src/corporate_action_corrections.json（只读，当前不存在；本口治）
+    生产值不变：BASE=<stock-live> 时三处分别是
+      <BASE>/cache/actions、<BASE>/cache/tencent_qfq、<BASE>/src/corporate_action_corrections.json。
+    快照目录从 src/cache/tencent_qfq 迁到 <BASE>/cache/tencent_qfq（4 个旧快照已迁移，读优先同键）。
+    返回 CACHE_DIR（调用方负责 makedirs）。
+    """
+    global CACHE_DIR, TENCENT_QFQ_SNAP_DIR, CORRECTIONS_FILE
+    b = os.path.abspath(base)
+    cdir = os.path.join(b, "cache", "actions")
+    tdir = os.path.join(b, "cache", "tencent_qfq")
+    cfile = os.path.join(b, "src", "corporate_action_corrections.json")
+    if CORRECTIONS_FILE != cfile:
+        _CORR_CACHE.update(mtime=None, at=0.0, corr={})
+    CACHE_DIR, TENCENT_QFQ_SNAP_DIR, CORRECTIONS_FILE = cdir, tdir, cfile
+    return cdir
+
+
 ACTIONS_VERSION = "v1.2.2-20261214-r14"  # 事件表口径版本：口径一改就升，旧缓存自动失效
 # r14（2026-12-14，筑台 c183，安澜 716e 缺陷件 note-anlan-20261214-live-run-overwrites-shared-actions-cache.md）：
 #   **缓存键只含 (start,end)，不含校验行情起点** —— 而校验行情起点会改变表内容
@@ -687,7 +717,6 @@ def _shift_date(ts, days):
     return (date.fromisoformat(str(ts)[:10]) + timedelta(days=days)).isoformat()
 
 
-TENCENT_QFQ_SNAP_DIR = os.path.join(HERE, "cache", "tencent_qfq")   # r13：因子快照层
 TENCENT_QFQ_SNAP_MAX_AGE = 30 * 86400            # 快照信期 30 天（前复权因子会随每次除权重算，
                                                    # 历史段的相对关系稳定；超期重取、取到才覆盖）
 _TQ_SNAP_MIN_ROWS = 20                           # 行数过少的快照不落（防把「限流残页」冻成事实）
@@ -771,18 +800,38 @@ def _tencent_qfq_fetch(symbol, start, end):
     raise ThirdLegError(last_err or "tencent:no-host")
 
 
-def _announcements(symbol, start, end, limit=50):
-    """赛场数据面的公告 [(日期, 标题)]（巨潮；同一份缓存给所有仓主）。取不到抛 ThirdLegError。"""
+ANN_LOOKBACK_LIMIT = 400   # 400 天窗口最多取多少条公告（4741 mail#3392：cninfo 单页硬上限 30 条，
+                           # 窗口内公告数中位 132 / max 343 → 旧 limit=50 静默截断；data_plane 现按页翻）
+
+
+def _announcements(symbol, start, end, limit=ANN_LOOKBACK_LIMIT):
+    """赛场数据面的公告 [(日期, 标题)]（巨潮；同一份缓存给所有仓主）。取不到抛 ThirdLegError。
+
+    4741 mail#3392：cninfo 单请求硬上限 30 条且 pageSize>30 时忽略 pageNum → data_plane 已改
+    逐页翻（limit = 最多取多少条，返回体带 total/truncated）。这里默认把 limit 提到 400，
+    使 400 天回看窗口基本取全（中位 132、max 343）；仍被截断则记到模块变量 `_ANN_LAST`
+    （调用方可读，不沉默）。
+    """
+    global _ANN_LAST
     url = (f"{ARENA_DATA_URL}/announcements?symbol={str(symbol).lower()}"
            f"&start={start}&end={end}&limit={limit}")
     try:
-        j = _http_json(url, timeout=30)
+        j = _http_json(url, timeout=60)
     except Exception as e:  # noqa: BLE001
         raise ThirdLegError(f"announcements:{type(e).__name__}")
     if not isinstance(j, dict) or not j.get("ok"):
         raise ThirdLegError("announcements:" + str(j.get("error") if isinstance(j, dict) else j)[:60])
-    return [(str(a.get("time") or "")[:10], str(a.get("title") or ""))
-            for a in (j.get("data") or []) if isinstance(a, dict)]
+    _ANN_LAST = {"symbol": str(symbol), "window": [start, end], "rows": len(j.get("data") or []),
+                 "total": j.get("total"), "truncated": bool(j.get("truncated"))}
+    out = [(str(a.get("time") or "")[:10], str(a.get("title") or ""))
+           for a in (j.get("data") or []) if isinstance(a, dict)]
+    if _ANN_LAST["truncated"]:
+        # 取不全 → 标题证据可能缺（第三条腿的除权/复牌/重整判定会落「没证据」分支）。留痕不臆造。
+        sys.stderr.write(f"[arena_actions] announcements truncated: {_ANN_LAST}\n")
+    return out
+
+
+_ANN_LAST = {}
 
 
 def _seg_slope(q, bars, i, end_i, min_pts=4):
@@ -1222,8 +1271,7 @@ def fetch_candidates(symbol):
 
 
 # --------------------------------------------------------------------------- 对账修正（r7）
-CORRECTIONS_FILE = os.path.join(HERE, "corporate_action_corrections.json")
-_CORR_CACHE = {"mtime": None, "at": 0.0, "corr": {}}
+# CORRECTIONS_FILE / _CORR_CACHE 定义在文件顶部 anchor_base 旁（随 BASE 重锚）。
 
 
 def load_corrections():

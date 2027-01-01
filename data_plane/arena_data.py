@@ -292,7 +292,39 @@ def fetch_universe(date, top=1000):
     return {"date": date, "count": len(rows), "rows": rows[:int(top)]}
 
 
-def fetch_announcements(code, mkt, start, end, limit=30):
+ANN_PAGE_SIZE = 30   # cninfo 硬上限（4741 mail#3392 实测）：pageSize>30 时服务端**忽略 pageNum**
+                     # （30/50/100 的 page1/2/3 回同一批 30 条）→ 只能 pageSize=30 逐页翻
+ANN_MAX_PAGES = 200  # 翻页保险丝（6000 条/窗口）
+
+
+def _ann_norm(a):
+    return {"secCode": a.get("secCode"), "secName": a.get("secName"),
+            "title": a.get("announcementTitle"),
+            "time": time.strftime("%Y-%m-%d", time.gmtime(
+                (a.get("announcementTime") or 0) / 1000.0 + 8 * 3600)),
+            "pdf": "http://static.cninfo.com.cn/" + (a.get("adjunctUrl") or ""),
+            "id": a.get("announcementId")}
+
+
+def _ann_query(stock, column, start, end, page_num, page_size=ANN_PAGE_SIZE):
+    # pageSize 一律钳到 30：cninfo 在 >30 时忽略 pageNum（4741 mail#3392 实测）
+    page_size = min(int(page_size), ANN_PAGE_SIZE)
+    body = urllib.parse.urlencode({
+        "pageNum": int(page_num), "pageSize": int(page_size), "column": column,
+        "tabName": "fulltext", "stock": stock, "seDate": f"{start}~{end}",
+        "isHLtitle": "true",
+    }).encode()
+    return _get("http://www.cninfo.com.cn/new/hisAnnouncement/query", data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded",
+                         "Referer": "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice"})
+
+
+def fetch_announcements_full(code, mkt, start, end, limit=30):
+    """按 pageNum 逐页翻（pageSize 固定 30）。limit = **最多取多少条**（旧语义是 pageSize）。
+
+    返回 {"rows": [...], "total": 服务端 totalAnnouncement, "pages": 翻了页数,
+          "has_more": 服务端 hasMore, "truncated": 是否因 limit 截断未取到窗口全部}。
+    """
     org = ""
     for r in _stock_list():
         if str(r.get("code")) == code:
@@ -300,21 +332,43 @@ def fetch_announcements(code, mkt, start, end, limit=30):
             break
     column = "sse" if mkt == "SH" else "szse"
     stock = f"{code},{org}" if org else code
-    body = urllib.parse.urlencode({
-        "pageNum": 1, "pageSize": min(int(limit), 50), "column": column,
-        "tabName": "fulltext", "stock": stock, "seDate": f"{start}~{end}",
-        "isHLtitle": "true",
-    }).encode()
-    j = _get("http://www.cninfo.com.cn/new/hisAnnouncement/query", data=body,
-             headers={"Content-Type": "application/x-www-form-urlencoded",
-                      "Referer": "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice"})
-    anns = j.get("announcements") or []
-    return [{"secCode": a.get("secCode"), "secName": a.get("secName"),
-             "title": a.get("announcementTitle"),
-             "time": time.strftime("%Y-%m-%d", time.gmtime(
-                 (a.get("announcementTime") or 0) / 1000.0 + 8 * 3600)),
-             "pdf": "http://static.cninfo.com.cn/" + (a.get("adjunctUrl") or ""),
-             "id": a.get("announcementId")} for a in anns]
+    lim = max(1, int(limit))
+    rows, seen = [], set()
+    total, has_more, page = None, None, 1
+    while len(rows) < lim and page <= ANN_MAX_PAGES:
+        j = _ann_query(stock, column, start, end, page)
+        if total is None:
+            total = j.get("totalAnnouncement")
+            if total is None:
+                total = j.get("totalRecordNum")
+        has_more = bool(j.get("hasMore"))
+        anns = j.get("announcements") or []
+        if not anns:
+            break
+        new = 0
+        for a in anns:
+            aid = a.get("announcementId")
+            if aid in seen:
+                continue
+            seen.add(aid)
+            rows.append(_ann_norm(a))
+            new += 1
+        if not new or not has_more:      # 翻不动了 / 到窗口末尾
+            break
+        page += 1
+    truncated = bool(has_more) and len(rows) >= lim
+    return {"rows": rows[:lim], "total": total, "pages": page,
+            "has_more": has_more, "truncated": truncated}
+
+
+def fetch_announcements(code, mkt, start, end, limit=30):
+    """公告列表（兼容旧调用方：返回列表）。limit = 最多取多少条（内部逐页翻）。"""
+    return fetch_announcements_full(code, mkt, start, end, limit)["rows"]
+
+
+def fetch_announcements_payload(code, mkt, start, end, limit=30):
+    r = fetch_announcements_full(code, mkt, start, end, limit)
+    return dict(r, page_size=ANN_PAGE_SIZE)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -383,8 +437,14 @@ class Handler(BaseHTTPRequestHandler):
                 start = q.get("start") or time.strftime("%Y-%m-%d", time.gmtime(time.time() - 30 * 86400))
                 end = q.get("end") or time.strftime("%Y-%m-%d")
                 lim = int(q.get("limit", 30))
-                d = _cached("announcements", code, f"{start}_{end}_l{lim}",
-                            fetch=lambda: fetch_announcements(code, mkt, start, end, lim))
+                # 缓存键加 _v2：旧键（pageSize 语义、30 条截断）不再命中，避免把旧截断结果当新读数
+                d = _cached("announcements", code, f"{start}_{end}_l{lim}_v2",
+                            fetch=lambda: fetch_announcements_payload(code, mkt, start, end, lim))
+                if isinstance(d, dict) and isinstance(d.get("data"), dict):
+                    d = dict(d)
+                    meta = d.pop("data")
+                    d["data"] = meta.pop("rows", [])
+                    d.update(meta)
                 return self._json(d)
             if path == "/industry":
                 d = _cached("industry", code, fetch=lambda: fetch_industry(code, mkt))
