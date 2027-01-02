@@ -25,6 +25,8 @@ journal 记 mkt/47.05，cache 现值却是 d093/47.04（12:58 的整表重抓把
   P allow_net=False 且什么都没变 → 不抓网、不写 flog、不留锁文件（7658f9b）。
   Q **同值容差绝对底 1e-3**（a1de mail#5577 D5）：指数 3,985 点两源舍入差（mkt 4 位 + d093 3 位，上界 1e-3）
     原判「非同值」进 journal，现判同值（不写 journal、只计数）；0.01 的真实分歧仍是非同值。
+  U **容差是绝对值不是相对值**（e62e mail#5664 误读「相对差 2.13e-4 会被吞」）：47.05/47.04 绝对差 0.01
+    → 仍进 journal；相对公式 max(1e-3*|a|,0.005) 会吞 47.05/47.04、1568.0/1568.01、1568.0/1569.5。
   R **_HISTORY_FLOOR_CACHE 键含 C.BASE**（D6）：同进程换 BASE 后不得命中旧键。
   S **floor 与 need_start 的三种关系**（F2）：need_start 晚于指数末日 → 回退 need_start；早于指数首日 →
     指数首日（日历本身没有 2015–2016，不是缺口；抬到指数首日才不会每票整表回 2015）；生产口径 2017-01-03 不变。
@@ -555,6 +557,13 @@ def test_q_same_value_tolerance_abs_floor():
     assert tol(3985.80, 3985.8004)
     assert tol(4310.2765, 4310.277), "生产实测样本（差 5e-4）应为同值"
     assert not tol(10.0, 10.01) and not tol(3985.80, 3985.79)             # 真实分歧仍非同值
+    # U（e62e mail#5664）：容差是**绝对**底 1e-3，不是相对 1e-3×|a|。个股 1 分跳（绝对差 0.01）
+    # 在任何价位都非「同值」——47.05/47.04 相对差 2.1e-4 但绝对差 0.01 > 1e-3 → 仍进 journal；
+    # 若改成相对公式 max(1e-3*|a|,0.005)，47.05/47.04 与 1568.0/1568.01 都会被吞（本回归钉死不改）。
+    assert not tol(47.05, 47.04), "sh600309 2018-08-06 1 分跳：绝对差 0.01 非「同值」"
+    assert not tol(64.87, 64.88) and not tol(11.27, 11.26) and not tol(1568.0, 1568.01)
+    assert not tol(1568.0, 1569.5), "高价股 1.5 元差绝非「同值」"
+    assert tol(47.05, 47.0495), "绝对差 5e-4 ≤ 1e-3 仍判同值（与指数舍入同档）"
     assert tol(10.0, 10.0 + 5e-5) and tol(0.0, 0.0)                        # 低价股小噪声仍同值
     # 末端到末端：_merge_cache_bar 同源同值 → refresh（不写 journal）；换源同值 → same_value_source_change
     with tempfile.TemporaryDirectory(prefix="bars-lock-q-") as td:
