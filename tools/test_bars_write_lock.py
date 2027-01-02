@@ -47,6 +47,12 @@ journal 07:54:07 记 d093→mkt 47.05，cache 现值却是 d093/47.04，之后 j
        （生产 01-01 23:36 sh600011 / 23:36 sh600276 / 23:44 sh601166 三批 = 「历史日 source_change + end 日 source_upgrade 同秒」混合签名）
     Y2 同源 mkt→mkt 上游回改值（d093 当批空）→ value_change 带 batch_errors；
     Z1/Z2 对照：正常批（errors 空）下同两条路径**不带** batch_errors。
+  W3 **batch_errors 白名单的另一侧：fill 行永不带**（a1de mail#6074 C）：M4d「`if batch_errors:`」不筛 kind 在 W/W2/X/X2 下
+    存活（fill 行会带上 d093 超时）。本用例在 _update_one_symbol 两条路径（本地空 → fill；本地有 → 缺口 fill）钉住
+    fill 不带、同批 source_change 带；变异 M4d 必 rc=1。
+  W4 **assess_ready_source 路径的 batch_errors**（a1de mail#6074 B 次生）：旧 _classify_overwrite 不读 summary.errors，
+    01-04 首触 assess('mkt') 若 mkt 当批超时，source_change 行事后不可见。现与 _update_one_symbol 同白名单：
+    超时批 source_change / value_change / source_upgrade 带、fill 与 same_value 不带；正常批零字节。
 隔离 tempdir，零生产读写、无网络。
 """
 import contextlib
@@ -849,6 +855,86 @@ def test_w2_batch_errors_kinds_source_upgrade_and_value_change():
     return {"y1": r_y1, "y2": r_y2, "z1": r_z1, "z2": r_z2}
 
 
+def test_w3_fill_rows_never_carry_batch_errors():
+    """a1de mail#6074 C：M4d「`if batch_errors:`」（不筛 kind）在 W/W2/X/X2 下存活——fill 行会带 batch_errors。
+    01-04 settle 首日 ~201 条 fill 正是最容易暴露的地方；本用例把白名单的另一侧钉住：
+      F1 本地空、d093 当批超时 → mkt 行 fill（不带）；
+      F2 本地有 H1（mkt 同值）、end 日缺、d093 当批超时 → end 日 fill（不带）；同批 H1 mkt→mkt 改值 value_change（带）。
+    变异 M4d（去 kind 筛选）→ 必 rc=1。"""
+    H1, END = "2099-01-05", "2099-01-20"
+    ERR = {"d093": "TimeoutError: timed out"}
+
+    def _run(local, raw_mkt):
+        with tempfile.TemporaryDirectory(prefix="bars-lock-w3-") as td:
+            _fresh(td)
+            C.BASE = td
+            M.save_local_bars(SYM, local)
+            old = M.fetch_remote_pair
+            try:
+                def fetch(sym, start, end_, cfg=None, timeout=20, include_d093=True):
+                    merged = M._merge_source_maps(raw_mkt, {}, "mkt", "d093", end_)
+                    return merged, {"selected": "mkt", "errors": ERR}, {"mkt": raw_mkt, "d093": {}}
+                M.fetch_remote_pair = fetch
+                flog = {}
+                M._update_one_symbol(SYM, "2099-01-01", END, CFG, force=True, fetch_log=flog, allow_sina_fill=False)
+            finally:
+                M.fetch_remote_pair = old
+            return flog[SYM], _journal(td)
+
+    fl, j = _run({}, {END: daily(END, 11.0, src="mkt")})
+    ev = [(e.get("kind"), "batch_errors" in e) for e in fl["cache_changes"]]
+    assert ev == [("fill", False)], ev
+    assert [(e.get("kind"), "batch_errors" in e) for e in j] == [("fill", False)], j
+    fl, j = _run({H1: daily(H1, 10.0, src="mkt")},
+                 {H1: daily(H1, 10.3, src="mkt"), END: daily(END, 11.0, src="mkt")})
+    by_day = {e.get("day"): (e.get("kind"), "batch_errors" in e) for e in fl["cache_changes"]}
+    assert by_day == {H1: ("value_change", True), END: ("fill", False)}, by_day
+    jby = {e.get("day"): (e.get("kind"), "batch_errors" in e) for e in j}
+    assert jby == by_day, (jby, by_day)
+    return {"f1": ev, "f2": by_day}
+
+
+def test_w4_assess_path_carries_batch_errors():
+    """a1de mail#6074 B 次生：assess_ready_source 的 journal 行也要带当批 batch_errors（同一白名单）。
+      A 超时批（errors.d093）：sh600002 本地 d093/10 → 远端 mkt/12 → source_change 带；sh600001 d093/10 → mkt/10 同值
+        → same_value 不进 journal 也不带；sh000300 本地空 → fill 不带；sh600003 mkt/10 → mkt/10.2 → value_change 带。
+      B 正常批（errors 空）：同三条路径不带。写什么值一个字不变（test_k 已钉，这里顺带核）。"""
+    def _run(errors):
+        with tempfile.TemporaryDirectory(prefix="bars-lock-w4-") as td:
+            _fresh(td)
+            C.BASE = td
+            os.makedirs(os.path.join(td, "cache", "minute", D), exist_ok=True)
+            syms = ["sh600001", "sh600002", "sh600003"]
+            M.all_universe_symbols = lambda asof, cfg=None: syms
+            M.sina_daily_from_minutes = lambda sym, day: None
+            M.save_local_bars("sh600001", {D: daily(D, 10.0, src="d093")})
+            M.save_local_bars("sh600002", {D: daily(D, 10.0, src="d093")})
+            M.save_local_bars("sh600003", {D: daily(D, 10.0, src="mkt")})
+            M.save_local_bars("sh000300", {})
+            closes = {"sh600001": 10.0, "sh600002": 12.0, "sh600003": 10.2, "sh000300": 11.0}
+
+            def fetch(sym, start, end, cfg=None, timeout=0, include_d093=True):
+                b = daily(D, closes[sym], src="mkt")
+                return ({D: b}, {"selected": "mkt", "errors": dict(errors)}, {"mkt": {D: b}, "d093": {}})
+            old = M.fetch_remote_pair
+            M.fetch_remote_pair = fetch
+            try:
+                ok, info = M.assess_ready_source("mkt", D, CFG)
+            finally:
+                M.fetch_remote_pair = old
+            j = _journal(td)
+            return ({e["symbol"]: (e["kind"], "batch_errors" in e) for e in j},
+                    {s: ((M.load_local_bars(s, use_mem=False).get(D) or {}).get("close")) for s in ["sh600001", "sh600002", "sh600003", "sh000300"]},
+                    ok)
+    ja, va, oka = _run({"d093": "TimeoutError: x"})
+    assert ja == {"sh600002": ("source_change", True), "sh600003": ("value_change", True), "sh000300": ("fill", False)}, ja
+    jb, vb, okb = _run({})
+    assert jb == {"sh600002": ("source_change", False), "sh600003": ("value_change", False), "sh000300": ("fill", False)}, jb
+    assert va == vb == {"sh600001": 10.0, "sh600002": 12.0, "sh600003": 10.2, "sh000300": 11.0}, (va, vb)
+    assert oka == okb == False
+    return {"timeout_batch": ja, "clean_batch": jb, "values": va}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -873,6 +959,8 @@ if __name__ == "__main__":
                      ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached),
                      ("v_narrow_then_normal_visible", test_v_narrow_window_then_normal_window_is_visible),
                      ("w_d093_empty_multi_day_flip", test_w_d093_empty_batch_multi_day_flip_then_restore),
-                     ("w2_batch_errors_kinds", test_w2_batch_errors_kinds_source_upgrade_and_value_change)):
+                     ("w2_batch_errors_kinds", test_w2_batch_errors_kinds_source_upgrade_and_value_change),
+                     ("w3_fill_no_batch_errors", test_w3_fill_rows_never_carry_batch_errors),
+                     ("w4_assess_batch_errors", test_w4_assess_path_carries_batch_errors)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))

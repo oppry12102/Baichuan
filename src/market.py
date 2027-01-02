@@ -587,7 +587,10 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
             # （取数期间别的进程可能写过这个文件；用取数前的快照合并会丢它的更新）。
             with _bars_file_lock(sym):
                 cur = dict(load_local_bars(sym))
-                evs = _classify_overwrite(cur, fetched[sym], C.now_bj().isoformat())
+                # 该标的当批的取数错误随行进 journal（同一白名单；正常批零字节）。fetch 抛异常时
+                # fetch_remote_pair 自己把错误收进 summary.errors，这里 _LAST_FETCH 一定有。
+                _errs = ((_LAST_FETCH.get(sym) or {}).get("summary") or {}).get("errors") or {}
+                evs = _classify_overwrite(cur, fetched[sym], C.now_bj().isoformat(), errors=_errs)
                 cur.update(fetched[sym])
                 merged[sym] = cur
                 if cur != load_local_bars(sym):
@@ -718,7 +721,7 @@ def _same_bar_value(a, b):
     return abs(a - b) <= max(1e-3, 1e-7 * max(abs(a), abs(b)))
 
 
-def _classify_overwrite(old_bars, new_bars, at):
+def _classify_overwrite(old_bars, new_bars, at, errors=None):
     """只记账、不改数据：assess_ready_source 整文件覆盖写时，逐日分类成来源事件。
 
     assess 以前直接 merged.update(bars) + save → **落盘了但没记账**。这里按与 _merge_cache_bar
@@ -727,7 +730,14 @@ def _classify_overwrite(old_bars, new_bars, at):
       · 换源且值实质相同 → same_value_source_change（不写 journal，只计数）；
       · sina → 官方源 → source_upgrade；其它换源 → source_change；
       · 同源但 close/volume 变了 → value_change；同源同值 → 不记。
+
+    errors（a1de mail#6074 B 次生）：当批取数错误（fetch_remote_pair summary.errors 的非空项）。
+    与 _update_one_symbol 同一判据、同一 kind 白名单——只附到 source_change / source_upgrade /
+    value_change 行（journal 可见「那批某源空过/超时」），fill 与 same_value 不带，正常批零字节。
+    旧代码 assess 不读 errors：01-04 首触就是 assess('mkt')，若 mkt 当批超时，source_change 行
+    事后无从得知，只能去翻只留最后一批的 flog。
     """
+    batch_errors = {k: v for k, v in (errors or {}).items() if v}
     evs = []
     for day in sorted(new_bars):
         new = new_bars[day]
@@ -758,6 +768,10 @@ def _classify_overwrite(old_bars, new_bars, at):
             evs.append(dict(base, kind="value_change", same_value=False,
                             previous_close=old.get("close"), close=new.get("close"),
                             previous_volume=old.get("volume"), volume=new.get("volume")))
+    if batch_errors:
+        for e in evs:
+            if e.get("kind") in ("source_change", "source_upgrade", "value_change"):
+                e["batch_errors"] = dict(batch_errors)
     return evs
 
 

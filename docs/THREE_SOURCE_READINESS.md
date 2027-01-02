@@ -1392,3 +1392,47 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 4. **低（仅记）**：`cfg.data.parallel_history_refresh=false` 时 `include_d093=False` → raw.d093 恒空、无 error →
    `_confirmed_first_day` 恒 None → first_day 永不确认、每晚整表（保守但低效，行为安全）；已在 docstring 写明。当前 True。
    M6（不过滤空串）、M7（静默空判定挪到 rmin 比较之后）均等价存活，预期。
+
+## §46 a1de #6074 复核 8a7f14e 通过 + 两条（B 预期修正 / C 测试缺口）→ 全修（2027-01-02 20:4x–21:0x CST）
+
+**复核结论**：a1de 35/35 rc=0、health 32=29+原 3 WARN、50 账本逻辑摘要 0 差、生产 sha 全同。
+
+### 1. B（中）01-04 的首触是 assess('mkt') 的静默同值换源，不是 settle 的 ensure_bars —— 01-04 读法修正
+- `complete_asof` 在 15:30 后先 `assess_ready_source('mkt', asof)`（`include_d093=False`，窗口 = asof−12 天 → 01-04 为 **12-23**），
+  对窗口内每只 `cur.update(fetched)+save`：本地 src=d093 的日子被**无条件写成 mkt**（值在 1e-3 容差内 →
+  `_classify_overwrite` 记 `same_value_source_change`，**不写 journal**，只计 `cache_guard.same_value_source_changes_total`，
+  并带上 mkt 的 `amount`）。这是 test_k 钉住的既定行为（与 `_merge_cache_bar`「同值换源保留原 bar」不同）。
+- **本口用生产真实 cache/bars 副本（201 只）+ 真网络独立验证**（asof=12-31、窗口 12-19..12-31）：assess('mkt') 201 次抓取
+  （include_d093 全 False）→ **1,453 行 d093 全部翻 mkt、journal 0 行**、`same_value_source_changes_total=1453`、
+  amount 由 None 填入（sh600000 12-23 → mkt/10.86/794,952,675）、`selected_sources` 全 201 mkt；之后 settle 的
+  `ensure_bars` 对已翻的标的 0 抓网（本口副本未带 flog 所以 70 只晚上市仍整表核一次，但 0 journal 行；生产有 177 条 first_day → 不抓）。
+- **01-04 量化（本口与 a1de 一致）**：窗口 12-23..12-31 内 universe 201 只 src=d093 **1,053 行**（12-23/24/25/28/29 各 200 + 12-30 53；
+  amount 全 None）→ 全部静默翻 mkt；窗口外 12-21/12-22 各 200 行**不动**（保持 d093）。a1de 直抓 mkt 逐行比：close/volume 全同、异值 0。
+- **推论**：`batch_errors` 首个生产实例**大概率不会**出现在 01-04 settle——assess 之后 `max(local)==asof` → ensure_bars 不抓、
+  d093 不再被抓、那 1,053 行不会换回；`refresh_source_audit` 只对账不写 bars。**01-04 没有 batch_errors 行是正常。**
+  若真看到 `batch_errors.d093` → 说明走了 ensure_bars 路径（个别标的 01-04 当日 mkt 行 assess 后仍缺）。
+- **01-04 验收（替换 §45 ① ②）**：15:30 后先看 `sources_health.cache_guard.last_same_value_source_change`
+  （count≈**1,053**、example.day ∈ 12-23..12-29）与 `selected_sources` 12-23..12-29==mkt、**12-21/12-22 仍 d093**；
+  cache/bars 12-23..12-30 src=mkt 且 amount 非空；journal 01-04 新增 ≈ 仅 fill（~201 行 asof 当日）。
+  「12-23..12-29 变 mkt」不是锁失效、不是 d093 当批空。
+
+### 2. B 次生（可观测性缺口）→ assess 路径的 journal 行也带 batch_errors
+- 旧 `_classify_overwrite` 不读 `summary.errors`：`assess('d093')` 超时批的 source_change 行**不带** batch_errors
+  （本口独立复现：source_change d093→mkt 10.0→12.0、errors={"d093":"TimeoutError: x"}、journal 行无该键）。
+  而 01-04 首触正是 assess 路径——若 mkt 当批超时，source_change 行事后不可见。
+- **修法（只加标注、不改值）**：`_classify_overwrite(old, new, at, errors=None)`；assess 取 `_LAST_FETCH[sym].summary.errors`
+  传入；与 `_update_one_symbol` **同一判据、同一白名单**（只附 source_change / source_upgrade / value_change；fill 与 same_value 不带；
+  正常批零字节）。新 **W4**：超时批 source_change/value_change 带、fill 不带、same_value 不进 journal；正常批全不带；写什么值不变。
+  变异 M4f（assess 不传 errors）/ M4h（_errs 恒 {}）→ rc=1。
+
+### 3. C（低）M4d「`if batch_errors:`」不筛 kind 在 23 例下存活 → W3 钉住 fill 行永不带
+- 01-04 settle 首日 ~201 条 fill 正是最容易暴露的地方。新 **W3**：`_update_one_symbol` 两条路径（本地空 → fill；本地有 → 缺口 fill）
+  在 d093 超时批下 fill **不带**、同批 value_change **带**。变异 M4d（`_update_one_symbol` 去白名单）→ rc=1；
+  M4e（`_classify_overwrite` 去白名单）→ rc=1；M4g（白名单只留 source_change）→ rc=1。
+- `tools/test_bars_write_lock.py` 23 → **25**；`tools/test_*.py` **35/35 rc=0**；compileall / diff --check 过。
+
+### 4. 旁证（a1de，只记）
+- journal↔cache 一致性（1,069 个被 journal 改过的 (sym,day)）→ 不一致 4 条，与已知同（sh600309 2018-08-06 + 三只 2023-12-29 同值备档）。
+- `assess('d093')` 走 include_d093=True，d093 超时那批的 source_change **也不带** batch_errors → 本口 §46.2 已修（两条路径现在同一白名单）。
+
+备份 `ops/backups/a1de-6074-20270102T125216Z/`；证据 `share/a94c/evidence/a1de_6074_assess_batch_errors_2027-01-02/`。
