@@ -799,8 +799,8 @@ def check():
                             f" non1={sum(1 for v in vals if abs(v - 1) > 1e-6)}/{len(vals)}")
                 else:
                     dist = "cum n/a（cache/bars 缺）"
-                tip = ("；首根除权日：该根 close/prev_close-1 为未除权旧口径、其 cum 因子被窗口丢弃，"
-                       "下一 asof 窗口滑过它时该股复权价整体乘一个常数") if ex_first else ""
+                tip = ("；首根除权日：该根 close/prev_close-1 为未除权旧口径、其 cum 因子被窗口丢弃（在窗口内永久消失，不是延后一根）"
+                       "；跳变发生在除权日的前一根掉出窗口那天（=除权日成为首根），之后滑出窗口不再跳") if ex_first else ""
                 add("ctx_cum_anchor", OK,
                     f"anchor=window_first[{first_ts}] {dist} 首根除权日={len(ex_first)} {ex_first[:6]}"
                     f"（锚随 asof 滑动；读绝对价位的信号名单会随锚变，收益率不受影响；preview_backtest 为全历史锚）{tip}")

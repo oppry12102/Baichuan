@@ -5,7 +5,10 @@
 掉出除权日 → 整条复权价乘常数、收益率不变。**不打算改**；本测试钉三件事：
   A. 首根 cum 恒 1.0、首根当日除权事件被忽略（构造序列）；
   B. 窗口右移一根、左端掉出除权日 → 同一 raw 日复权 close 乘常数、日收益率逐位不变；
-  C. health_check 的 ctx_cum_anchor 项存在、恒 OK、文案含 anchor=window_first。
+  C. health_check 的 ctx_cum_anchor 项存在、恒 OK、文案含 anchor=window_first；
+  D. （5c41 mail#6401 订正）首根除权日的因子在窗口内**永久消失**：跳变只发生在「除权日的前一根
+     掉出窗口 = 除权日成为首根」那一刻；除权日本身滑出窗口时**不再**有第二次跳变。
+     跳变幅度 = 1/(prev_close/ex_ref)，恒 ≤ 0（cum 单调 ≥1 → 窗口滑动只会向下跳）。
 """
 import json, os, re, subprocess, sys, tempfile
 
@@ -78,8 +81,34 @@ def test_c_health_item():
     print("C ok:", line[0][:140])
 
 
+def test_d_factor_lost_forever_one_jump():
+    """事件序列：bars[k] 除权（cum 因子 F=前收/ex_ref）。窗口左端 L 从 0 滑到 k+1：
+    L∈[0..k-1]：末根 cum=F；L=k（除权日成首根）：因子被丢，末根 cum=1 → 跳 −(1−1/F)；
+    L=k+1..（除权日出窗）：cum 仍 1 → 不再跳。"""
+    ca = C.get_ca()
+    closes = [10.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+    bars = _bars(closes)
+    k = 3
+    acts = {bars[k]["ts"]: {"share_mult": 1.0, "cash_div": 1.0}}       # ex_ref=8 → F=9/8
+    last = {}
+    for L in range(0, len(bars)):
+        w = ca.adjusted_view(bars[L:], acts) if L <= k else None
+        if w is None:
+            break
+        last[L] = w[-1]["close"]
+    F = 9.0 / 8.0
+    for L in range(0, k):                                   # 除权日在窗口内且非首根 → 乘 F
+        assert abs(last[L] - 9.0 * F) < 1e-9, (L, last[L])
+    assert abs(last[k] - 9.0) < 1e-9, (k, last[k])          # 成为首根 → 因子丢，cum 回 1（跳 1/F−1）
+    assert abs(last[k] / last[k - 1] - 1.0 / F) < 1e-9
+    w_out = ca.adjusted_view(bars[k + 1:], acts)            # 除权日出窗
+    assert abs(w_out[-1]["close"] - last[k]) < 1e-12        # 不再跳
+    print("D ok: jump only when ex-day becomes first bar; no second jump when it leaves window")
+
+
 if __name__ == "__main__":
     test_a_first_bar_ex_event_ignored()
     test_b_window_slide_drops_ex_day()
     test_c_health_item()
+    test_d_factor_lost_forever_one_jump()
     print("ALL OK")
