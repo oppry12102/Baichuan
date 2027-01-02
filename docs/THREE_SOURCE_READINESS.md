@@ -903,3 +903,13 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
     `_BARS_MEM` 整表回写丢更新；值无变化，只影响来源图与 amount 缺 3 个）。建议方向：
     `save_local_bars` 写前核对 mtime/size 或 use_mem=False 重读 + health 加只读「selected_sources
     vs bar src 不一致计数」。**本轮不动**（涉及缓存写路径，风险与收益不匹配）。
+- **补充源调度位（4741 mail#4481/#4482/#4485 报备）：宿主机 systemd --user 两个 timer**
+  （容器内无 cron；4741 的 wake_after_s 定时器是 daemon 内存钟、daemon 重启即丢）：
+  · `stock-live-ann-supp-fetch.timer` 周一–五 13:40/14:10/14:40 北京 → oneshot
+    `docker exec xusi-a-agent-4741 sh /data/workspace/research/ann_supp_run.sh`
+    （走 4741 自己的 flock 脚本，只写两个信号目录 local_state/ann_supp*.json）。
+  · `stock-live-ann-supp-verify.timer` 周一–五 16:20/16:40/17:00 → `verify_supp_live.py --expect <当天>`
+    （只读；ctx 未到当天打印 pending rc=0）。已空跑：ctx 还 12-31 → pending rc=0；
+    fetch timer 首次实跑 08:48:27（added=0、covered_through 2027-01-02、errors=0，耗时 64s）。
+  · 边界：timer 走 docker exec → 容器停着会失败（journal 记失败、不按门铃）；容器内 watchdog 未动。
+  · 另：scripts 里反引号被 shell 吃掉导致发信时跑了一次 fetch（幂等，无副作用）。
