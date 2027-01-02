@@ -671,6 +671,39 @@ def check():
     add("bars_freshness", lvl, f"universe={len(syms)} stale={len(stale)} missing={len(missing)}"
         + (f" e.g.{stale[:5]}" if stale else "") + (f" missing_e.g.{missing[:5]}" if missing else ""))
 
+    # B2. 旧格式 bars 文件（a1de mail#5577 D3）：bar 无 src 字段、且不在今日 universe → 不在任何取数路径上，
+    # 只在读时由 _migrate_legacy_sources 按 flog.src 猜默认源补。只读列出数量与样例，可见即可，不自动迁移、
+    # 不删文件（它们是历史留档，删了就无法复核早期回测）。
+    try:
+        bars_dir = os.path.join(BASE, "cache", "bars")
+        uni = set(u)
+        legacy_files, legacy_sample, legacy_in_uni = 0, [], []
+        for fn in sorted(os.listdir(bars_dir)) if os.path.isdir(bars_dir) else []:
+            if not fn.endswith(".json") or fn.startswith("."):
+                continue
+            sym_ = fn[:-5]
+            try:
+                doc = json.load(open(os.path.join(bars_dir, fn), encoding="utf-8"))
+            except Exception:
+                continue
+            b_ = doc.get("bars") if isinstance(doc, dict) else None
+            if not isinstance(b_, dict) or not b_:
+                continue
+            if any((not isinstance(v, dict)) or v.get("src") not in ("mkt", "d093", "sina") for v in b_.values()):
+                legacy_files += 1
+                if len(legacy_sample) < 5:
+                    legacy_sample.append(sym_)
+                if sym_ in uni:
+                    legacy_in_uni.append(sym_)
+        lvl2 = OK if not legacy_in_uni else WARN
+        add("legacy_bars_files", lvl2,
+            f"no_src_files={legacy_files} in_universe={len(legacy_in_uni)}"
+            + (f" e.g.{legacy_sample}" if legacy_sample else "")
+            + (f" in_universe_e.g.{legacy_in_uni[:5]}" if legacy_in_uni else "")
+            + "  （不在 universe 的旧格式文件不在任何取数路径上，读时才补 src；只读列出，不迁移）")
+    except Exception as e:
+        add("legacy_bars_files", WARN, f"{type(e).__name__}: {e}")
+
     # C. 估值 / 基本面 / 预告
     val_lag, fund_lag, fc_n = [], [], 0
     for s in u:

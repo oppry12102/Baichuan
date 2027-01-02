@@ -21,6 +21,14 @@ journal 记 mkt/47.05，cache 现值却是 d093/47.04（12:58 的整表重抓把
     (sym, day) 后，journal 最后一条的 close 必等于磁盘现值；
   K assess_ready_source 的整文件覆盖写现在**记账**（fill / source_change / value_change），且写什么值
     一个字没变；_update_one_symbol 已记账的行不会被 _record_cache_events 重复追加。
+  M/N/O history_floor（49fc4cd）：M 缓存从首交易日起只抓尾部；N 缺早期段仍整表；O 无指数日历回退 need_start。
+  P allow_net=False 且什么都没变 → 不抓网、不写 flog、不留锁文件（7658f9b）。
+  Q **同值容差绝对底 1e-3**（a1de mail#5577 D5）：指数 3,985 点两源舍入差（mkt 4 位 + d093 3 位，上界 1e-3）
+    原判「非同值」进 journal，现判同值（不写 journal、只计数）；0.01 的真实分歧仍是非同值。
+  R **_HISTORY_FLOOR_CACHE 键含 C.BASE**（D6）：同进程换 BASE 后不得命中旧键。
+  S **floor 与 need_start 的三种关系**（F2）：need_start 晚于指数末日 → 回退 need_start；早于指数首日 →
+    指数首日（日历本身没有 2015–2016，不是缺口；抬到指数首日才不会每票整表回 2015）；生产口径 2017-01-03 不变。
+  T **日历读失败不缓存**（F3）：异常路径直接返回 need_start 且不写缓存，之后日历恢复要能算出真 floor。
 隔离 tempdir，零生产读写、无网络。
 """
 import contextlib
@@ -534,6 +542,122 @@ def test_p_allow_net_false_leaves_no_lock_files():
         return {"locks_left": 0}
 
 
+def test_q_same_value_tolerance_abs_floor():
+    """a1de mail#5577 D5：同值容差绝对底 1e-3（覆盖两源舍入上界）。
+
+    对照：旧 max(1e-4, 1e-7×level) 对指数 3,985.80 是 4e-4 → 两源舍入差（如 3985.80 vs 3985.7988、
+    4310.2765 vs 4310.277）判「非同值」→ 换源写 journal。现在同值。真实分歧 0.01（个股 1 分跳、
+    指数 0.01 点）仍是非同值。
+    """
+    tol = M._same_bar_value
+    assert not tol(3985.80, 3985.7988), "差 1.2e-3（> 1e-3 底）应为非同值"
+    assert tol(3985.80, 3985.7996)                                       # 差 4e-4：旧临界，现同值
+    assert tol(3985.80, 3985.8004)
+    assert tol(4310.2765, 4310.277), "生产实测样本（差 5e-4）应为同值"
+    assert not tol(10.0, 10.01) and not tol(3985.80, 3985.79)             # 真实分歧仍非同值
+    assert tol(10.0, 10.0 + 5e-5) and tol(0.0, 0.0)                        # 低价股小噪声仍同值
+    # 末端到末端：_merge_cache_bar 同源同值 → refresh（不写 journal）；换源同值 → same_value_source_change
+    with tempfile.TemporaryDirectory(prefix="bars-lock-q-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        try:
+            local = {D: daily(D, close=4310.2765, volume=1.0e8, src="mkt")}
+            ev = M._merge_cache_bar(local, D, daily(D, close=4310.277, volume=1.0e8, src="d093"), at="t")
+            assert ev["kind"] == "same_value_source_change" and local[D]["src"] == "mkt", ev
+            ev = M._merge_cache_bar(local, D, daily(D, close=4310.2765, volume=1.0e8 + 1, src="mkt"), at="t")
+            assert ev["kind"] == "refresh", ev
+            ev = M._merge_cache_bar(local, D, daily(D, close=4310.26, volume=1.0e8, src="d093"), at="t")
+            assert ev["kind"] == "source_change" and local[D]["src"] == "d093", ev
+        finally:
+            M._HISTORY_FLOOR_CACHE.clear()
+    return {"abs_floor": 1e-3}
+
+
+def test_r_floor_cache_key_includes_base():
+    """a1de mail#5577 D6：_HISTORY_FLOOR_CACHE 键含 C.BASE。
+
+    对照：旧键只有 (need_start, index_symbol)。同进程先在无指数缓存的 BASE 下求得 need_start，
+    换到有指数缓存的 BASE 后仍命中旧键 → floor 错。test_bars_write_lock 每次清缓存掩盖了它。
+    """
+    with tempfile.TemporaryDirectory(prefix="bars-lock-r1-") as td1, \
+            tempfile.TemporaryDirectory(prefix="bars-lock-r2-") as td2:
+        _fresh(td1); _fresh(td2)
+        old_base = C.BASE
+        M._HISTORY_FLOOR_CACHE.clear()
+        try:
+            C.BASE = td1                                              # 无指数缓存
+            f1 = M._history_floor("2099-01-01", CFG)
+            C.BASE = td2                                              # 指数从 2099-01-02 起
+            os.makedirs(os.path.join(td2, "cache", "bars"), exist_ok=True)
+            M.save_local_bars("sh000300", {d: daily(d) for d in ("2099-01-02", "2099-01-03")})
+            f2 = M._history_floor("2099-01-01", CFG)
+            assert f1 == "2099-01-01" and f2 == "2099-01-02", (f1, f2)
+        finally:
+            C.BASE = old_base
+            M._HISTORY_FLOOR_CACHE.clear()
+    return {"no_calendar": f1, "with_calendar": f2}
+
+
+def test_s_floor_not_before_need_start():
+    """a1de mail#5577 F2：need_start 晚于指数缓存末日 / 与指数日历不相交时 floor 回退 need_start。
+
+    对照：旧实现 dates=sorted(k for k in loc if k >= need_start) 取 dates[0]，当指数缓存里没有任何
+    ≥ need_start 的日子时 dates 为空 → 回退 need_start（原本就对）；但 need_start 早于指数首日
+    （如传 2015-01-01 而指数缓存从 2017 起）时 floor=2017-01-03 是**正确**的：指数首日就是
+    「可达的首个交易日」，2015–2017 的空档是日历本身没有，不是本地缺口。这里钉住三点：
+      ① need_start 晚于指数末日 → floor=need_start；
+      ② need_start 早于指数首日 → floor=指数首日（不是 need_start）；
+      ③ 端到端：本地从指数首日起、need_start 更早 → min(local)=指数首日 ≤ floor → 只走尾部，不整表。
+    """
+    with tempfile.TemporaryDirectory(prefix="bars-lock-s-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        try:
+            M.save_local_bars("sh000300", {d: daily(d) for d in ("2017-01-03", "2017-01-04", "2017-01-05")})
+            f_late = M._history_floor("2020-01-01", CFG)                          # ① 晚于指数末日
+            f_early = M._history_floor("2015-01-01", CFG)                         # ② 早于指数首日
+            f_prod = M._history_floor("2017-01-01", CFG)                          # 生产口径
+            assert f_late == "2020-01-01", f_late
+            assert f_early == "2017-01-03", f_early
+            assert f_prod == "2017-01-03", f_prod
+            # ③ 端到端：本地从指数首日起、need_start=2015、end 晚于本地末日 → min(local)=2017-01-03 == floor
+            #    → 不整表，只抓 12 天尾部窗口（2016-12-25 附近），而不是从 2015 起。
+            local = {d: daily(d) for d in ("2017-01-03", "2017-01-04", "2017-01-05", "2017-01-06")}
+            req = _req_start_probe_end(local, "2015-01-01", "2017-01-20",
+                                       index_bars={d: daily(d) for d in ("2017-01-03", "2017-01-04", "2017-01-05")})
+            assert req is not None and req >= "2016-12-25", req                   # 尾部窗口，不是 2015
+        finally:
+            M._HISTORY_FLOOR_CACHE.clear()
+    return {"need_2020": f_late, "need_2015": f_early, "need_2017": f_prod, "req_start": req}
+
+
+def test_t_floor_read_failure_not_cached():
+    """a1de mail#5577 F3：指数日历读失败 → 返回 need_start 且**不缓存**；之后日历恢复能算出真 floor。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-t-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        try:
+            real_load = M.load_local_bars
+
+            def _throw(*a, **k):
+                raise OSError("disk")
+            M.load_local_bars = _throw
+            f = M._history_floor("2099-01-01", CFG)
+            assert f == "2099-01-01", f
+            assert not M._HISTORY_FLOOR_CACHE, M._HISTORY_FLOOR_CACHE     # 没缓存
+            M.load_local_bars = real_load
+            M.save_local_bars("sh000300", {d: daily(d) for d in ("2099-01-02", "2099-01-03")})
+            f2 = M._history_floor("2099-01-01", CFG)
+            assert f2 == "2099-01-02", f2
+        finally:
+            M.load_local_bars = real_load
+            M._HISTORY_FLOOR_CACHE.clear()
+    return {"fail": f, "recovered": f2}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -551,6 +675,10 @@ if __name__ == "__main__":
                      ("m_no_full_refetch", test_m_history_from_first_trading_day_no_full_refetch),
                      ("n_missing_early_still_full", test_n_missing_early_history_still_full_refetch),
                      ("o_no_calendar_old_behaviour", test_o_no_index_calendar_keeps_old_behaviour),
-                     ("p_allow_net_false_no_lock_files", test_p_allow_net_false_leaves_no_lock_files)):
+                     ("p_allow_net_false_no_lock_files", test_p_allow_net_false_leaves_no_lock_files),
+                     ("q_same_value_abs_floor", test_q_same_value_tolerance_abs_floor),
+                     ("r_floor_cache_key_has_base", test_r_floor_cache_key_includes_base),
+                     ("s_floor_not_before_need_start", test_s_floor_not_before_need_start),
+                     ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))

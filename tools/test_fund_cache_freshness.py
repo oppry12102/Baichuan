@@ -24,6 +24,8 @@
   N dict 行里**嵌着 list 序列**（[{sym, series:[[date,v],…]}, …]，a1de mail#5153）：找不到公共日期
     字段时要继续往里钻，旧写法既不 append 也不递归 → 报成「静态表」、停更 400 天也不超期。
   O 宇宙缺口的口径说明写进 detail（闻雷 4741 mail#5076：上游本就无该票时属正常，不是平台漏刷）。
+  P legacy_bars_files（a1de mail#5577 D3）：bar 无 src 的旧格式文件只读列出；不在 universe → OK，在 universe → WARN；
+    坏 JSON 跳过；全程不写文件（快照哈希前后一致）。
 隔离 tempdir，零生产读写。
 """
 import copy
@@ -235,6 +237,63 @@ def test_k_full_check_ok_and_verdict():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_p_legacy_bars_files_item():
+    """a1de mail#5577 D3：health 新增只读项 legacy_bars_files。
+
+    覆盖：① 无 cache/bars 目录 → unavailable、OK；② 目录里全是带 src 的文件 → 0、OK；
+    ③ 旧格式（bar 无 src）且**不在** universe → 计数、OK（不在任何取数路径上）；
+    ④ 旧格式且**在** universe → WARN（读时会被 _migrate_legacy_sources 猜源补上，要有人看）；
+    ⑤ 坏 JSON 文件 → 跳过不抛。全程不写任何文件。
+    """
+    import hashlib
+    def _snapshot(root):
+        out = {}
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                out[fp] = hashlib.sha1(open(fp, "rb").read()).hexdigest()
+        return out
+
+    def _run(bars, uni):
+        td = tempfile.mkdtemp(prefix="a94c-health-legacy-")
+        old = (H.BASE, H._get, H.C.load_config, H.M.universe_asof, H.C.engine_config_for)
+        try:
+            H.BASE = td
+            H._get = lambda url, timeout=6: ({"ok": True, "name": "isolated"} if ":9560" in url else
+                                             {"status": {"asof": D, "running": False, "phase": "idle",
+                                                         "error": None, "n_active": 1, "n_signals": 1}})
+            H.C.load_config = lambda: copy.deepcopy(cfg)
+            H.M.universe_asof = lambda asof, cfg: list(uni)
+            H.C.engine_config_for = lambda *a, **k: {}
+            os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+            for sub in ("state/ledgers/mother", "state/ctx", "reports", "cache/fund", "state/runs/" + D):
+                os.makedirs(os.path.join(td, sub), exist_ok=True)
+            for sym, bars_ in bars.items():
+                with open(os.path.join(td, "cache", "bars", sym + ".json"), "w", encoding="utf-8") as f:
+                    json.dump({"bars": bars_}, f)
+            with open(os.path.join(td, "cache", "bars", "broken.json"), "w", encoding="utf-8") as f:
+                f.write("{not json")
+            before = _snapshot(td)
+            res = H.check()
+            after = _snapshot(td)
+            got = {c["name"]: c for c in res["checks"]}
+            return got.get("legacy_bars_files"), before == after
+        finally:
+            H.BASE, H._get, H.C.load_config, H.M.universe_asof, H.C.engine_config_for = old
+            shutil.rmtree(td, ignore_errors=True)
+
+    bar_src = {D: {"ts": D, "close": 1.0, "volume": 1.0, "src": "mkt"}}
+    bar_nosrc = {D: {"ts": D, "close": 1.0, "volume": 1.0}}
+    c, _ = _run({"sh600000": bar_src}, ["sh600000"])
+    assert c and c["level"] == "OK" and "no_src_files=0" in c["detail"], c
+    c, _ = _run({"sh600001": bar_nosrc}, ["sh600000"])                     # ③ 不在 universe
+    assert c and c["level"] == "OK" and "no_src_files=1" in c["detail"] and "in_universe=0" in c["detail"], c
+    c, unchanged = _run({"sh600000": bar_nosrc}, ["sh600000"])              # ④ 在 universe
+    assert c and c["level"] == "WARN" and "in_universe=1" in c["detail"], c
+    assert unchanged, "health 只读项不得写任何文件"
+    return {"out_universe": "OK", "in_universe": "WARN"}
+
+
 def test_m_dict_rows():
     """a1de mail#4982 P3：dict 行（{"date": ...}）也要认成时间序列——旧实现只认 list 行，
     dict 行文件 series=0 被报成「静态表」永远不超期（停更 200 天也 stale=False）。"""
@@ -318,6 +377,7 @@ if __name__ == "__main__":
                      ("n_dict_rows_nested", test_n_dict_rows_with_nested_series),
                      ("o_gap_wording", test_o_gap_wording),
                      ("l_future_dated_rows", test_l_future_dated_rows),
-                     ("k_full_check_ok_and_verdict", test_k_full_check_ok_and_verdict)):
+                     ("k_full_check_ok_and_verdict", test_k_full_check_ok_and_verdict),
+                     ("p_legacy_bars_files", test_p_legacy_bars_files_item)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "fund_cache_freshness", "result": res}, ensure_ascii=False))

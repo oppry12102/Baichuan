@@ -698,7 +698,13 @@ def _same_bar_value(a, b):
         a, b = float(a), float(b)
     except (TypeError, ValueError):
         return a == b
-    return abs(a - b) <= max(1e-4, 1e-7 * max(abs(a), abs(b)))
+    # 绝对底 1e-3（a1de mail#5577 D5）：指数现 3,985 点 → 1e-7×level=4e-4，两源对同一值的舍入差
+    # （mkt 4 位小数 ×5、d093 3 位小数 ×.5，合计可达 1e-3）正好卡在临界上，470 根全判「非同值」进 journal；
+    # 到 5,000 点后同样的差又会静默落进容差、换源不记账。统一提到 1e-3（覆盖两源舍入上界），生产 journal
+    # 520 条 source_change 里 470 条指数全转同值、50 条非指数（真实分歧 0.01–0.02）一条不吞；
+    # 最近 61 天 mkt/d093 交集 61 天 61 天同值（旧临界下 56/61）。个股 1 分跳（0.01）仍是非同值。
+    # 这个函数是「换源时值是否实质相同」的判据，不是行情对账阈值（那是 readiness.price_rel_tolerance）。
+    return abs(a - b) <= max(1e-3, 1e-7 * max(abs(a), abs(b)))
 
 
 def _classify_overwrite(old_bars, new_bars, at):
@@ -914,14 +920,16 @@ def _history_floor(need_start, cfg=None):
     首个交易日开始的标的就只走 12 天尾部增量，不再整表重抓。
     - 指数日历取不到（空/缺 need_start 附近）→ 返回 need_start（保持旧行为：宁可多抓，不少抓）。
     - 晚上市标的（IPO 晚于 need_start）：min(local)=上市日 > 首个交易日。整表抓取后若两源并集
-      最早日 == 本地最早日（= 上市首日）→ 在 flog 记 first_day（_confirmed_first_day），
+      最早日 == 本地最早日（= 两源可达最早日，通常即上市首日）→ 在 flog 记 first_day（_confirmed_first_day），
       之后 `_update_one_symbol` 的下界取 max(floor, first_day)，只走 12 天尾部增量
       （e62e mail#5453：残余 70/200 只每晚整表重抓）。
     """
     if not need_start:
         return need_start
     cfg = cfg or C.load_config()
-    key = (str(need_start), str((cfg.get("universe") or {}).get("index_symbol") or "sh000300"))
+    # 键必须含 C.BASE（a1de mail#5577 D6）：同进程换 BASE 后旧键仍命中，会把无指数缓存的
+    # tempdir 求得的 need_start 当成生产 floor（或反过来）。生产单 BASE 不触发，回归每次 clear() 掩盖了它。
+    key = (str(C.BASE), str(need_start), str((cfg.get("universe") or {}).get("index_symbol") or "sh000300"))
     hit = _HISTORY_FLOOR_CACHE.get(key)
     if hit is not None:
         return hit
@@ -929,10 +937,17 @@ def _history_floor(need_start, cfg=None):
     try:
         loc = load_local_bars(idx, use_mem=False) or {}
         dates = sorted(k for k in loc if k >= need_start)
-        floor = dates[0] if dates else need_start
     except Exception:
-        floor = need_start
-    floor = str(floor)
+        # 读不到日历就不缓存（a1de mail#5577 F3）：旧行为是 str(None)='None' 被缓存后，
+        # 之后每次 '2017-01-03' > 'None' 为 False → 一个都不整表重抓，与「宁可多抓」相反。
+        return str(need_start)
+    # a1de mail#5577 F2：指数缓存里 need_start 之后**一个交易日都没有**（研究工具传的 need_start 晚于
+    # 指数缓存末日，或日历与 need_start 不相交）时，不得把下界抬到别处——回退 need_start（旧行为：
+    # 宁可多抓，不少抓）。生产 history_start=2017-01-01 早于指数首日 2017-01-03，**不触发**。
+    # 注意：指数缓存最早日**晚于** need_start（传 2015-01-01 而指数从 2017 起）**不算**未覆盖——
+    # 指数首日 2017-01-03 就是「可达的首个交易日」，2015–2017 的空档是日历本身没有，不是本地缺口；
+    # 抬到指数首日是对的（否则每只票都整表重抓回 2015）。与 a1de 的读法不同，理由写在回信里。
+    floor = str(dates[0]) if dates else str(need_start)
     if len(_HISTORY_FLOOR_CACHE) > 64:
         _HISTORY_FLOOR_CACHE.clear()
     _HISTORY_FLOOR_CACHE[key] = floor
@@ -940,11 +955,13 @@ def _history_floor(need_start, cfg=None):
 
 
 def _confirmed_first_day(raw, local_min, errors):
-    """整表抓取后能否确认「本地最早日 = 远端可达最早日」（= 上市首日），可则返回该日；否则 None。
+    """整表抓取后能否确认「本地最早日 = 两源可达最早日」，可则返回该日；否则 None。
 
-    凭据（e62e mail#5453 ∈ round86f 复核）：整表窗口 [need_start, end] 抓完之后，两源并集里
-    最早的日期就是不晚于本地最早日；若远端最早的 ≥ 本地最早（即谁也没见过更早的日线），
-    说明该标的就是这一天上市的 → 记下来，以后只走 12 天尾部增量。
+    语义（a1de mail#5577 D1）：first_day 是**两日线源（mkt∪d093）可达的最早日**，不是「上市首日」。
+    两者通常相同，但源缺早期段时不同：sz002075 first_day=2018-11-16 而估值快照 cache/val 从 2018-01-02
+    起就有 212 行、membership 2018-08-31/09-28/10-31 三期已列为成分；sh600733 first_day=2018-02-01 而
+    val 从 2018-01-02 起 22 行。两只都不在当前 200 成分，线上零影响。本函数只回答「再整表抓一次
+    远端会不会给到更早的日线」——答案是会（见上）才值得整表；文档口径同步改。
     - 有「可疑失败」（非 404 的抓取错误，如 TimeoutError）→ 不确定远端是否还有更早数据 → 不确认。
       d093 对次新股常返回 404（该源本来就没这只），不算可疑。
     """
@@ -972,8 +989,8 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
     flog = fetch_log if fetch_log is not None else _fetch_log()
     floor = str(_history_floor(need_start, cfg))
     old_fd = (flog.get(sym) or {}).get("first_day")
-    # 下界：首个交易日，或已确认的上市首日（晚上市标的）。本地最早日晚于它 → 本地缺早期数据 → 整表重抓修复；
-    # 等于它 → 已从上市首日起有数据，只走 12 天尾部增量（e62e mail#5453：70/200 只 nightly 整表重抓的残余）。
+    # 下界：首个交易日，或已确认的两源可达最早日（晚上市标的）。本地最早日晚于它 → 本地缺早期数据 → 整表重抓修复；
+    # 等于它 → 远端给不出更早的日线，只走 12 天尾部增量（e62e mail#5453：70/200 只 nightly 整表重抓的残余）。
     limit = max(floor, str(old_fd)) if old_fd else floor
     req_start = None
     full_branch = False
@@ -1061,7 +1078,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                                       if e.get("kind") not in ("refresh", "same_value_source_change")])
                 for e in cache_events:
                     e["_journaled"] = True
-                # 整表抓取后确认「本地最早日 = 上市首日」（e62e mail#5453 follow-up）：
+                # 整表抓取后确认「本地最早日 = 两源可达最早日」（e62e mail#5453 follow-up；语义见 _confirmed_first_day）：
                 # 以后下界取 max(floor, first_day)，该标的只走 12 天尾部增量，不再每晚整表重抓。
                 _lmin = min(local) if local else None
                 new_fd = (_confirmed_first_day(raw, _lmin, summary.get("errors") or {})

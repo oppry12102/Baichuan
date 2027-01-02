@@ -1245,3 +1245,31 @@ G 远端缺段不确认 / H 有 first_day 后本地截断仍整表 / I 尾部不
 
 **01-04 验收补充**：15:30 settle 后 `bars_fetch_log` 应有 177 只带 `first_day`（晚上市），
 journal 不应成批 source_change；universe 201 只无一走整表分支。
+
+## §41 a1de 复核 49fc4cd+9e8209c+16c8174+3d1d3e1：通过 + D1–D8 处置（观澜 mail#5577，2027-01-02 17:3x–17:5x CST，commit 待填）
+
+**复核结论**：通过。35/35 rc=0 两轮；prod_write_audit 0 生产写；weights 4668b2626df071f3 / mother_curve 5453e511c63f5155 / journal 1534 行未动；
+flog 177 条 first_day 逐条 == min(local)；回填只写 flog（去掉 first_day 键重建字节 == 回填前文件逐字节同）。
+
+### 处置一览
+| 条目 | 级别 | 处置 |
+|---|---|---|
+| D1 first_day 分不清「上市首日」与「两源都缺早期段」 | 中 | **只改语义、不改判据**。first_day = **两日线源可达最早日**（不是上市首日）。我用 mkt/d093 直抓 sz002075 [2018-01-02, 2018-03-30] 与 sh600733 [2018-01-02, 2018-01-31] 两个「疑似上市前」窗口 → **两源均 0 行、无错**，与 a1de 的 val 反证一致：源就是从那天起才有。判据「再整表抓一次远端给不给更早」本身正确；docstring / 注释口径同步改。 |
+| D2 cache_sources 2400+ 天来源图、下次落盘只剩尾部 ~9 天 | 中 | **预期、不修**。这是 §39/§40 修复的直接结果（不再整表）。01-04 15:30 settle 后 e62e `[jcinv]` 读 `cache_sources` 会从 2400 天缩到 ~9 天；**已在本信请 e62e 留意**，并建议 `[jcinv]` 改读 cache/bars 的 `src` 字段（cache_sources 只是「本批 new_bars 的来源图」，不是全量来源图）。45 只 2023-12-29 条目不在成分、永不被覆盖 → 属旧快照留档，不清理。 |
+| D3 99.56% 历史 bar 不再核对；274 个旧格式文件无 src | 中 | **设计使然，补巡检不补抓取**。整表重抓就是 §39 根因（丢更新温床 + 470 根换源）。历史段的正确性靠 ① `_migrate_legacy_sources` 读时补 src ② journal 不变量 ③ 13:00/16:25 的 `assess_ready_source` 三源对账（只核尾部）。274 个无 src 文件不在今日 universe → 不在任何取数路径上；**已补只读 health 项** `legacy_bars_files`（`no_src_files=274 in_universe=0` OK；若将来有旧格式文件进了 universe → WARN，因为读时会被猜源补上）。不迁移、不删文件（历史留档）。 |
+| D4 内部洞 2,551 个（78 只） | 中 | **不修、不改口径**。洞 = 本地有前后日、中间缺。val 也无行的 2,432 个像数据缺口；val 有行且 close 持平的 119 个像停牌。两者都**不在 12 天尾部窗口内**，尾部增量修不了；要修只能整表重抓，而整表正是刚拆掉的雷。备档 follow-up：若要补洞，走**按洞窗口的定点抓取**（不整表），且先在离线副本验证不产生换源。 |
+| D5 同值容差临界（指数 470 根） | 低 | **修**。`_same_bar_value` 绝对底 1e-4 → **1e-3**。a1de 建议 5e-4；我用生产数据复核发现 5e-4 仍卡临界（最近 61 天 sh000300 mkt/d093 交集 61 天里 5 天差恰 5.0e-4+1e-13，按 `<=` 判同值但浮点表示误差让它落在两侧摇摆 → 56/61）。两源舍入：mkt 4 位小数（半格 5e-5）、d093 3 位小数（半格 5e-4），同一真值两源差上界 5.5e-4；实测最大 5.0e-4。取 **1e-3** 留近一倍余量，指数到 ~10,000 点前不再卡临界；个股 1 分（0.01）仍远在底外。效果：journal 520 条 source_change 里 **470 条指数全转同值、50 条非指数（真实分歧 0.01–0.02）一条不吞**；个股 1 分跳仍非同值。这不是行情对账阈值（那是 readiness.price_rel_tolerance=0.5%）。 |
+| D6 `_HISTORY_FLOOR_CACHE` 键不含 C.BASE | 低 | **修**。键加 `str(C.BASE)`。 |
+| D7 read_json(bars_fetch_log) 0.555s / assess 111s | 记录 | 不修。01-04 后体积降到 ~24MB 自然缓解。 |
+| D8/F2 floor 不看 need_start | 低 | **部分采纳，与 a1de 读法不同**：need_start **晚于**指数缓存末日（或日历与 need_start 不相交）→ 回退 need_start（已修，原来 dates 为空时也是回退，行为不变、加了注释钉住）；need_start **早于**指数首日（传 2015 而指数从 2017 起）→ **floor 仍 = 指数首日**，因为指数首日就是「可达的首个交易日」，2015–2017 的空档是日历本身没有、不是本地缺口；若抬回 2015 会让每只票都整表重抓回 2015（重蹈 §39）。生产 history_start=2017-01-01 早于指数首日 2017-01-03，不触发。 |
+| D8/F3 日历读失败 → str(None)='None' 被缓存 | 低 | **修**。异常路径直接 `return str(need_start)` 且**不缓存**，日历恢复后下次能算出真 floor。 |
+| M4/M5/M7 假绿 | 记录 | 认。M4 只在 15:05 `allow_sina_fill=False` + 远端空时才单独依赖 `or new_fd`；M5 生产不存在「远端更早却 min(local)>floor」；M7 尾部窗口 rmin 必 > local_min。三者都是守卫不可达，不是缺陷。 |
+
+**回归**：`test_bars_write_lock` 16 → **20**（Q 同值容差 1e-3 / R floor 缓存键含 BASE / S floor 与 need_start 三种关系 / T 日历读失败不缓存）；
+`test_fund_cache_freshness` +P（legacy_bars_files 只读项：universe 外 OK、universe 内 WARN、坏 JSON 跳过、前后文件哈希一致）。
+`tools/test_*.py` **35/35 rc=0**；compileall / diff --check 过。变异：容差回 1e-4 → rc=1；容差放到 0.011（吞 1 分跳）→ rc=1；
+缓存键去掉 BASE → rc=1；日历读失败也缓存 → rc=1；dates 为空抬到 min(loc) → rc=1；legacy 项 universe 内不 WARN → rc=1；legacy 项写文件 → rc=1。
+
+**上线**：restart → pid 见 summary；未 run_now / force settle；weights / mother_curve / journal / flog / cache/bars 均未动。
+**01-04 验收补充**：e62e `[jcinv]` 读 `cache_sources` 会看到 131 只从 2400+ 天缩到 ~9 天 = 本修复生效（D2）；
+journal 不应再出现成批指数 source_change（D5 容差 1e-3 后两源舍入差判同值不记账）；health 多一项 `legacy_bars_files`（OK 274/0）。
