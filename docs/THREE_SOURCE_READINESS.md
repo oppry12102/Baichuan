@@ -1531,3 +1531,5 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - 首触 assess('mkt') 后：`selected_sources` 12-23..12-29==mkt、12-21/22 仍 d093（窗口外）、12-23..12-30 amount 非空；即使并发也不会被抹回旧值（若仍见回退，先看 `last_events`/journal 对照）。
 - `source_counts_on_health_date` 应与 cache/bars 在 health.date 的 src 计数一致（当前 12-31：mkt 217 / d093 2，含窗外历史符号）。
 备份 `ops/backups/selected-sources-fence-20270102T160735Z/`（market.py / test / docs 改动前）；证据 `share/a94c/evidence/a1de_6430_selected_sources_fence_2027-01-02/`（rc_list、prod_audit、37 份日志）。
+
+**上线（2027-01-03 00:33 CST，由被 503 打断的上一口的下一口补完提交）**：commit **117e887**（已 push，HEAD=origin/main=117e887）；00:33:33 BJ restart → pid **1380225**，active/idle/error=None，asof=last_settled_asof=2026-12-31，46/46 active，n_leak=0；提交后不变量全同（journal bc69a06d…/flog fc478976…/sources_health be8387da…/mother_curve 5453e511…/weights 4668b262…），未 force settle。
