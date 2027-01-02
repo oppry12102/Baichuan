@@ -70,20 +70,24 @@ def _changed_fields(old_rows, new_rows):
     return {"_rows": [_canon(old_rows)[:200], _canon(new_rows)[:200]]}
 
 
-def diff_rows(kind, old_rows, new_rows, window_start=None):
+def diff_rows(kind, old_rows, new_rows, window_start=None, fetch_limit=None):
     """同一自然键上内容变化 / 旧有新无 → 事件列表；纯新增不算。
 
-    window_start：拉取窗口起点（val 是「今天−800 天」）。键 < window_start 的「旧有新无」是
-    **窗口滑动自然淘汰**，不是上游删数据 → 标 change="window_evicted"（调用方不写进事件账，
-    只计数），否则每天会产出上百条假修订噪音。
+    两种「旧有新无」是**拉取窗口滑动**而不是上游删数据，标 change="window_evicted"
+    （调用方不写进事件账、只计数），否则每轮都会产出假修订噪音：
+      · window_start：val 的窗口起点是「今天−800 天」，键 < 起点的行是自然淘汰；
+      · fetch_limit：forecast / fundamentals 都是 `/xxx?limit=12` 取最新 12 条，
+        新报告进来会把最老的一条挤出窗口 → 只要新列表长度 ≥ fetch_limit，
+        「旧有新无」一律按窗口滑动算；只有新列表短于 limit 时的缺失才是真 removed。
     """
     ev = []
     o, n = _index(kind, old_rows), _index(kind, new_rows)
     for k in sorted(set(o) & set(n)):
         if _canon(o[k]) != _canon(n[k]):
             ev.append({"kind": kind, "key": k, "change": "revised", "fields": _changed_fields(o[k], n[k])})
+    at_limit = bool(fetch_limit) and isinstance(new_rows, list) and len(new_rows) >= int(fetch_limit)
     for k in sorted(set(o) - set(n)):
-        if window_start and k < window_start:
+        if (window_start and k < window_start) or at_limit:
             ev.append({"kind": kind, "key": k, "change": "window_evicted"})
         else:
             ev.append({"kind": kind, "key": k, "change": "removed", "fields": {"_rows": [_canon(o[k])[:200], None]}})
@@ -118,9 +122,10 @@ def refresh_one(sym, base_url):
     res = {"symbol": sym}
     revs = []
 
-    def _note(kind, path, old_rows, new_rows, window_start=None):
+    def _note(kind, path, old_rows, new_rows, window_start=None, fetch_limit=None):
         try:
-            for e in diff_rows(kind, old_rows, new_rows, window_start=window_start):
+            for e in diff_rows(kind, old_rows, new_rows, window_start=window_start,
+                               fetch_limit=fetch_limit):
                 e["symbol"] = sym
                 revs.append(e)
         except Exception:  # noqa: BLE001
@@ -158,7 +163,7 @@ def refresh_one(sym, base_url):
         data = j.get("data")
         if isinstance(data, list) and data:
             fp_ = os.path.join(C.BASE, "cache", "forecast", f"{sym}.json")
-            _note("forecast", fp_, _old_rows(fp_, False), data)
+            _note("forecast", fp_, _old_rows(fp_, False), data, fetch_limit=12)
             C.atomic_write_json(fp_, data)
             res["fc_n"] = len(data)
     except Exception as e:
@@ -171,7 +176,7 @@ def refresh_one(sym, base_url):
         data = j.get("data")
         if isinstance(data, list) and data:
             fp_ = os.path.join(C.BASE, "cache", "fundamentals", f"{sym}.json")
-            _note("fundamentals", fp_, _old_rows(fp_, False), data)
+            _note("fundamentals", fp_, _old_rows(fp_, False), data, fetch_limit=12)
             C.atomic_write_json(fp_, data)
             res["fund_n"] = len(data)
     except Exception as e:

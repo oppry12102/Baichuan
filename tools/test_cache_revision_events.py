@@ -18,7 +18,9 @@ revised、旧有新无记 removed、**纯新增（新交易日）不算修订**�
   H 写失败（目录不可写）→ 返回 0，不抛（绝不影响刷新本身）；
   I refresh_one 覆盖写时顺带产出 revisions（桩掉网络与落盘，零生产读写）；
   J 窗口滑动淘汰（键 < window_start 的「旧有新无」）标 window_evicted，不与真修订混；
-  K refresh_all 只把 revised/removed 写进事件账，window_evicted 只计数。
+  K refresh_all 只把 revised/removed 写进事件账，window_evicted 只计数；
+  L fetch_limit（forecast/fundamentals 取最新 12 条）：新列表满 12 条时的「旧有新无」是窗口滑动
+    → window_evicted；新列表短于 12 条时的缺失才是真 removed。
 隔离 tempdir，零生产读写。
 """
 import json
@@ -142,6 +144,22 @@ def test_k_refresh_all_counts():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_l_fetch_limit_eviction():
+    old = [{"REPORTDATE": f"2020-{m:02d}-31", "NOTICE_DATE": f"2021-{m:02d}-28", "x": m}
+           for m in range(1, 13)]
+    new = old[1:] + [{"REPORTDATE": "2026-12-31", "NOTICE_DATE": "2027-01-20", "x": 99}]
+    assert len(new) == 12
+    ev = FR.diff_rows("fundamentals", old, new, fetch_limit=12)
+    assert [e["change"] for e in ev] == ["window_evicted"], ev
+    # 新列表短于 limit → 缺失是真 removed
+    ev2 = FR.diff_rows("fundamentals", old, new[:5], fetch_limit=12)
+    assert sorted(e["change"] for e in ev2) == ["removed"] * 7, ev2
+    # 不给 fetch_limit → 一律 removed（不猜）
+    ev3 = FR.diff_rows("fundamentals", old, new)
+    assert [e["change"] for e in ev3] == ["removed"], ev3
+    return {"at_limit": ev[0]["change"], "below_limit": ev2[0]["change"]}
+
+
 def test_f_bad_inputs():
     for old, new in ((None, None), ([], []), ({"a": 1}, {"a": 1}), ("x", [1, 2]), ([{"nokey": 1}], [{"nokey": 2}])):
         assert FR.diff_rows("val", old, new) == [], (old, new)
@@ -239,6 +257,7 @@ if __name__ == "__main__":
                      ("h_append_failure_swallowed", test_h_append_failure_swallowed),
                      ("j_window_evicted", test_j_window_evicted),
                      ("k_refresh_all_counts", test_k_refresh_all_counts),
+                     ("l_fetch_limit_eviction", test_l_fetch_limit_eviction),
                      ("i_refresh_one_emits_revisions", test_i_refresh_one_emits_revisions)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "cache_revision_events", "result": res}, ensure_ascii=False))

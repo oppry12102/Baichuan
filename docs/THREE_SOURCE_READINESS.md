@@ -1038,8 +1038,10 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   · 自然键：val=`date`；fundamentals=`REPORTDATE|NOTICE_DATE`（同日多份财报各归各键）；
     forecast=第一个非空日期字段（NOTICE_DATE/REPORT_DATE/REPORTDATE/date，字段名随源变动）。
   · **窗口滑动淘汰不记事件**：val 拉取窗口是「今天−800 天」，键 < 窗口起点的「旧有新无」是
-    窗口滑动自然淘汰，标 `window_evicted` 只计数（`n_window_evicted`），不进事件账
-    ——否则每天上百条假修订噪音（生产只读实跑第一版就报了 186 条，全部是这一类）。
+    窗口滑动自然淘汰；forecast / fundamentals 都是 `?limit=12` 取最新 12 条，新报告进来会把
+    最老一条挤出窗口 → 新列表长度 ≥ 12 时「旧有新无」一律按窗口滑动算（短于 12 才是真 removed）。
+    这两类标 `window_evicted` 只计数（`n_window_evicted`），不进事件账
+    ——否则每轮上百条假修订噪音（生产只读实跑第一版就报了 186 条，全部是 val 窗口滑动）。
 - **生产只读实跑**（cache 拷 tempdir、`C.BASE` 指过去、跑 `refresh_all(force, asof=2026-12-31)`，
   零生产写）：200/200 ok、**修订事件 0**、window_evicted 186。说明 01-01 16:05 那次之后上游
   没有再改已发布的行；证据 `share/a94c/cache_revision_dryrun_2027-01-02.json`。
