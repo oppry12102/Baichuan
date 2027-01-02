@@ -11,8 +11,15 @@
 
 口径与边界（写清楚免得误读）：
 - 不写任何生产文件（临时目录跑完删）；生产 ledger 只以 mode=ro 读一次做 backup。
-- bar 价：账本 projection.marks（上一交易日收盘）→ 缺的用 position.last_price；
-  / 再缺用 state/ctx/ctx_<asof>.json 的日线最新 close。--scale 可整体缩放做跳空压力。
+- bar 价：账本 projection.marks（上一交易日收盘）→ 缺的用 position.last_price → 再缺用
+  挂单 ref_price → 再缺用 **cache/bars 的未复权收盘**（`M.load_local_bars(sym)`，只取需要的
+  标的，不整份读 ctx）→ 仍缺才退回 `state/ctx/ctx_<asof>.json` 的日线 close，并在输出里
+  用 `ctx_fallback_syms` 标出来。--scale 可整体缩放做跳空压力。
+  **为什么不能直接用 ctx 兜底**（4741 mail#4838）：ctx 的 bars 是 `build_ctx` 里
+  `ca.adjusted_view` 的**后复权**价（分红再投资口径），而账本 marks / 成交 / 引擎撮合都是
+  **未复权**。用后复权价当兜底会让 `want_qty=int(round(w*eq/px))` 按偏高的价算 →
+  预演少买、少用现金（实测中位 +3.90%、最大 +49.12%，全部偏高方向），真实开盘需要的现金
+  被低估。ctx 兜底因此只作最后一路且显式标注。
 - volume 用 6e6（成交量上限 10% = 600k 股，足够覆盖整手单）；涨跌停/公司行动/停牌都不模拟
   （真实开盘若遇涨跌停/停牌，会与预演不一致——这是预演，不是保证）。
 - 只报告「晴雨表」：每账本 cash 最小值 / 是否负现金 / fills / insufficient_cash 过期数 /
@@ -51,6 +58,24 @@ def _next_trade_day(asof):
     while d.weekday() >= 5:
         d += timedelta(days=1)
     return d.isoformat()
+
+
+def _raw_close_map(asof, syms):
+    """cache/bars 未复权收盘（引擎撮合口径），只取需要的 syms。返回 {sym: close}。"""
+    import market as M
+    out = {}
+    for k in sorted(syms):
+        try:
+            bars = M.load_local_bars(k) or {}
+            ks = sorted(d for d in bars if d <= asof)
+            if not ks:
+                continue
+            v = bars[ks[-1]].get("close")
+            if v:
+                out[k] = round(float(v), 2)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
 
 def _last_close_from_ctx(asof):
@@ -98,13 +123,15 @@ def sim_one(name, asof=None, scale=1.0, day=None):
         if row:
             proj = json.loads(row[0])
         marks = dict(proj.get("marks") or {})
-        ctx_last = _last_close_from_ctx(asof)
         syms = set(marks) | set(proj.get("positions") or {})
         for t in e.current_target.get("targets", []):
             syms.add(t["symbol"])
         for o in e.orders.values():
             if o["state"] in ("open", "pending"):
                 syms.add(o["symbol"])
+
+        raw_close = _raw_close_map(asof, syms)
+        ctx_last = {}
 
         def px(k):
             if marks.get(k):
@@ -115,9 +142,23 @@ def sim_one(name, asof=None, scale=1.0, day=None):
             for o in e.orders.values():
                 if o["symbol"] == k and o.get("ref_price"):
                     return o["ref_price"]
+            if raw_close.get(k):
+                return raw_close[k]
+            # 最后一路：ctx 日线（后复权，偏高）——懒加载整份 ctx，只在真需要时才读
+            if not ctx_last:
+                ctx_last.update(_last_close_from_ctx(asof))
             return ctx_last.get(k)
 
         missing = [k for k in syms if not px(k)]
+        # 哪些标的的价来自 ctx 后复权兜底（口径偏差来源，读结果的人要知道）
+        ctx_fallback = sorted(k for k in syms
+                              if not marks.get(k)
+                              and not (proj.get("positions") or {}).get(k, {}).get("last_price")
+                              and not any(o["symbol"] == k and o.get("ref_price") for o in e.orders.values())
+                              and not raw_close.get(k) and ctx_last.get(k))
+        raw_used = sorted(k for k in syms if k in raw_close and not marks.get(k)
+                          and not (proj.get("positions") or {}).get(k, {}).get("last_price")
+                          and not any(o["symbol"] == k and o.get("ref_price") for o in e.orders.values()))
 
         def mk(ts):
             bars = []
@@ -132,6 +173,7 @@ def sim_one(name, asof=None, scale=1.0, day=None):
 
         out = {"ledger": name, "day": day, "scale": scale, "asof": asof,
                "syms": len(syms), "missing_marks": missing,
+               "price_from_cache_bars": raw_used, "ctx_fallback_syms": ctx_fallback,
                "open_orders_before": len([o for o in e.orders.values()
                                           if o["state"] in ("open", "pending")])}
         min_cash = e.cash
@@ -257,7 +299,10 @@ def main():
               f"cash={r['cash_end']:.0f} min={r['min_cash']:.0f} fills={r['fills']} "
               f"created={r['orders_created']} open_after={r['open_orders_after']} "
               f"icash={r['insufficient_cash_expiries']} neg={r['negative_cash']} "
-              f"miss={r['missing_marks']}" + (f"  # {r['note']}" if r.get("note") else ""))
+              f"miss={r['missing_marks']}"
+              + (f" raw_px={len(r['price_from_cache_bars'])}" if r.get("price_from_cache_bars") else "")
+              + (f" ctx_fallback={r['ctx_fallback_syms']}" if r.get("ctx_fallback_syms") else "")
+              + (f"  # {r['note']}" if r.get("note") else ""))
     print(f"\n合计 {len(res)} 账本，异常 {len(bad)}")
 
 
