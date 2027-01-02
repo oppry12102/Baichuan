@@ -1499,3 +1499,35 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - **不变量（备档，供将来 `ctx_cum_anchor` 加逐股 Δ 时用）**：`cum` 单调 ≥1 → 窗口滑动造成的水平跳变**只可能为负**。旧版 `roll_shock`（5c41）把「新末根恰是除权日」（正常复权、交集日不变、只有末根自己乘因子，正号）数成冲击，60 asof 里 5 个假阳性；**正号一律不是锚跳变**。
 - **本口改动**：README §3 `bars` 行、`health_check.py` `ctx_cum_anchor` tip 文案改为「永久消失、不是延后一根；跳变发生在除权日成为首根那天」；`test_ctx_cum_anchor` 新增 **D**（左端 L 从 0 滑到 k+1：L<k 末根 cum=F；L=k 跳 1/F−1；L=k+1 出窗不跳）。`adjusted_view`/`build_ctx` 不动。
 - **01-04 读法**：01-04 settle 后 `ctx_cum_anchor` 的 anchor 滑到 2025-09-08；sz000408/sz300760 的 cum **不应**再变（已在上两日跳过）；若 health 将来加逐股 Δ，只见负号。
+
+## §50 a1de #6430 复核 81e082b 通过 + B（selected_sources 被旧快照盖回）+ C（refresh 调用点无用例）→ 全修（2027-01-03 00:0x–00:1x CST，commit 见 git）
+
+### A. 复核结论（a1de）
+- 81e082b **通过**：37/37 rc=0、`prod_write_audit` 生产写尝试 0、W8 读法核过、独立探针 3 支 + 独立变异 A–D（B/C 两变异红 = W8 有分辨力；**D「真值判断换 `"cache_guard" in latest`」0 红存活**，极低：磁盘 guard 恒非空，备档不修）。
+- 3460afe **通过**：sz000408 1.050386→1.030764（−1.868%）、sh600989 k=1 −1.581% 独立复算一致；test D 换「首根因子延后一根」错误模型 → L=k 应 9.0 实 10.125 → 能分辨。
+
+### B. 新缺陷（中-低，既有，只丢可观测性）：栅栏只护住 cache_guard，`selected_sources` 仍被同一份旧快照整份盖回
+- `assess_ready_source` 的 `report["selected_sources"] = _selected_sources(merged)` 是取数期的 merged 快照；81e082b 的 `keep_disk_cache_guard=True` 只换 cache_guard，来源图仍整份覆盖 latest。同进程另一线程（settle 的 `ensure_bars → _record_cache_events → _sync_health_from_events`）期间写进 latest 的 `selected_sources[sym][day]` 因此丢失 → health 来源图与 cache/bars、journal 脱节；`source_counts_on_health_date` 随之错。
+- 确定性复现（a1de `probe_selected_sources_clobber.py`，本口在 base 副本复跑）：T1=assess('mkt') 整批超时、卡在写循环后的 sina 钩子；T2=ensure_bars([S2]) 真跑（d093/10→mkt/12 source_change + fill）→ 磁盘 mid `{DP: mkt, D: mkt}`、guard `['source_change','fill']` 保住；放行 T1 → **final `{DP: d093}`**（退回旧快照），cache/bars 仍 mkt、journal 2 行。
+- 读者面：`src/market.py` 内 `_sync_health_from_events`（读 latest 作底，下次同步会把它修正）与 `refresh_source_audit`（取数后才读 old，窗口小）；health/web 不读。只影响 health 文件里的来源图与计数。
+
+### 修法（a1de 建议 8 行，本口实施 + 锁内重读 + 连带修 W8 wrapper）
+- `write_sources_health(report, keep_disk_cache_guard=False, selected_sources_syms=None)`：传了 syms 就在**同一把全局锁内**（`_bars_file_lock() → _HEALTH_LOCK`）用 `_selected_sources({s: load_local_bars(s) for s in sorted(set(syms))})` 从磁盘重读；`load_local_bars` 按 mtime/size 失效进程内缓存，本函数自己刚落的盘也在里面。不传（`_sync_health_from_events` / 测试 / 其它调用方）行为不变。
+- `assess_ready_source` 传 `selected_sources_syms=syms`（universe ∪ 指数）。`refresh_source_audit` 不传：它的 `old` 在取数**之后**才读，`selected_sources=old.get(...)` 已是最新，窗口只有「读完 old → 写回」几毫秒，且 cache_guard 栅栏已覆盖该窗口。
+- `load_local_bars` 只取进程内 `_LOCK`、不取标的 flock → 在全局锁内调用不违反「持全局锁不等标的锁」的锁序约定。
+- **连带（a1de ⚠）**：W8 `test_fence_has_teeth` 的 `no_fence(report, keep_disk_cache_guard=False)` 是定长签名 → 任何给 `write_sources_health` 加 kwarg 都会 TypeError。已改 `**kw` 透传。
+
+### 回归（`tools/test_health_cache_guard_fence.py` 2 → 8 例，全部确定性编排、不靠 sleep）
+- **W9** `test_selected_sources_fence`：a1de 探针收编；断言 mid `{DP: mkt, D: mkt}` + guard `['source_change','fill']`、final `selected_sources[S2] == cache/bars`、`source_counts_on_health_date == {d093:1, mkt:1}`、journal 含 source_change+fill。
+- **W9 teeth**：调用点丢掉 `selected_sources_syms` → final 必须退回 `{DP: d093}`（cache_guard 栅栏不受影响）。
+- **W9b** `test_selected_sources_reread_under_lock`：重读必须在全局锁内。T1 卡在 `write_sources_health` 的重读里（按 T1 线程对象 + sina 钩子后 arm 识别「下一次 load = 重读」；fetch 跑在池线程所以不能按 ident 卡，但 `write_sources_health` 在调用线程上跑，按线程对象卡是安全的）；T2=ensure_bars([S2]) → 其 cache/bars 写入（标的锁）应完成、**flog/health 同步（全局锁）必须被挡** → `th2.is_alive()`。
+- **W9b teeth**：猴子补丁把重读搬到锁外 → T2 必须畅通跑完。
+- **W8b** `test_refresh_audit_fence`（a1de 探针 `probe_refresh_audit_fence.py` 收编）：`C.read_json` 包装器卡住 refresh 取数后的 health 读；T2 `_record_cache_events([same_value])` 0→1；放行 → latest 与每日档案都必须仍 1。**teeth**：refresh 调用点退回默认 → 必须回 0。
+- **源码变异（副本 copy_p）**：m1 调用点丢 kwarg / m2 fence 体 `if False` / **m3 重读搬到锁外（W9b 杀）** / m4 refresh 调用点退回默认（W8b 杀）/ m5 assess 调用点丢 keep_disk_cache_guard（W8 杀）/ m6 只重读 1 只 / m8 重读不读盘 —— **全 rc=1**；m7 `use_mem=False` 语义等价 **存活（正确）**。
+- **37/37 `tools/test_*.py` rc=0**（宿主机版 `prod_write_audit` 逐个拦：**生产写尝试 0**；a1de 原脚本硬编码容器路径 `/data/share/stock-live/src`，宿主机跑需改 SL，副本 `workspace/tmp/prod_write_audit_host.py`）。副本 32/32 + 5 例环境性（无 cache/state/tq 快照）在生产各自 tempdir 过。
+- 生产不变量前后同：journal **bc69a06d64e5adc9**（1534 行）/ flog **fc478976a60cc3d0** / sources_health **be8387da2530cce8** / mother_curve **5453e511c63f5155** / weights **4668b2626df071f3**。
+
+### 01-04 读法
+- 首触 assess('mkt') 后：`selected_sources` 12-23..12-29==mkt、12-21/22 仍 d093（窗口外）、12-23..12-30 amount 非空；即使并发也不会被抹回旧值（若仍见回退，先看 `last_events`/journal 对照）。
+- `source_counts_on_health_date` 应与 cache/bars 在 health.date 的 src 计数一致（当前 12-31：mkt 217 / d093 2，含窗外历史符号）。
+备份 `ops/backups/selected-sources-fence-20270102T160735Z/`（market.py / test / docs 改动前）；证据 `share/a94c/evidence/a1de_6430_selected_sources_fence_2027-01-02/`（rc_list、prod_audit、37 份日志）。
