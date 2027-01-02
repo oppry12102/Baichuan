@@ -4,7 +4,11 @@
 
 背景：`_LOCK` 只在单进程内生效、且只包住单次 load / save。引擎与研究工具并发跑时，两个进程各自
 load→merge→save 同一个 cache/bars/<sym>.json 会**丢更新**——生产实测 sh600309 2018-08-06：
-journal 记 mkt/47.05，cache 现值却是 d093/47.04（12:58 的整表重抓把 07:54 写入的值盖了回去）。
+journal 07:54:07 记 d093→mkt 47.05，cache 现值却是 d093/47.04，之后 journal 再无该 (sym,day) 行、flog.cache_changes 也无。
+归因（2027-01-02 复核 e62e mail#5726 §三后修正）：**丢更新发生在 07:54 同批并发**——窄窗口回测（end=历史日 →
+_merge_source_maps 对 day==end 取 mkt/47.05）与正常尾部刷新各自在取数前读盘、无锁整文件写回；正常线程的旧快照里
+仍是 d093/47.04，合并 d093/47.04 = refresh（不进 journal、不进 cache_changes），save 整文件盖回。12:58 那批只是把
+已是 d093/47.04 的文件又 refresh 了一遍，不是肇事者（若 07:54 真落了盘，12:58 必留 source_change 行）。V 钉住这条序列。
 另外同源但值变了原先记 kind="refresh"，而 _record_cache_events 会把 refresh 丢掉 → 静默改值。
 
 覆盖：
@@ -31,6 +35,9 @@ journal 记 mkt/47.05，cache 现值却是 d093/47.04（12:58 的整表重抓把
   S **floor 与 need_start 的三种关系**（F2）：need_start 晚于指数末日 → 回退 need_start；早于指数首日 →
     指数首日（日历本身没有 2015–2016，不是缺口；抬到指数首日才不会每票整表回 2015）；生产口径 2017-01-03 不变。
   T **日历读失败不缓存**（F3）：异常路径直接返回 need_start 且不写缓存，之后日历恢复要能算出真 floor。
+  V **生产序列复现**（e62e mail#5726 §三）：窄窗口（end=历史日，mkt 优先）先写 mkt/47.05 → 正常窗口（历史日 d093 优先）
+    后到 47.04。锁前：后到者用取数前旧快照（d093/47.04）合并 → refresh 静默盖回；锁后：锁内重读拿到 mkt/47.05 →
+    必须记 source_change mkt→d093（journal + cache_changes 可见），且磁盘末值 == journal 末行 close。
 隔离 tempdir，零生产读写、无网络。
 """
 import contextlib
@@ -667,6 +674,49 @@ def test_t_floor_read_failure_not_cached():
     return {"fail": f, "recovered": f2}
 
 
+def test_v_narrow_window_then_normal_window_is_visible():
+    """e62e mail#5726 §三：生产 sh600309 2018-08-06 的丢更新不是 12:58 整表重抓，而是 07:54 同批并发——
+    窄窗口回测线程（end=历史日 → mkt 优先）在**本线程取数期间**把 mkt/47.05 落盘；本线程（正常窗口，历史日 d093 优先）
+    若用取数前旧快照（d093/47.04）合并 d093/47.04 → refresh 静默盖回、无 journal 行（锁前实况）。
+    锁后：锁内重读拿到 mkt/47.05 → 必须记 source_change mkt→d093（journal + cache_changes 可见），磁盘末值 == journal 末行。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-v-") as td:
+        _fresh(td)
+        C.BASE = td
+        HIST = "2099-01-05"                      # 历史日（< end），正常窗口里 d093 优先
+        M.save_local_bars(SYM, {HIST: daily(HIST, 47.04, src="d093")})
+        path = os.path.join(td, "cache", "bars", f"{SYM}.json")
+        old = M.fetch_remote_pair
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            assert end == "2099-01-07", (start, end)
+            # 模拟「取数期间」并发窄窗口回测线程（end=HIST，day==end → mkt 优先）整文件写回 mkt/47.05 并落 journal
+            d = json.load(open(path, encoding="utf-8"))
+            d["bars"][HIST] = daily(HIST, 47.05, src="mkt")
+            C.atomic_write_json(path, d)
+            M._append_journal_rows([{"day": HIST, "at": "2099-01-01T00:00:00", "kind": "source_change", "symbol": sym,
+                                     "from_src": "d093", "to_src": "mkt", "previous_close": 47.04, "close": 47.05}])
+            return ({"2099-01-07": daily("2099-01-07", 11.0, src="d093"), HIST: daily(HIST, 47.04, src="d093")},
+                    {"selected": "d093", "errors": {}},
+                    {"d093": {HIST: daily(HIST, 47.04, src="d093"), "2099-01-07": daily("2099-01-07", 11.0, src="d093")},
+                     "mkt": {}})
+        M.fetch_remote_pair = fetch
+        try:
+            flog = {}
+            M._update_one_symbol(SYM, "2099-01-01", "2099-01-07", CFG, force=True, fetch_log=flog)
+            disk = M.load_local_bars(SYM, use_mem=False)[HIST]
+            assert disk["src"] == "d093" and disk["close"] == 47.04, disk          # 最终值 d093 优先（历史日）没错
+            chg = [e for e in flog[SYM]["cache_changes"] if e.get("day") == HIST and e.get("kind") != "protected_official"]
+            # 关键：这次覆盖必须**可见**——锁内重读看到 mkt/47.05 → source_change mkt→d093，而不是 refresh 静默
+            assert [e["kind"] for e in chg] == ["source_change"], chg
+            assert (chg[0]["from_src"], chg[0]["to_src"], chg[0].get("previous_close"), chg[0].get("close")) == ("mkt", "d093", 47.05, 47.04), chg
+            j = [e for e in _journal(td) if e.get("day") == HIST and e.get("kind") == "source_change"]
+            got = [(e["from_src"], e["to_src"], e.get("close")) for e in j]
+            assert got == [("d093", "mkt", 47.05), ("mkt", "d093", 47.04)], got      # 并发者的行 + 本线程的行，顺序 = 真实合并顺序
+            assert abs(float(j[-1]["close"]) - float(disk["close"])) < 1e-9, (j[-1], disk)   # journal 末行 == 磁盘
+        finally:
+            M.fetch_remote_pair = old
+    return {"journal": got, "disk": (disk["src"], disk["close"])}
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -688,6 +738,7 @@ if __name__ == "__main__":
                      ("q_same_value_abs_floor", test_q_same_value_tolerance_abs_floor),
                      ("r_floor_cache_key_has_base", test_r_floor_cache_key_includes_base),
                      ("s_floor_not_before_need_start", test_s_floor_not_before_need_start),
-                     ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached)):
+                     ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached),
+                     ("v_narrow_then_normal_visible", test_v_narrow_window_then_normal_window_is_visible)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))

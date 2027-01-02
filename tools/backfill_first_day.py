@@ -6,7 +6,8 @@
 state/bars_fetch_log.json 的该只条目没有 first_day 的标的。
 判据（与 src/market.py::_confirmed_first_day 同）：用 20 天小窗口抓
 [history_start, local_min + 20 天]，两源（mkt ∪ d093）并集最早日 == 本地最早日，
-且无「可疑失败」（非 404 的抓取错误）→ 认定该日就是上市首日，写进 flog.first_day。
+且无「可疑失败」（非 404 的抓取错误）→ 认定该日就是「自 floor 起两源可达最早日」（window-bound，a1de #5752 B），
+写进 flog.first_day + first_day_floor（floor 变了自动失效）。
 - 只写 state/bars_fetch_log.json（全局锁内重读—改—写）；不写 cache/bars / journal / sources_health。
 - 默认 dry-run；--apply 才落盘。
 - 也可 `--from-evidence <json>` 离线回填（用先前核验结果，不再联网）。
@@ -47,7 +48,7 @@ def main():
     cfg = C.load_config()
     hs = cfg["data"]["history_start"]
     idx = cfg["universe"]["index_symbol"]
-    floor = min(M.load_local_bars(idx, use_mem=False))
+    floor = str(M._history_floor(hs, cfg))     # 与 src/market.py 同一口径（= need_start 起本地指数首个交易日）
     flog = json.load(open(os.path.join(BASE, "state", "bars_fetch_log.json"), encoding="utf-8"))
     syms = sorted(f[:-5] for f in os.listdir(os.path.join(BASE, "cache", "bars")) if f.endswith(".json"))
     todo = []
@@ -94,6 +95,7 @@ def main():
                 if ent.get("first_day"):
                     continue
                 ent["first_day"] = fd
+                ent["first_day_floor"] = floor          # 与 src/market.py 同：floor 变了自动失效（a1de #5752 B）
                 n += 1
             M._save_fetch_log(disk)
         out["written"] = n

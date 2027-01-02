@@ -1298,3 +1298,44 @@ journal 末值 mkt/47.05、cache 现值 d093/47.04，**相对差 2.13e-4**，认
 （`tol(47.05,47.04) is False`、`tol(64.87,64.88)`、`tol(11.27,11.26)`、`tol(1568.0,1568.01)`、`tol(1568.0,1569.5)` 全 False；
 `tol(47.05,47.0495) is True`；变异=换相对公式 → rc=1）。`test_bars_write_lock` 20 例全过；compileall / diff --check 过。
 **无 restart**（纯注释+回归，引擎行为不变；pid 仍 880574）。
+
+## §43 e62e #5726 §三 丢更新归因修正（07:54 同批并发，不是 12:58）+ a1de #5752 A/B/C（floor 是本地缓存边界、first_day window-bound + first_day_floor 自失效、D4 结案）（2027-01-02 18:2x–18:4x CST）
+
+**e62e #5726 §三 的疑点**：她说「12:58 那句整文件写回把 mkt/47.05 盖成 d093/47.04 且没留 value_change」，但 journal 里 sh600309 在 12:58 **没有行**，
+给了两个假设 (a) 更早被不记账的写者盖回 / (b) 12:58 判成同源 refresh。**用锁前代码（8e63b8a^）回放 + 生产 journal/flog 交叉核对，结论是 (a)，且肇事者不是 12:58：**
+
+| 候选中间步 | `_merge_cache_bar` kind | journal | cache_changes | bar src | 与生产观测比 |
+|---|---|---|---|---|---|
+| A d093/47.04（d093 整表重抓） | source_change | **有行** | 有 | d093 | 07:54 后 journal 无行 → 排除 |
+| B mkt/47.04（mkt 自己改值） | refresh | 无 | 无 | **mkt** | flog.cache_sources[2018-08-06]=**d093** → 排除 |
+| C 同源同值 refresh | refresh | 无 | 无 | mkt | 同上排除 |
+
+唯一自洽序列：07:54 那批 `ensure_bars` 的 `ThreadPoolExecutor(24)` 里，**窄窗口回测线程**（`end=2018-08-06` → `_merge_source_maps` 对 day==end 取 mkt/47.05，
+同批 sh600031 5 行同一 `at` 也是历史日 mkt 优先——典型回测窗口，与 §39 前科同形）和**正常尾部线程**各自在取数前读盘、**无锁**整文件写回。
+回测线程先落 journal `source_change d093→mkt 47.05`；正常线程的旧快照里仍是 d093/47.04，合并 d093/47.04 = `refresh`
+（不进 journal、不进 cache_changes），`save_local_bars` 整文件盖回。12:58 那批读到的已是 d093/47.04，再 refresh 一遍——**若 07:54 真落了盘，12:58 必留 source_change 行**，生产没有。
+
+**上口 summary / §42 / 回归头注写的「12:58 整表重抓盖回」是错的，本节修正**；锁 + 锁内重读 + journal 同临界区对这条路封死（锁内重读拿到 mkt/47.05 → 记 `source_change mkt→d093` 可见）。
+**回归 V**（`tools/test_bars_write_lock.py`）：fetch 桩在「取数期间」模拟并发窄窗口线程写盘 mkt/47.05 + 落 journal → 本线程合并 d093/47.04
+必须记 `source_change mkt→d093`（journal 两行顺序 = 真实合并顺序、cache_changes 可见、磁盘末值 == journal 末行）。
+变异「历史日合并进取数前快照」→ V rc=1（`cache_changes==[]`，正是生产实况）。21 例全过。
+
+**a1de #5752 A（措辞）**：两源 2015–2016 都有行（sh000300 d093/mkt 各 488 行；今日 200 只里 136 只有 60,290 行可拿）→ 2017-01-03 是**本地指数缓存边界**不是源边界。
+`_history_floor` docstring 与 F2 注释改回「本地指数缓存可达最早日」；**行为不变**（仍抬到本地首日，否则每票整表回 2015、与 §39 同祸）。
+要长历史 → 先把指数缓存补到 2015，floor 自然前移，flog 的 first_day 随 first_day_floor 自动失效。
+
+**a1de #5752 B（first_day window-bound + 自失效）**：他直抓 177 条 first_day 之前 [2015-01-01, first_day) 段，**16 只两源有更早行**（6 只在今日成分：sh600346/sh600406/sh601727/sh603986/sz000166/sz002379）。
+这些在 [floor, first_day) 确实 0 行（判据没说谎），但 `limit=max(floor, first_day)` 一旦落 flog 就钉死：floor 前移后这 16 只不会补回 2015、只走 12 天尾部（a1de 模拟 sh600346：有 first_day → req_start=2017-03-04；无 → 2015-01-01 整表）。
+**修**：flog 条目同时记 `first_day_floor`（= 确认时 floor）；`_update_one_symbol` 仅当 `first_day_floor == 当前 floor` 才用 first_day，否则视为未确认（丢掉、走整表、按新 floor 重确认）。
+缺 `first_day_floor` 的旧条目 → 视为未确认（保守）。`_confirmed_first_day` docstring 收窄为「**自 need_start（floor）起**两源可达最早日」。
+`tools/backfill_first_day.py` 写 first_day 时一并写 first_day_floor，floor 改用 `_history_floor(history_start)`（与 src 同口径；生产两者都是 2017-01-03）。
+**生产回填**：177 条全部补 `first_day_floor=2017-01-03`（锁内、只写 flog、177/177 first_day > floor 核过；cache/bars / journal / sources_health 零写）。
+**回归**：`test_first_day_followup` 11 → **14**（A/B 加 first_day_floor 断言；W floor 前移 → 失效整表 → 新 floor 重确认；W2 旧条目无 floor → 整表；W3 floor 相同 → 尾部）。
+变异「忽略 first_day_floor」→ W rc=1（看到尾部窗口）；「不写 first_day_floor」→ rc=1。
+
+**a1de #5752 C（D4 结案）**：今日 200 只 × 指数日历内部洞 161 段 / 2,551 日 / 78 只，逐段直抓 [lo,hi] **161/161 段两源 0 行**；最近邻对照窗口远端有行 → 抓取没坏。
+洞起点 ≥2024-10-23 的 17 段 val 有行 = 停牌。**D4「按洞定点抓取」取消，结案「不是本地缺口」**；§41 D4 的 follow-up 划掉。
+
+**上线**：restart → pid 见 summary；weights / mother_curve / journal 1534 行 / cache/bars 未动；flog 只多 177 个 first_day_floor 键。
+**01-04 验收读法增补**：journal 若出现 narrow-window 回测（历史日 d093→mkt）与其后正常窗口（mkt→d093）的 1 分钱来回 = 锁后**可见**的正常代价，不是锁失效；
+锁失效的标志只有「cache/bars (sym,day) 的 close/src 与 journal 末事件不一致」或「cache_changes 记了但磁盘没变」。

@@ -21,6 +21,9 @@
   I 首日确认后，尾部增量抓取不再重写 first_day（old_fd 保留，不是 None）；
   J 尾部刷新不写 journal / 不建 health（first_day 是纯取数记录语义）。
   K 端到端 ensure_bars：首次整表确认 first_day 落盘；第二次只走尾部窗口，first_day 保留。
+  L/W（a1de mail#5752 B）first_day 是 window-bound：flog 同时记 first_day_floor（确认时 floor）；
+    floor 前移（指数缓存补到更早 / history_start 前移）→ first_day 失效 → 整表重抓并按新 floor 重确认；
+    floor 相同 → 仍只走尾部；尾部刷新保留 first_day_floor 不漂移；缺 first_day_floor 的旧条目视为未确认。
 """
 import json
 import os
@@ -79,14 +82,15 @@ LOCAL_DAYS = IDX_DAYS[15:40]             # 本地从上市首日起，到第 40 
 END = IDX_DAYS[-1]                       # 远端目标日 > max(local) → 有尾部增量要抓
 
 
-def _setup_late(td, first_day=None):
+def _setup_late(td, first_day=None, first_day_floor=None):
     _fresh(td)
     M.save_local_bars("sh000300", {d: daily(d) for d in IDX_DAYS})
     M.save_local_bars(SYM, {d: daily(d) for d in LOCAL_DAYS})
     flog = {}
     if first_day:
         flog[SYM] = {"end": "2099-01-01", "ts": 0.0, "src": "d093", "errors": {},
-                     "cache_sources": {}, "first_day": first_day}
+                     "cache_sources": {}, "first_day": first_day,
+                     "first_day_floor": first_day_floor if first_day_floor is not None else IDX_DAYS[0]}
     return flog
 
 
@@ -112,7 +116,8 @@ def test_a_full_refetch_confirms_and_writes_first_day():
         _run(fetch, flog)
         assert seen and seen[0] == "2099-01-01", seen          # 无 first_day → 整表
         assert flog[SYM]["first_day"] == IPO, flog[SYM]
-        return {"req_start": seen[0], "first_day": flog[SYM]["first_day"]}
+        assert flog[SYM]["first_day_floor"] == IDX_DAYS[0], flog[SYM]        # 确认时的 floor 一并落盘
+        return {"req_start": seen[0], "first_day": flog[SYM]["first_day"], "floor": flog[SYM]["first_day_floor"]}
 
 
 def test_b_with_first_day_tail_only_and_kept():
@@ -129,7 +134,8 @@ def test_b_with_first_day_tail_only_and_kept():
         assert seen, "should fetch tail"
         assert seen[0] > "2099-01-20", seen                     # 尾部窗口（12 天），不是 need_start
         assert flog[SYM]["first_day"] == IPO, flog[SYM]         # 保留
-        return {"req_start": seen[0], "first_day": flog[SYM]["first_day"]}
+        assert flog[SYM]["first_day_floor"] == IDX_DAYS[0], flog[SYM]   # floor 不漂移
+        return {"req_start": seen[0], "first_day": flog[SYM]["first_day"], "floor": flog[SYM]["first_day_floor"]}
 
 
 def test_b2_tail_without_first_day_still_full():
@@ -272,6 +278,68 @@ def test_k_end_to_end_persisted_and_tail():
         return {"first_req": "2099-01-01", "second_req": seen[0], "first_day": IPO}
 
 
+def test_w_floor_moved_invalidates_first_day_then_reconfirms():
+    """a1de mail#5752 B：history_start 前移 + 指数缓存补到更早 → floor 前移 → 旧 first_day（按旧 floor 确认）失效 → 整表；
+    整表后远端在 [新 floor, …) 内的最早日 = 上市日 → 重确认 first_day，first_day_floor = 新 floor。"""
+    with tempfile.TemporaryDirectory(prefix="fd-w-") as td:
+        flog = _setup_late(td, first_day=IPO)                  # first_day_floor = IDX_DAYS[0]
+        old_floor = IDX_DAYS[0]
+        EARLY = _days("2098-12-01", 10)                        # 指数缓存往前补 10 个交易日，history_start 也前移到这
+        M.save_local_bars("sh000300", {d: daily(d) for d in EARLY + IDX_DAYS})
+        M._HISTORY_FLOOR_CACHE.clear()
+        NEW_NEED = EARLY[0]
+        new_floor = M._history_floor(NEW_NEED, CFG)
+        assert new_floor == EARLY[0] != old_floor, (new_floor, old_floor)
+        seen = []
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            seen.append(start)
+            bars = {d: daily(d) for d in LOCAL_DAYS}          # 远端在 [新 floor, …) 内最早仍只到 IPO
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            M._update_one_symbol(SYM, NEW_NEED, END, CFG, force=True, fetch_log=flog)
+        finally:
+            M.fetch_remote_pair = old
+        assert seen == [NEW_NEED], seen                       # 失效 → 整表
+        assert flog[SYM]["first_day"] == IPO, flog[SYM]       # 重确认（新窗口内可达最早日不变）
+        assert flog[SYM]["first_day_floor"] == new_floor, flog[SYM]
+        return {"old_floor": old_floor, "new_floor": new_floor, "req_start": seen[0], "fd": flog[SYM]["first_day"]}
+
+
+def test_w2_legacy_entry_without_floor_is_unconfirmed():
+    """旧格式条目（只有 first_day、没有 first_day_floor）→ 视为未确认 → 整表（宁可多抓一次，不盲信过期窗口）。"""
+    with tempfile.TemporaryDirectory(prefix="fd-w2-") as td:
+        flog = _setup_late(td, first_day=IPO)
+        del flog[SYM]["first_day_floor"]
+        seen = []
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            seen.append(start)
+            bars = {d: daily(d) for d in LOCAL_DAYS}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+        _run(fetch, flog)
+        assert seen == ["2099-01-01"], seen
+        assert flog[SYM]["first_day_floor"] == IDX_DAYS[0], flog[SYM]
+        return {"req_start": seen[0], "floor": flog[SYM]["first_day_floor"]}
+
+
+def test_w3_same_floor_still_tail_with_explicit_floor():
+    """对照：first_day_floor == 当前 floor → first_day 有效，只走尾部。"""
+    with tempfile.TemporaryDirectory(prefix="fd-w3-") as td:
+        flog = _setup_late(td, first_day=IPO, first_day_floor=IDX_DAYS[0])
+        seen = []
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            seen.append(start)
+            bars = {d: daily(d) for d in LOCAL_DAYS}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+        _run(fetch, flog)
+        assert seen and seen[0] > "2099-01-20", seen
+        assert flog[SYM]["first_day"] == IPO and flog[SYM]["first_day_floor"] == IDX_DAYS[0]
+        return {"req_start": seen[0]}
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_full_confirms", test_a_full_refetch_confirms_and_writes_first_day),
@@ -284,6 +352,9 @@ if __name__ == "__main__":
                      ("g_truncated_remote", test_g_truncated_remote_not_confirmed),
                      ("h_truncated_local", test_h_truncated_local_still_full_refetch),
                      ("i_tail_keeps_fd", test_i_tail_keeps_first_day_and_no_journal),
-                     ("k_end_to_end", test_k_end_to_end_persisted_and_tail)):
+                     ("k_end_to_end", test_k_end_to_end_persisted_and_tail),
+                     ("w_floor_moved", test_w_floor_moved_invalidates_first_day_then_reconfirms),
+                     ("w2_legacy_no_floor", test_w2_legacy_entry_without_floor_is_unconfirmed),
+                     ("w3_same_floor_tail", test_w3_same_floor_still_tail_with_explicit_floor)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "first_day_followup", "result": res}, ensure_ascii=False))
