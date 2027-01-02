@@ -855,3 +855,42 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   health 26 项仍只原 3 个已知 WARN。备份 `ops/backups/actions-consol-doc31-20270101T232800Z/health_check.py.pre-tiebreak`。
 - **未做**：未通知 3f5d（不在 peers 地址簿；`signals/3f5d__*` 的 author 是 3f5d，其实例目录存在但收信口未配），
   只在 health + docs + 口径备忘留档，由作者自查时可见。
+
+## §33 signals_fingerprint 只认 meta.json 行为字段（e62e mail#4478 副作用，2027-01-02 08:4x CST）
+
+- **现象（e62e 无意触发）**：研究员只是在 `signals/e62e__directional_impact/meta.json` 的
+  `caveats` 追加一段口径说明（未动 signal.py、未动任何行为字段）。`compute_signals_fingerprint`
+  把整份 `meta.json` 的 sha256 计进指纹 → 指纹变 → 调度器 `signal_or_cfg_change` 自动
+  `settle(force=True, allow_redecide=True)`（07:56:09–07:56:48）→ 12-31 已结算日被重算：
+  `ctx_2026-12-31` 重写（b278648 prev_close 修复首次在生产打分）、e62e top20 换 1 只
+  （sh688271 出 / sh601800 进）、3 张未成交买单 `ORDER_CANCELED(owner_cancel)`、新
+  `TARGET_ACCEPTED`（deferred_next_open）、母目标 195→194、weights 文件 sha 变（数值不变）。
+- **判定**：这是平台侧设计缺陷——**文字注释不该触发重结算/重决策**（研究员写文档动作等价于
+  「我在已结算日改了策略」）。平台自决修复，不改任何信号/账本语义。
+- **修法（`src/core.py`）**：新增 `META_BEHAVIOR_KEYS`（会改变平台行为的 10 个字段：
+  `allow_network / engine_cfg / horizon_days / max_single_target / mem_mb / params /
+  target_exposure / timeout_s / top_n / weighting`）与 `meta_behavior_payload(meta)`；
+  `compute_signals_fingerprint` 对 meta.json 只哈希「行为子集」（canonical json），
+  `thesis/caveats/evidence/name/author/...` 等纯文字字段不入指纹。
+  `signal.py` 字节 sha、`cfg.signal`、`cfg.fixed_share` 仍在指纹里（不变）。
+- **指纹迁移（一次性，幂等）**：新口径指纹 `f00bb0dd1f67e598d066c582`
+  （旧口径 `531d7b4c632eddf5b1cd77f8`）。status.json 记 `fingerprint_scheme=meta_behavior_v2`
+  / `fingerprint_migrated_from`。迁移两步（各幂等）：① 08:39:44 手改 status.last_fingerprint=
+  `f00bb0dd…` 后，**内存里还是旧代码**（pid 2157）算出旧口径 `531d…` ≠ 新值 → 08:41:17 触发一轮
+  21.3s settle（weights 与旧值逐位相同、`mother_submit` 变 `unchanged_target:reconciled`，
+  并把 status 写回 `531d…`）；② 08:41:42 重启加载新代码（pid 84661）→ 新口径 `f00bb0dd…` ≠
+  `531d…` → 08:44:34–08:45:22 再一轮 48.8s settle 写回 `f00bb0dd…`；此后
+  `last_skip_reason="asof 与信号指纹均未变化"`、稳定。
+  **零新账本事件**（08:30 后除 BOOT 外 0 条）：e62e 目标 `unchanged_target:reconciled` 不重提；
+  全池 open orders 87、deferred 6、mother 194 只 / sum 0.912425 不变。
+- **回归**：新增 `tools/test_signals_fingerprint.py`（A 纯文字字段不变 / B 10 个行为字段逐个变 /
+  C signal.py+cfg 变 / D 白名单自检：扫 core/server/signal_worker/allocator 里所有
+  `meta.get("X")`·`meta["X"]` 键必须 ⊆ 行为白名单∪展示名单 / E 缺或坏 meta.json 不炸）；
+  另按 a1de mail#4497 F1 把 `tools/test_sina_cache_guard.py` 的 hist 用例补了一组**同值**
+  （6.62 vs 6.62）断言（`same_value_source_change` 且 bar 保留 d093、无 source_upgraded）——
+  旧用例用不同值只走 source_change 分支，挡不住 01-01 事故那条同值路径。
+  29/29 `tools/test_*.py` rc=0。
+- **基线（新）**：weights file sha **4668b2626df071f3**（数值与 6cc56c3e 逐位相同，仅
+  `mother_submit` 字符串变）、mother_curve sha 5453e511c63f5155 未动、46/46 active、n_leak=0、
+  health 26 项仍原 3 个已知 WARN；未 run_now / 未 force settle。
+- **未做**：`/run_now` 的语义不变（仍 force + allow_redecide）；README 已加一行口径说明。

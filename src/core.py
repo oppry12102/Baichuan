@@ -666,6 +666,23 @@ def select_weights_prev(wdoc, asof):
     return (wdoc or {}).get("weights") or {}
 
 
+# meta.json 里「会影响打分 / 选股 / 子引擎行为」的字段白名单（唯一事实来源）。
+# 只有这些字段变化才进 signals_fingerprint → 触发重结算 + 重决策；
+# thesis / caveats / evidence / point_in_time 等纯文字注释不入指纹
+# （2027-01-02 e62e mail#4478：给已结算信号补一句 caveats 曾触发 12-31 目标重提 + 撤单）。
+# 新增会被代码读取的 meta 字段时必须同步加进这里（tools/test_signals_fingerprint.py
+# 会扫 src/ 里所有 meta.get/["..."] 键并断言 ⊆ 本白名单 ∪ _META_DISPLAY_ONLY）。
+META_BEHAVIOR_KEYS = ("allow_network", "engine_cfg", "horizon_days", "max_single_target",
+                      "mem_mb", "params", "target_exposure", "timeout_s", "top_n", "weighting")
+_META_DISPLAY_ONLY = ("author", "name", "thesis")
+
+
+def meta_behavior_payload(meta):
+    """meta 的行为子集（规范化比较用；缺省键保留「未写」态，写回 null 与不写等价）。"""
+    meta = meta or {}
+    return {k: meta.get(k) for k in META_BEHAVIOR_KEYS if k in meta}
+
+
 def compute_signals_fingerprint(signals_map, cfg):
     import hashlib
     h = hashlib.sha256()
@@ -674,7 +691,9 @@ def compute_signals_fingerprint(signals_map, cfg):
         h.update(C.sha256_file(sp).encode())
         mp = os.path.join(os.path.dirname(sp), "meta.json")
         if os.path.exists(mp):
-            h.update(C.sha256_file(mp).encode())
+            meta = C.read_json(mp, {}) or {}
+            h.update(json.dumps(meta_behavior_payload(meta), sort_keys=True,
+                                ensure_ascii=False, separators=(",", ":")).encode())
     h.update(json.dumps(cfg.get("signal"), sort_keys=True).encode())
     h.update(json.dumps(cfg.get("fixed_share"), sort_keys=True).encode())
     return h.hexdigest()[:24]

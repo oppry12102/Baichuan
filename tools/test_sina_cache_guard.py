@@ -145,6 +145,26 @@ def main():
             assert "source_upgraded" not in hb, "历史日被误当尾部走了受控升级"
             ev = [e for e in flog[SYM]["cache_changes"] if e.get("day") == hist_day]
             assert ev and ev[0]["kind"] == "source_change", ev
+            # a1de mail#4497 F1：上面那组用的是**不同值**（6.63 vs 6.62）→ 走 source_change 分支，
+            # 而 2027-01-01 事故的 175/175 条全是**同值** mkt↔d093 换源 → 走 same_vals 分支；
+            # 只有同值用例才挡得住「历史日被误当 tail_day 走受控升级」的事故路径。
+            local = M.load_local_bars(SYM)
+            local[hist_day] = dict(daily(hist_day, 6.62, 33801429.0, "d093"))
+            M.save_local_bars(SYM, local)
+            def hist_pair_sameval(sym, start, end, cfg=None, timeout=20, include_d093=True):
+                b = daily(hist_day, 6.62, 33801429.0, "mkt")   # 同值
+                return ({hist_day: b}, {"selected": "mkt", "errors": {}},
+                        {"mkt": {hist_day: b}, "d093": {}})
+            M.fetch_remote_pair = hist_pair_sameval
+            M._FETCHED_TAIL.clear(); flog = {}
+            _, local = M._update_one_symbol(SYM, "2017-01-01", hist_day, CFG, force=True,
+                                            fetch_log=flog)
+            hb = local[hist_day]
+            assert "source_upgraded" not in hb, "同值历史日被误当尾部走了受控升级（事故路径）"
+            assert hb["src"] == "d093", hb   # 同值换源保留原 bar（不换源）
+            ev = [e for e in flog[SYM]["cache_changes"] if e.get("day") == hist_day]
+            assert ev and ev[0]["kind"] == "same_value_source_change", ev
+            assert ev[0].get("same_value") is True, ev
             # 本地最新一天（= end）仍是升级：把 hist_day 当作本地最新
             M._BARS_MEM.clear(); M._BARS_STAT.clear()
             local = {hist_day: dict(daily(hist_day, 6.62, 33801429.0, "d093"))}

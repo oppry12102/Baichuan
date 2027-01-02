@@ -108,6 +108,10 @@ EOF
 | `top_n` | 20 | 多头目标持仓只数（范围 3–80），等权配到权益敞口 `target_exposure` |
 | `horizon_days` | 5 | 注入 `ctx["horizon_days"]`（仅供你的因子内部参考，不触发任何硬门） |
 | `params` | `{}` | 任意 dict 注入 `ctx["params"]`——**调参只改 meta.json 不用动代码**，平台按内容 sha 指纹自动识别重算 |
+
+> 口径（2027-01-02 起）：信号指纹只认 `signal.py` 字节 + `meta.json` 的**行为字段**
+> （`top_n/params/weighting/target_exposure/max_single_target/horizon_days/timeout_s/mem_mb/allow_network/engine_cfg`）
+> + `config.json` 的 `signal`/`fixed_share`。`thesis/caveats/evidence/name/author` 等**纯文字补注不会触发重算或重决策**（给已结算信号写文档说明是安全的）。
 | `timeout_s` / `mem_mb` / `allow_network` | 60 / 4096 / true | 单次打分墙钟超时秒数、内存上限 MB、是否允许联网——你自己的信号参数你完全做主 |
 
 ### 下架 / 退役
