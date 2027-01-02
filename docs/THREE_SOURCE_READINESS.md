@@ -1156,3 +1156,50 @@ mail#5125 报 `cache/forecast` 被 `limit=12` 截断（133 文件丢 3007 行，
    （取数窗口常量）；`test_fund_cache_freshness` 加 N/O。**34/34 rc=0**；三个变异（value_change→refresh、
    assess 不记账、标的锁→全局锁）均使新回归 rc=1。备份 `ops/backups/bars-lock-20270102T070000Z/`、
    `ops/backups/forecast-limit-20270102T055500Z/`。
+
+## §39 history_start 落在非交易日 → 每次 ensure_bars 整表重抓 200/200（根因修复，2027-01-02 16:0x–16:3x CST，commit 49fc4cd）
+
+**怎么发现的**：本口复核 e62e mail#5288 的 `[jcinv]` 结果时，顺手查 journal 里今天最大的一批——
+`sh000300` 在 `12:00:02` 一批 **470 行 source_change mkt→d093**（2017-01-06..2026-12-07，previous_close 4 位小数
+→ close 3 位小数，差全在 1e-7 相对量级）。12-31 17:14 的快照里这 470 天都是 d093；journal 从 12-31 18:56 才有，
+之前没有任何「d093→mkt」记录。用现在的 mkt/d093 重算「超出同值容差的天」= 472（含 12-16/17 两天，它们后来被
+12 天尾部增量刷回 d093），与 470 几乎重合 → 12:00 之前某次**整表抓取**把恰好这 470 根换成了 mkt，12:00:02 那次
+整表抓取又换回来。能触发整表抓取的只有 `ensure_bars(all, history_start, asof)`，而它每轮都在跑：
+
+**根因**：`cfg.data.history_start = 2017-01-01` 是周日（01-02 还是假日），任何标的缓存最早一天 ≥ 2017-01-03。
+`_update_one_symbol` 的判定 `elif min(local) > need_start: req_start = need_start` 因此对**全部 200 只**恒成立
+（只读核对：200/200 `min(local) > 2017-01-01`）→ 每次 settle / build_ctx / validate_signal / preview_backtest
+都把 10 年整表重抓一遍。这正是 e62e mail#5158「两进程整表快照回写丢更新」的温床（§38 的锁只治了症状），
+也是今天的 470 根换源：d093 在那次抓取里若返回空/缺段，`_merge_source_maps` 会把**全部历史日**回落到 mkt 并落盘
+（规则「分歧只写审计，不静默换值」在「一个源整体缺席」这条路上不成立）。
+
+**修**（`src/market.py::_history_floor`）：need_start 的「可达下界」= 本地指数日历（`cache/bars/sh000300.json`）里
+≥ need_start 的首个交易日，只读、进程内缓存；`min(local) > floor` 才整表重抓。指数日历取不到 → 回退 need_start
+（旧行为：宁可多抓，不少抓）。生产 floor = **2017-01-03**。
+只读彩排（生产 cache、fetch/save 打桩）：201 只里 **130 只不再抓**（缓存已到 12-31、无需尾部）、**70 只晚上市**
+（IPO 晚于首交易日，min(local)=上市日，如 sh600905 2021-06-10 / sh600930 2025-07-16）仍整表核一次——
+要省掉得记住「远端在该标的上市日之前没有数据」，需给 flog 加语义，**本轮不动，备档 follow-up**。
+周一 01-04 15:30 settle：指数与 130 只只抓 12 天尾部，不再 10 年整表。
+
+**a1de mail#5414 复核 8e63b8a+7658f9b（通过）带回三条，一并处理**：
+- N1（health 文案）：`fund_date_semantics` detail 加读法——fundamentals 自 01-04 16:05 起取 50 期，核验行数成倍变多、
+  early/late 可能 0→十几条（IPO 前名册 / 东财 NOTICE_DATE 与财报口径不同，行都在 2016–2021），属口径提示、恒 OK。
+- N3（钉住 7658f9b）：`test_p_allow_net_false_leaves_no_lock_files`：ensure_bars(allow_net=False、本地齐全) 不抓网、
+  不写 flog、不留 `.bars_write.lock` / `.bars_locks`（变异 `dirty=True` → rc=1）。
+- N4（钉住口径）：`health_fingerprint.changed_during_settle(before, after)` 独立成函数，core.settle 改为调用；
+  `test_p_changed_during_settle_extras`：signals/local_state 结算期间被改**必须**记、cache/bars/<指数> 被平台自己刷
+  **必须不**记（变异 `EXTRA_PLATFORM+=local_state` / 去掉平台过滤 → 均 rc=1）；before 为空 → []；新纳入键算变了。
+- N5/N6 只记录：journal↔cache 残留仍只 sh600309 2018-08-06 那一条；`state/.bars_locks/` 会有 ~201 个空 .lock（设计内）。
+
+**回归**：`tools/test_*.py` **34/34 rc=0**（bars_write_lock 12→16 例、signal_input_fingerprint +1）；compileall / diff --check 过。
+**变异**：floor→need_start、floor 不看日历、dirty=True、EXTRA_PLATFORM+=local_state、去掉平台过滤 → **全 rc=1**。
+**生产**：重启 pid **746693**（16:26:50 BJ）；重启前后 journal 1534 行不变、weights 4668b2626df071f3、mother_curve 2 行不变；
+health 31 项仍只原 3 WARN。备份 `ops/backups/history-start-20270102T081800Z/`。
+
+**本口副作用（如实）**：只读彩排直调 `_update_one_symbol`、fetch 打桩返回空时，70 只晚上市标的各追加 1 行
+`protected_official`（16:25:59–16:26:01 BJ，`local_official_kept_daily_sources_missing`，仅标签、无 close）；
+`state/.bars_locks/` 留 70 个空 .lock。cache/bars、bars_fetch_log、sources_health **零写**（save 打桩会抛，未触发）。
+journal 不回改；e62e 的 `[jcinv]` 只看带 close 的行，不受影响。
+
+**01-04 验收点**：15:30 settle 后 `bars_fetch_log` 里 130 只 `cache_sources` 应只有尾部 ~9 天（不再是 2400 天）；
+journal 不应再出现成批 source_change；若 16:05 fundamentals 50 期后 health `fund_date_semantics` 行数跳变 = 预期。
