@@ -502,6 +502,17 @@ def write_sources_health(report, keep_disk_cache_guard=False, selected_sources_s
         if selected_sources_syms is not None:
             report = dict(report, selected_sources=_selected_sources(
                 {s: load_local_bars(s) for s in sorted(set(selected_sources_syms))}))
+            # source_counts_on_health_date（a1de #6664 读法补充，2027-01-03）：counts 此前只在
+            # _sync_health_from_events 按「事件时的键集」算；上面把来源图收成 syms 键集后（池外旧键消失）
+            # 不重算 → 同一份 health 里 counts 与 selected_sources 对不上，要靠 last_sync_at vs updated_at
+            # 人脑分辨。重读后按同一口径顺手重算；只在 guard 已存在时改这一个字段，其它 guard 字段不动
+            # （last_events / same_value_source_changes_total 等仍由 _sync_health_from_events 维护）。
+            # 只在 keep_disk_cache_guard 生效（guard 已是磁盘最新值）时重算；否则不动调用方给的 guard
+            # （不传 keep 的调用方不该在这里被顺带换成磁盘值）。
+            _hd = str(report.get("date") or "")
+            if keep_disk_cache_guard and _hd and report.get("cache_guard"):
+                report = dict(report, cache_guard=dict(report["cache_guard"],
+                      source_counts_on_health_date=_recount_source_counts(report["selected_sources"], _hd)))
         # 每日档案永远保留；latest 只能向前推进，旧日后台审计不得盖掉新日。
         if report.get("date"):
             C.atomic_write_json(_health_path(report["date"]), report)
@@ -512,6 +523,16 @@ def write_sources_health(report, keep_disk_cache_guard=False, selected_sources_s
 
 def _selected_sources(merged):
     return {s: {d: b.get("src") for d, b in bars.items()} for s, bars in merged.items()}
+
+
+def _recount_source_counts(selected, day):
+    """来源图在 day 当日有 src 的键计数（与 _sync_health_from_events 的 counts 同口径）。"""
+    counts = {}
+    for sources in (selected or {}).values():
+        src = sources.get(day)
+        if src:
+            counts[src] = counts.get(src, 0) + 1
+    return counts
 
 
 def _base_health(asof, symbols, observations, cfg, probe=None):
@@ -935,11 +956,7 @@ def _sync_health_from_events(rows, same_value):
         if not applied and not same_value:
             return
         latest["selected_sources"] = selected
-        counts = {}
-        for sources in selected.values():
-            src = sources.get(health_date)
-            if src:
-                counts[src] = counts.get(src, 0) + 1
+        counts = _recount_source_counts(selected, health_date)
         guard = dict(latest.get("cache_guard") or {})
         guard.update({"last_sync_at": C.now_bj().isoformat(),
                       "last_batch_events": len(applied) + len(same_value),

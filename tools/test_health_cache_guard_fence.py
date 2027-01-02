@@ -23,6 +23,14 @@ W9（a1de #6430 B）：selected_sources 同病——栅栏只换 cache_guard，�
   （source_change）+ D fill → 磁盘 latest.selected_sources[S2] = {D_prev: mkt, D: mkt}；放行 T1 →
   final selected_sources[S2] 必须 == 磁盘 cache/bars（不是 T1 的旧快照 {D_prev: d093}），
   source_counts_on_health_date 必须是 {d093:1, mkt:1}（S1 仍 d093、S2 已 mkt）。
+
+W11（a1de #6664 读法补充，2027-01-03）：write_sources_health 用 selected_sources_syms 重读后来源图收成
+  syms 键集（池外旧键消失），但 source_counts_on_health_date 只在 _sync_health_from_events 按「事件时的
+  键集」算、不随重算 → 同一份 health 里 counts 与 selected_sources 自相矛盾（要靠 last_sync_at vs
+  updated_at 人脑分辨）。修：重读后按同一口径重算 counts。编排同 W10（T1 refresh 卡 health 读、T2 改 S1
+  为 mkt），health 预置池外键 sh600999（D 日 d093）→ final counts 必须 == 按 final selected_sources
+  在 health.date 重算（{mkt: 2}：S1 + 指数；池外键不计）。teeth：去掉重算 → final_counts 留旧值
+  {mkt: 1, d093: 2}（含池外残留）且 != 由 final selected_sources 重算。
 """
 import json, os, sys, tempfile, threading
 
@@ -470,7 +478,7 @@ def test_selected_sources_reread_under_lock_has_teeth():
     print("W9b teeth ok: reread outside lock lets T2 through")
 
 
-def _run_refresh_selected_sources_fence(patched_kw=True):
+def _run_refresh_selected_sources_fence(patched_kw=True, poolout=False):
     """W10（a1de #6601 新发现 2 收编）：refresh_source_audit 的 selected_sources 也要锁内重读。
 
     编排：T1 = refresh_source_audit，卡在取数之后那次 health 读（`old = C.read_json(...)` 读完、值未返回）；
@@ -489,16 +497,23 @@ def _run_refresh_selected_sources_fence(patched_kw=True):
                 getattr(M, k).clear()
             S1, DP = "sh600001", "2099-01-19"
             M.save_local_bars(S1, {DP: _daily(DP, 10.0, "d093"), D: _daily(D, 10.0, "d093")})
+            M.save_local_bars("sh000300", {D: _daily(D, 3000.0, "mkt")})
+            S3 = "sh600999"                       # 池外旧键：cache/bars 有、universe 无
+            if poolout:
+                M.save_local_bars(S3, {D: _daily(D, 9.0, "d093")})
             hp = os.path.join(td, "state", "sources_health.json")
             C.atomic_write_json(hp, {"version": 1, "date": D, "ready": True, "ready_asof": D,
                                      "ready_source": "mkt", "ready_reasons": [], "sources": {},
                                      "reconciliation": {}, "mkt_probe": {},
-                                     "selected_sources": {S1: {DP: "d093", D: "d093"}},
+                                     "selected_sources": {S1: {DP: "d093", D: "d093"}, "sh000300": {D: "mkt"},
+                                                         **({S3: {D: "d093"}} if poolout else {})},
                                      "audit_pending": ["d093"],
-                                     "cache_guard": {"same_value_source_changes_total": 0}})
+                                     "cache_guard": {"same_value_source_changes_total": 0,
+                                                     **({"source_counts_on_health_date": {"mkt": 1, "d093": 2}}
+                                                        if poolout else {})}})
             old_univ, old_sina, old_fetch, old_read = (M.all_universe_symbols, M.sina_daily_from_minutes,
                                                        M.fetch_remote_pair, C.read_json)
-            M.all_universe_symbols = lambda asof, cfg=None: [S1]
+            M.all_universe_symbols = lambda asof, cfg=None: sorted([S1, "sh000300"])
             M.sina_daily_from_minutes = lambda sym, day: None
             M.fetch_remote_pair = lambda *a, **k: (
                 {}, {"selected": None, "errors": {"mkt": "TimeoutError: timed out"}}, {"mkt": {}, "d093": {}})
@@ -552,6 +567,8 @@ def _run_refresh_selected_sources_fence(patched_kw=True):
             return {"errs": errs, "t1_blocks": blocks[0],
                     "mid_selected_S1": (mid.get("selected_sources") or {}).get(S1),
                     "final_selected_S1": (h.get("selected_sources") or {}).get(S1),
+                    "final_keys": sorted((h.get("selected_sources") or {}).keys()),
+                    "final_counts": g.get("source_counts_on_health_date"),
                     "final_guard": [e.get("kind") for e in g.get("last_events") or []],
                     "final_total": g.get("same_value_source_changes_total"),
                     "ready": h.get("ready"), "audit_pending": h.get("audit_pending")}
@@ -570,8 +587,9 @@ def test_refresh_selected_sources_fence():
     assert r["final_selected_S1"] == {"2099-01-19": "d093", D: "mkt"}, (
         "refresh 用旧 old 快照把 selected_sources 盖回", r)
     assert r["final_guard"] == ["source_change"], ("cache_guard 栅栏不应受影响", r)
+    assert "sh000300" in r["final_keys"], ("指数不在 refresh 重读集合里（selected_sources_syms 漏指数）", r)
     assert r["ready"] is True and r["audit_pending"] == [], r
-    print("W10 ok: refresh selected_sources reread under lock")
+    print("W10 ok: refresh selected_sources reread under lock (incl. index)")
 
 
 def test_refresh_selected_sources_fence_has_teeth():
@@ -582,6 +600,74 @@ def test_refresh_selected_sources_fence_has_teeth():
     assert r["final_selected_S1"] == {"2099-01-19": "d093", D: "d093"}, (
         "refresh 调用点不去掉栅栏也正确 → 测试无分辨力", r)
     print("W10 teeth ok: refresh no-reread → stale snapshot reverted")
+
+
+def _recount(sel, day):
+    counts = {}
+    for sources in (sel or {}).values():
+        src = sources.get(day)
+        if src:
+            counts[src] = counts.get(src, 0) + 1
+    return counts
+
+
+def test_refresh_counts_follow_reread():
+    """W11：refresh 重读后 source_counts_on_health_date 必须与同一份 health 的 selected_sources 自洽。"""
+    r = _run_refresh_selected_sources_fence(True, poolout=True)
+    assert not r["errs"] and r["t1_blocks"] == 1, r
+    assert r["final_selected_S1"] == {"2099-01-19": "d093", D: "mkt"}, r
+    assert r["final_keys"] == ["sh000300", "sh600001"], ("池外键应随重读消失", r)
+    assert r["final_counts"] == {"mkt": 2}, ("counts 应按重读后的来源图重算（S1+指数，池外不计）", r)
+    assert r["final_counts"] == _recount({"sh600001": r["final_selected_S1"], "sh000300": {D: "mkt"}}, D), r
+    assert r["final_guard"] == ["source_change"], ("last_events 等 guard 字段不得被重算抹掉", r)
+    print("W11 ok: refresh recounts source_counts_on_health_date after reread")
+
+
+def test_refresh_counts_follow_reread_has_teeth():
+    """变异对照：write_sources_health 不重算 → final_counts 留旧值（含池外残留）且与 final 来源图不一致。"""
+    with tempfile.TemporaryDirectory(prefix="sl-counts-teeth-") as td:
+        old_base = C.BASE
+        C.BASE = td
+        orig_write = M.write_sources_health
+        orig_counts = M._recount_source_counts
+        try:
+            os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+            os.makedirs(os.path.join(td, "state"), exist_ok=True)
+            for k in ("_BARS_MEM", "_BARS_STAT", "_LAST_FETCH", "_FETCHED_TAIL"):
+                getattr(M, k).clear()
+            S1, DP = "sh600001", "2099-01-19"
+            M.save_local_bars(S1, {DP: _daily(DP, 10.0, "d093"), D: _daily(D, 12.0, "mkt")})
+            M.save_local_bars("sh000300", {D: _daily(D, 3000.0, "mkt")})
+            hp = os.path.join(td, "state", "sources_health.json")
+            C.atomic_write_json(hp, {"version": 1, "date": D, "ready": True, "ready_asof": D,
+                                     "ready_source": "mkt", "ready_reasons": [], "sources": {},
+                                     "reconciliation": {}, "mkt_probe": {},
+                                     "selected_sources": {S1: {DP: "d093", D: "d093"}, "sh000300": {D: "mkt"},
+                                                         "sh600999": {D: "d093"}},
+                                     "audit_pending": [],
+                                     "cache_guard": {"same_value_source_changes_total": 7,
+                                                     "source_counts_on_health_date": {"mkt": 1, "d093": 2}}})
+            # 变异对照：关掉重算（修前的行为 = 留旧 counts）
+            M._recount_source_counts = lambda selected, day: {"mkt": 1, "d093": 2}
+            M.write_sources_health({"version": 1, "date": D, "ready": True, "ready_asof": D, "ready_source": "mkt",
+                                    "ready_reasons": [], "sources": {}, "reconciliation": {}, "mkt_probe": {},
+                                    "selected_sources": {S1: {DP: "d093", D: "d093"}, "sh000300": {D: "mkt"},
+                                                        "sh600999": {D: "d093"}},
+                                    "audit_pending": [], "cache_rule": "date_union;today_mkt;history_d093;missing_sina"},
+                                   keep_disk_cache_guard=True, selected_sources_syms=[S1, "sh000300"])
+            h = json.load(open(hp, encoding="utf-8"))
+            g = h.get("cache_guard") or {}
+            sel = h.get("selected_sources") or {}
+            assert sorted(sel) == ["sh000300", S1] and sel[S1][D] == "mkt", ("重读本身应生效", sel)
+            assert g.get("source_counts_on_health_date") == {"mkt": 1, "d093": 2}, (
+                "teeth 编排失效：旧 counts 没留住", g)
+            assert g["source_counts_on_health_date"] != _recount(sel, D), "teeth 编排失效：旧值恰好等于重算值"
+            assert g.get("same_value_source_changes_total") == 7, "其它 guard 字段应保留"
+            print("W11 teeth ok: no-recount → stale counts (incl. dropped pool-out key) survive")
+        finally:
+            C.BASE = old_base
+            M.write_sources_health = orig_write
+            M._recount_source_counts = orig_counts
 
 
 if __name__ == "__main__":
@@ -595,4 +681,6 @@ if __name__ == "__main__":
     test_refresh_audit_fence_has_teeth()
     test_refresh_selected_sources_fence()
     test_refresh_selected_sources_fence_has_teeth()
+    test_refresh_counts_follow_reread()
+    test_refresh_counts_follow_reread_has_teeth()
     print("ALL OK")

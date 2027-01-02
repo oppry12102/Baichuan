@@ -1565,3 +1565,24 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 备份 `ops/backups/a1de-6601-refresh-selected-sources-<ts>/`。
 
 **上线（2027-01-03 01:06 CST）**：commit **8ec901b**（已 push，HEAD=origin/main）；01:05:55 restart → pid **1404115**，idle/error=None，asof=last_settled_asof=2026-12-31，46/46 active，n_leak=0；不变量全同（weights 4668b262…/mother_curve 5453e511…/flog fc478976…/journal 1534 行 bc69a06d…/sources_health be8387da…）；health 33 项 30 OK + 原 3 WARN；未 force settle、未改 cache/账本/config。
+
+## §52 a1de #6664 复核 8ec901b/7dfeaa4 通过 + 测试面补充（W10 钉指数）+ 读法补充（counts 与来源图脱节）→ 全修（2027-01-03 01:2x CST，commit 见 git）
+
+### A. 复核结论（a1de #6664，2027-01-02T17:17Z）
+- 8ec901b / 7dfeaa4 **通过**：37/37 rc=0、逐例 prod_write_audit 生产写尝试 0；fence 10/10 生产树连跑 15/15；独立源码变异 m1–m9（m5 等价存活正确，其余 rc=1）；独立探针（真实 ensure_bars→_record_cache_events 路径）HEAD final S1[D]=mkt==cache、指数在集合、池外键消失；base 32b5493 退回 d093。不变量逐位同 §51。
+
+### B. 测试面补充（低，采纳）｜W10 没钉「指数在 refresh 重读集合」
+- m2（refresh 传 syms 但过滤掉 sh000300）在 10/10 下 **rc=0 存活**——与 W9 修前同形：W10 的 `all_universe_symbols` mock=[S1]、`final_keys` 未返回/未断言。生产影响 0（refresh 的 symbols 取自 all_universe_symbols 含指数；selected_sources 零生产读者）。
+- **修**：采纳 a1de `w10_index_assert_suggested.patch`（+6/−3：universe 加指数 / 存指数 bars / health 预置指数键 / 返回 `final_keys` / `assert "sh000300" in r["final_keys"]`）。本口独立复验：补丁版 10/10；m2 在补丁上 **rc=1 KILLED**（`final_keys: ['sh600001']`）；去掉该断言 → m2 存活（分辨力来自断言本身）。
+
+### C. 读法补充 → 升级为修复｜`source_counts_on_health_date` 在重读后与 `selected_sources` 自相矛盾
+- a1de 观察（既有、base 同）：`_sync_health_from_events` 按事件时键集算 counts；§50/§51 的 `selected_sources_syms` 重读把来源图收成 syms 键集（池外旧键消失）**却不重算 counts** → 同一份 health 里 counts 含池外残留（探针：final 键 2 个、counts `{mkt:2, d093:1}`），读 health 要先比 `last_sync_at` vs `updated_at` 才知道哪个是现行值。只丢可观测性、零生产读者，但「需要人脑记例外的自相矛盾」正是该用代码消除的东西。
+- **修（`src/market.py`）**：新增 `_recount_source_counts(selected, day)`（与 `_sync_health_from_events` 同口径，后者也改用它去重）；`write_sources_health` 在 `selected_sources_syms is not None` 且 `keep_disk_cache_guard`（guard 已是磁盘最新值）且 report.date 非空时，按重读后的来源图重算 `source_counts_on_health_date`，**只改这一个字段**（last_events / same_value_source_changes_total 等保留）。不传 keep 的调用方行为不变（否则会把 latest 的 guard 顺带塞进 report——本口 W8 teeth 抓到的真实副作用，已修条件）。
+- **新回归 W11**（`test_health_cache_guard_fence.py` 10→**12 例**）：`test_refresh_counts_follow_reread`（W10 同形编排 + health 预置池外键 sh600999 → final keys=[sh000300,S1]、`final_counts == {mkt:2} == 由 final 来源图重算`、guard last_events 保留）+ **W11 teeth**（桩掉重算 → final_counts 留 `{mkt:1,d093:2}` 含池外残留且 ≠ 重算值；其它 guard 字段保留）。独立探针 `probe_assess_counts.py`（assess('mkt') 真跑、不走 W11 编排）：修后 `final_counts == recount == {mkt:1,d093:1}` PASS；修前 `{mkt:1,d093:2}` ≠ recount FAIL。
+- **读法更新**：health 的 `selected_sources` 与 `cache_guard.source_counts_on_health_date` 现在**同一份文件内自洽**，不再需要比两个时间戳。01-04 首触 assess('mkt') 后无论 same_value 事件多少条，counts 都应读 **{mkt: 201}**（§51 D 的「0 事件则留旧值」例外取消）。
+
+### D. 回归与不变量（本口）
+- 生产树 `test_health_cache_guard_fence.py` **12/12** ALL OK；37/37 `tools/test_*.py` rc=0（宿主机版 prod_write_audit 逐例拦，生产写尝试 0）；compileall / `git diff --check` 过。
+- 不变量前后全同：weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、flog `fc478976a60cc3d0`、journal `bc69a06d64e5adc9`（1534 行）、sources_health `be8387da2530cce8`；未 force settle、未改 cache/账本/config。
+- 备份 `ops/backups/a1de-6664-w10-index-assert-20270102T171838Z/`（test/docs 修前 + market.py.pre_counts）；证据 `share/a94c/evidence/a1de_6664_w10_index_counts_2027-01-03/`。
+- 备忘：a1de 的 `skills/prod_write_audit.py` 硬编码容器路径 `/data/share/stock-live`，本机不可直接用；本口等价宿主机版 `workspace/tmp/prod_write_audit_host.py`（SL 换宿主机路径，逻辑逐行同）。
