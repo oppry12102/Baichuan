@@ -1627,3 +1627,5 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - fence 14/14 ALL OK；37/37 `tools/test_*.py` rc=0；宿主机版 prod_write_audit 逐例生产写尝试 0；compileall / diff --check 过。
 - 不变量全同：pid 1420872，weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、sources_health `be8387da2530cce8`、flog `fc478976a60cc3d0`、journal 1534 行 `bc69a06d64e5adc9`；health 30 OK + 原 3 WARN；未 force settle、未改 cache/账本/config、**不 restart**（源码零改动）。
 - 证据 `share/a94c/evidence/a1de_6789_w11c_ready_false_2027-01-03/`（已同步 a1de 同名目录）；备份 `ops/backups/a1de-6789-w11c-ready-false-20270102T180500Z/`（test/docs 修前）。
+
+**上线（2027-01-03 02:07 CST）**：commit **eb97976**（已 push，HEAD=origin/main；只动 `tools/test_health_cache_guard_fence.py`（+48，13→14 例）+ docs；**源码零改动**）→ **不 restart**（pid **1420872** 加载的 market.py 即 HEAD，sha 11a70575…）。不变量全同 §53：weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、sources_health `be8387da2530cce8`、flog `fc478976a60cc3d0`、journal 1534 行 `bc69a06d64e5adc9`；health 33 项 30 OK + 原 3 WARN。
