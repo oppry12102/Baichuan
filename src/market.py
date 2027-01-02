@@ -707,7 +707,12 @@ def refresh_source_audit(asof, cfg=None):
               "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
               "audit_pending": [], "audit_completed_at": C.now_bj().isoformat(),
               "note": "三源分歧逐项记录；不静默覆盖、不回写历史账本。"}
-    write_sources_health(report, keep_disk_cache_guard=True)
+    # selected_sources_syms（a1de #6601 新发现 2，2027-01-03）：refresh 的 old 是取数之后才读，
+    # 但「读完 old → 拿到全局锁」这段仍可能很长（全局锁被研究工具/另一进程占着，_bars_file_lock
+    # 最长等 _BARS_LOCK_WAIT_S=30s）→ 期间 _record_cache_events 同步的 selected_sources[sym][day]
+    # 会被 report 的旧 old 整份盖回（cache_guard 有栅栏、来源图此前没有）。同 assess 一样在同一把
+    # 全局锁内从磁盘重读 symbols（all_universe_symbols = universe ∪ 指数 ∪ extra）。
+    write_sources_health(report, keep_disk_cache_guard=True, selected_sources_syms=symbols)
     return report
 
 def _fetch_log():

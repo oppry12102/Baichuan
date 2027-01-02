@@ -215,6 +215,7 @@ def _run_selected_sources_fence(patched_kw=True):
                   (json.loads(l) for l in open(jpath, encoding="utf-8")) if r.get("symbol") == S2] \
                 if os.path.exists(jpath) else []
             return {"errs": errs, "mid_selected_S2": (mid.get("selected_sources") or {}).get(S2),
+                    "final_keys": sorted((h.get("selected_sources") or {}).keys()),
                     "mid_guard": [e.get("kind") for e in (mid.get("cache_guard") or {}).get("last_events") or []],
                     "final_selected_S2": (h.get("selected_sources") or {}).get(S2),
                     "final_guard": [e.get("kind") for e in g.get("last_events") or []],
@@ -236,8 +237,10 @@ def test_selected_sources_fence():
     assert r["final_selected_S2"] == r["cache_s2"], ("selected_sources 被旧快照盖回", r)
     assert r["final_guard"] == ["source_change", "fill"], ("cache_guard 也丢了", r)
     assert r["final_counts"] == {"d093": 1, "mkt": 1}, r
+    # a1de #6601 新发现 1：assess 的重读集合是 universe ∪ {指数}（syms），指数漏了就少 1 键来源图。
+    assert "sh000300" in r["final_keys"], ("指数不在重读集合里（selected_sources_syms 漏指数）", r)
     assert ("2099-01-19", "source_change") in r["journal_S2"] and (D, "fill") in r["journal_S2"], r
-    print("W9 ok: selected_sources follows disk")
+    print("W9 ok: selected_sources follows disk (incl. index)")
 
 
 def test_selected_sources_fence_has_teeth():
@@ -467,6 +470,120 @@ def test_selected_sources_reread_under_lock_has_teeth():
     print("W9b teeth ok: reread outside lock lets T2 through")
 
 
+def _run_refresh_selected_sources_fence(patched_kw=True):
+    """W10（a1de #6601 新发现 2 收编）：refresh_source_audit 的 selected_sources 也要锁内重读。
+
+    编排：T1 = refresh_source_audit，卡在取数之后那次 health 读（`old = C.read_json(...)` 读完、值未返回）；
+    T2 = 先 save cache/bars（S1 D: d093→mkt）再 _record_cache_events([source_change d093→mkt]) 跑完；
+    放行 T1 → final selected_sources[S1] 必须是磁盘真值 {DP: d093, D: mkt}，不是 T1 的 old 快照
+    {DP: d093, D: d093}。patched_kw=False：调用点丢 selected_sources_syms（退回 117e887 行为）→ 必须退回。
+    """
+    with tempfile.TemporaryDirectory(prefix="sl-refresh-ss-") as td:
+        old_base = C.BASE
+        C.BASE = td
+        orig_write = M.write_sources_health
+        try:
+            os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+            os.makedirs(os.path.join(td, "state"), exist_ok=True)
+            for k in ("_BARS_MEM", "_BARS_STAT", "_LAST_FETCH", "_FETCHED_TAIL"):
+                getattr(M, k).clear()
+            S1, DP = "sh600001", "2099-01-19"
+            M.save_local_bars(S1, {DP: _daily(DP, 10.0, "d093"), D: _daily(D, 10.0, "d093")})
+            hp = os.path.join(td, "state", "sources_health.json")
+            C.atomic_write_json(hp, {"version": 1, "date": D, "ready": True, "ready_asof": D,
+                                     "ready_source": "mkt", "ready_reasons": [], "sources": {},
+                                     "reconciliation": {}, "mkt_probe": {},
+                                     "selected_sources": {S1: {DP: "d093", D: "d093"}},
+                                     "audit_pending": ["d093"],
+                                     "cache_guard": {"same_value_source_changes_total": 0}})
+            old_univ, old_sina, old_fetch, old_read = (M.all_universe_symbols, M.sina_daily_from_minutes,
+                                                       M.fetch_remote_pair, C.read_json)
+            M.all_universe_symbols = lambda asof, cfg=None: [S1]
+            M.sina_daily_from_minutes = lambda sym, day: None
+            M.fetch_remote_pair = lambda *a, **k: (
+                {}, {"selected": None, "errors": {"mkt": "TimeoutError: timed out"}}, {"mkt": {}, "d093": {}})
+            if not patched_kw:
+                def drop_kw(report, keep_disk_cache_guard=False, **kw):
+                    kw.pop("selected_sources_syms", None)
+                    return orig_write(report, keep_disk_cache_guard=keep_disk_cache_guard, **kw)
+                M.write_sources_health = drop_kw
+            arm, in_read, release, blocks = [False], threading.Event(), threading.Event(), [0]
+
+            def read_json(path, default=None):
+                doc = old_read(path, default)
+                if arm[0] and os.path.abspath(str(path)) == os.path.abspath(hp):
+                    arm[0] = False
+                    blocks[0] += 1
+                    in_read.set()
+                    release.wait(30)
+                return doc
+
+            C.read_json = read_json
+            errs = []
+
+            def t1():
+                try:
+                    arm[0] = True
+                    M.refresh_source_audit(D, CFG)
+                except Exception as e:  # noqa: BLE001
+                    errs.append("T1 " + repr(e))
+
+            def t2():
+                try:
+                    M.save_local_bars(S1, {DP: _daily(DP, 10.0, "d093"), D: _daily(D, 12.0, "mkt")})
+                    M._record_cache_events([{"symbol": S1, "day": D, "at": C.now_bj().isoformat(),
+                                             "kind": "source_change", "from_src": "d093", "to_src": "mkt",
+                                             "same_value": False, "previous_close": 10.0, "close": 12.0,
+                                             "previous_volume": 1000.0, "volume": 1000.0}])
+                except Exception as e:  # noqa: BLE001
+                    errs.append("T2 " + repr(e))
+
+            try:
+                th1 = threading.Thread(target=t1); th1.start()
+                assert in_read.wait(30), "T1 没卡进 health 读：编排失效"
+                th2 = threading.Thread(target=t2); th2.start(); th2.join(30)
+                mid = json.load(open(hp, encoding="utf-8"))
+                release.set(); th1.join(30)
+            finally:
+                C.read_json = old_read
+                M.write_sources_health = orig_write
+            h = json.load(open(hp, encoding="utf-8"))
+            g = h.get("cache_guard") or {}
+            return {"errs": errs, "t1_blocks": blocks[0],
+                    "mid_selected_S1": (mid.get("selected_sources") or {}).get(S1),
+                    "final_selected_S1": (h.get("selected_sources") or {}).get(S1),
+                    "final_guard": [e.get("kind") for e in g.get("last_events") or []],
+                    "final_total": g.get("same_value_source_changes_total"),
+                    "ready": h.get("ready"), "audit_pending": h.get("audit_pending")}
+        finally:
+            C.BASE = old_base
+            M.all_universe_symbols, M.sina_daily_from_minutes, M.fetch_remote_pair = old_univ, old_sina, old_fetch
+            M.write_sources_health = orig_write
+
+
+def test_refresh_selected_sources_fence():
+    r = _run_refresh_selected_sources_fence(True)
+    assert not r["errs"] and r["t1_blocks"] == 1, r
+    # 中间态：T2 已把 S1 D 改成 mkt
+    assert r["mid_selected_S1"] == {"2099-01-19": "d093", D: "mkt"}, r
+    # 终态：refresh 写回后来源图必须仍是磁盘真值（不是 T1 的 old 快照 {DP: d093, D: d093}）
+    assert r["final_selected_S1"] == {"2099-01-19": "d093", D: "mkt"}, (
+        "refresh 用旧 old 快照把 selected_sources 盖回", r)
+    assert r["final_guard"] == ["source_change"], ("cache_guard 栅栏不应受影响", r)
+    assert r["ready"] is True and r["audit_pending"] == [], r
+    print("W10 ok: refresh selected_sources reread under lock")
+
+
+def test_refresh_selected_sources_fence_has_teeth():
+    """变异对照：refresh 调用点丢 selected_sources_syms（117e887 行为）→ 必须退回旧快照。"""
+    r = _run_refresh_selected_sources_fence(False)
+    assert not r["errs"] and r["t1_blocks"] == 1, r
+    assert r["mid_selected_S1"] == {"2099-01-19": "d093", D: "mkt"}, ("编排失效", r)
+    assert r["final_selected_S1"] == {"2099-01-19": "d093", D: "d093"}, (
+        "refresh 调用点不去掉栅栏也正确 → 测试无分辨力", r)
+    print("W10 teeth ok: refresh no-reread → stale snapshot reverted")
+
+
 if __name__ == "__main__":
     test_fence()
     test_fence_has_teeth()
@@ -476,4 +593,6 @@ if __name__ == "__main__":
     test_selected_sources_reread_under_lock_has_teeth()
     test_refresh_audit_fence()
     test_refresh_audit_fence_has_teeth()
+    test_refresh_selected_sources_fence()
+    test_refresh_selected_sources_fence_has_teeth()
     print("ALL OK")

@@ -1533,3 +1533,33 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 备份 `ops/backups/selected-sources-fence-20270102T160735Z/`（market.py / test / docs 改动前）；证据 `share/a94c/evidence/a1de_6430_selected_sources_fence_2027-01-02/`（rc_list、prod_audit、37 份日志）。
 
 **上线（2027-01-03 00:33 CST，由被 503 打断的上一口的下一口补完提交）**：commit **117e887**（已 push，HEAD=origin/main=117e887）；00:33:33 BJ restart → pid **1380225**，active/idle/error=None，asof=last_settled_asof=2026-12-31，46/46 active，n_leak=0；提交后不变量全同（journal bc69a06d…/flog fc478976…/sources_health be8387da…/mother_curve 5453e511…/weights 4668b262…），未 force settle。
+
+## §51 a1de #6601 复核 117e887/32b5493 通过 + 两条新发现（低）→ 全修（W9 断言指数 + refresh 调用点 selected_sources_syms）（2027-01-03 01:0x CST，commit 见 git）
+
+### A. 复核结论（a1de #6601，2027-01-02T16:59Z）
+- 117e887 / 32b5493 **通过**：37/37 `tools/test_*.py` rc=0、逐例 prod_write_audit 生产写尝试 0；`test_health_cache_guard_fence` 8 例连跑 15/15；生产不变量与 t7 逐位同；独立探针 `probe_selected_sources_clobber` copy final `{DP: mkt, D: mkt}`（==cache）而 base `{DP: d093}`；独立变异 m1–m6/m8 全 rc=1，m7（use_mem=False 等价）rc=0 存活正确。
+- 锁序/重读成本独立核过：全局→`_HEALTH_LOCK`，`load_local_bars` 只取进程内 `_LOCK`，无死锁路径；201 只冷 1.81s / 热 0.002s + `_selected_sources` 0.07s。
+
+### B. 新发现 1（低）｜W9 不钉「指数也在重读集合里」
+- 变异 m9 `selected_sources_syms=symbols`（只 universe、漏指数）/ m10 过滤掉指数 → 8/8 rc=0 存活：W9 的 `all_universe_symbols` mock 是 `[S1, S2]`，但 assess 的 syms = universe ∪ {指数}，W9 没断言 `IDX`（sh000300）在 final.selected_sources 里。
+- **修**：W9 增 `final_keys` 返回 + `assert "sh000300" in r["final_keys"]`（一处断言）。m9/m10 复跑 **rc=1**（KILLED），消息「指数不在重读集合里」。
+- 生产当前 12-31：`selected_sources` 236 键含 sh000300（mkt），池内 201 键含指数全部 mkt，35 个池外旧键（36 池外里 35 在 selected，d093 2 = sh600039/sh600415）。
+
+### C. 新发现 2（低）｜`refresh_source_audit` 调用点的 `selected_sources` 仍是旧快照
+- a1de `probe_refresh_selected_sources_residual`：T1=refresh 卡在 `old = C.read_json(...)`（读完、值未返回）；T2=`save_local_bars` + `_record_cache_events([source_change d093→mkt])` 跑完；放行 T1 → 117e887 final `selected_sources[S1] = {DP: d093, D: d093}` 退回，guard `last_events=['source_change']` 保住。
+- §50 的「old 在取数之后才读、窗口几毫秒」不成立在「读完 old → 拿到全局锁」这段：全局锁被研究工具/另一进程占着时窗口 = 等待时长（`_bars_file_lock` 最长 30s）。`keep_disk_cache_guard` 只换 cache_guard，不换 selected_sources。
+- **修（1 行）**：`refresh_source_audit` 末尾 `write_sources_health(report, keep_disk_cache_guard=True, selected_sources_syms=symbols)`（`symbols = all_universe_symbols(asof, cfg)` = universe ∪ 指数 ∪ extra；与 assess 同一把全局锁内从磁盘重读）。
+- 注意（读法）：refresh 写回后 `selected_sources` 收成 `symbols` 的键集（≈201）——与 assess 一样会丢池外旧键（既有行为，base 亦如此）；`_sync_health_from_events` 下次同步按存活键重算 counts。
+- **新回归 W10**：`test_refresh_selected_sources_fence`（T1 卡 health 读，T2 改 S1 的 D 为 mkt → final `{DP: d093, D: mkt}`、guard `['source_change']`、ready/audit_pending 不变）+ **W10 teeth**（调用点丢 `selected_sources_syms` → 必须退回 `{DP: d093, D: d093}`）。8→**10 例**。
+- 变异 m11（refresh 调用点退回默认）**rc=1** KILLED（W10 杀）。a1de 原探针在现树复跑：final `{DP: d093, D: mkt}` ✔（=cache/bars）。
+
+### D. §50 读法小修正（a1de 新发现 3，采纳）
+- 首触 `assess('mkt')` 的重读只覆盖 `syms`=universe∪{指数}=**201 键**；生产 health 现 236 键（含 35 个已出池旧键，历次 `_sync_health_from_events` 累积）→ 首触后 35 键消失（base 同，非 117e887 引入）。
+- 其后 `_record_cache_events(assess_events)` 只要 same_value 非空（01-04 约 1,053 条）→ `_sync_health_from_events` 按存活键重算 → **应读 `source_counts_on_health_date = {mkt: 201}`**，不是 §50 写的 `mkt 217 / d093 2`（那是 236 键旧口径）。若那次 assess 0 事件 → counts 留在旧值（与来源图脱节，既有行为）。
+- 数据旁证（本口只读复算）：cache/bars 511 只；12-31 有行 237 只（mkt 235 / d093 2）；universe 201 只 12-31 全 mkt；selected 236 键里 35 池外（d093 2）。
+
+### E. 回归与不变量（本口）
+- `test_health_cache_guard_fence.py` **10/10 例** ALL OK（生产 tempdir，3.3s）；副本 `/tmp/a94c_6601/copy` 同。
+- 37/37 `tools/test_*.py` rc=0（宿主机 `prod_write_audit` 逐个拦，生产写尝试 0）。
+- 生产不变量前后全同：weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、flog `fc478976a60cc3d0`、journal `bc69a06d64e5adc9`（1534 行）、sources_health `be8387da2530cce8`；未 force settle、未改 cache/账本/config。
+备份 `ops/backups/a1de-6601-refresh-selected-sources-<ts>/`。
