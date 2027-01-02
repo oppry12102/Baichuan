@@ -565,6 +565,12 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
                       and (old.get("mkt_probe") or {}).get("daily_eod_batch_at")
                       == probe.get("daily_eod_batch_at"))
     raw_by_sym, merged, fetched, todo, assess_events = {}, {}, {}, [], []
+    # 本批每个标的的取数 summary（a1de mail#6267 B）：batch_errors 必须来自**本批**的 summary，
+    # 不能在写入循环里读进程级 _LAST_FETCH[sym]——同进程另一线程（settle 的 ensure_bars / 第二个 assess）
+    # 在本批写入途中会把该键覆盖成别批的 summary → 正常批的行被标上别批的 batch_errors（假阳性）、
+    # 超时批的行丢掉自己的（假阴性）。标的锁挡不住：两边在同一把锁里读写同一个全局键。
+    # _LAST_FETCH 仍照旧写（仅供当轮三源对账），只是不再被当作本批 errors 的来源。
+    batch_summaries = {}
     for sym in syms:
         local = dict(load_local_bars(sym))
         local = _migrate_legacy_sources(sym, local, asof, cfg)
@@ -582,14 +588,15 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
                 fetched[sym] = bars
                 merged[sym].update(bars)
                 _LAST_FETCH[sym] = {"end": asof, "raw": raw, "summary": summary}
+                batch_summaries[sym] = summary
         for sym in todo:
             # 与 _update_one_symbol 同一条纪律：整文件「读—改—写」放进跨进程锁，且在锁内重新读盘
             # （取数期间别的进程可能写过这个文件；用取数前的快照合并会丢它的更新）。
             with _bars_file_lock(sym):
                 cur = dict(load_local_bars(sym))
                 # 该标的当批的取数错误随行进 journal（同一白名单；正常批零字节）。fetch 抛异常时
-                # fetch_remote_pair 自己把错误收进 summary.errors，这里 _LAST_FETCH 一定有。
-                _errs = ((_LAST_FETCH.get(sym) or {}).get("summary") or {}).get("errors") or {}
+                # fetch_remote_pair 自己把错误收进 summary.errors；这里只读本批 batch_summaries。
+                _errs = (batch_summaries.get(sym) or {}).get("errors") or {}
                 evs = _classify_overwrite(cur, fetched[sym], C.now_bj().isoformat(), errors=_errs)
                 cur.update(fetched[sym])
                 merged[sym] = cur

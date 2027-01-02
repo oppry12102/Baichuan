@@ -1436,3 +1436,28 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - `assess('d093')` 走 include_d093=True，d093 超时那批的 source_change **也不带** batch_errors → 本口 §46.2 已修（两条路径现在同一白名单）。
 
 备份 `ops/backups/a1de-6074-20270102T125216Z/`；证据 `share/a94c/evidence/a1de_6074_assess_batch_errors_2027-01-02/`。
+
+## §47 a1de #6267 复核 641cf94 通过 + B（assess 的 batch_errors 读进程级 _LAST_FETCH → 并发标错批）+ C（W4 钉的是不可达路径）→ 全修（2027-01-02 22:0x–22:2x CST）
+
+**复核结论**：35/35 rc=0、prod_write_audit 0 生产写、health 32=29+原 3 WARN、50 账本 digest 与上口逐字节同（仅 +BOOT）、生产 sha 全同、独立变异 M4d/e/f/g/h/j/k/l 全 rc=1、§46 的 1,053 行独立复算一致。
+
+### 1. B（中）assess 的 batch_errors 来自进程级 `_LAST_FETCH`，同进程并发取数会标错批 → 修
+- **缺陷**：`assess_ready_source` 在**写入循环**里读 `_LAST_FETCH[sym]["summary"]["errors"]`（641cf94 src/market.py:592），而不是取数循环里本批的 `summary`（584 行同一循环已有）。`_LAST_FETCH` 是进程级、跨线程的「最近一次」字典；同进程另一线程（settle 的 `ensure_bars` / 第二个 assess）在本批写入途中覆盖该键 → **正常批的行被标上别批的 batch_errors（假阳性）、超时批的行丢掉自己的（假阴性）**。标的锁挡不住：两边在同一把锁里读写同一个全局键。
+- **独立复现**（本口副本，a1de `probe_concurrent_misattrib.py` 改路径跑）：S1 自由交错假阴 **40 行**；S2「B 正常批先写 10 行 → 放行 A 超时批取数并等它覆盖 → B 继续」假阳 **31 行**；S3 对称假阴 **31 行**。01-04 真实形状（`probe_mkt_path_false_positive.py`）：assess('mkt') 自身永远产不出 batch_errors（include_d093=False），但同进程另一线程 ensure_bars（d093 超时）时 assess('mkt') 的 **31 行被标上 batch_errors.d093**——纯假阳性。
+- **生产可达**：scheduler 在 `not RUN_STATE["busy"]` 时调 `complete_asof`（assess ≈111s），期间外部 `POST /run_now`（15:30 后不被 409 拦）起 settle 线程 → settle 里再 `complete_asof` → 第二个 assess；15:29 起跑的 intraday tick（15:05+ 段 ensure_bars 含 d093）拖过 15:30 同理。影响只错标注不改值，但误标会把「d093 没抓」说成「d093 超时」——正是这功能要提供的东西。
+- **修法**（只加一个局部 dict，零值改动）：取数循环 `batch_summaries[sym] = summary`；写入循环 `_errs = (batch_summaries.get(sym) or {}).get("errors") or {}`。`_LAST_FETCH` 仍照旧写（仅供当轮三源对账），不再被当作本批 errors 来源。副本验证：S1/S2/S3 假阳/假阴/误标调用全 0；mkt 路径假阳性 0（ensure_bars 行照常带）。
+- **W5**：两线程确定性编排（B 写 10 行 → 放行 A 取数并等它覆盖 → B 继续；批号靠创建池的线程 ident 识别，不靠 sleep 碰运气），断言 B 行不带、A 行带且 errors==A 签名。641cf94（m1 还原 `_LAST_FETCH` 读法）→ rc=1；修后绿。
+
+### 2. C（低）整套回归下存活的 4 条变异 → W6/W7 + W 补一条
+- a1de 指出 **W4 钉的是不可达路径**：assess('mkt') `include_d093=False` → errors 只可能含 mkt，而 mkt 空 ⟹ fetched 空 ⟹ 0 事件 → mkt 快路自身永远产不出 batch_errors；真实可达的是回退 `assess('d093')`，W4 没用例。
+- **W6**（真实 `fetch_remote_pair`，只 patch `_http_json`）：A `assess('d093')` + d093 超时 → 本地 d093/10 被 mkt/12 覆盖 → `source_change` 带 `batch_errors.d093`、磁盘 (`mkt`,12.0)；B `assess('mkt')` + mkt 超时 → **0 行**、磁盘不动 (`d093`,10.0)、same_value example 不带——把「不可达」写成断言。M4t（只在 source=="mkt" 时传 errors）→ rc=1。
+- **W7**：assess 路径本地 sina/10 → 官方 mkt/12 → `source_upgrade` 带 batch_errors（M4n「白名单去 source_upgrade」→ rc=1）；本地 d093/10 → mkt/10 同值 → 不进 journal、`cache_guard.last_same_value_source_change.example` 不带 batch_errors、`same_value_source_changes_total==1`（M4i「classify 白名单加 same_value」→ rc=1）；fill 不带。
+- **W 补一条**（M4u「`_update_one_symbol` 白名单加 same_value」）：同批 H3 两源同值的 `same_value_source_change` 在 `flog.cache_changes` 里永不带 batch_errors → rc=1。
+- **变异结果**（本口副本）：m1（还原 `_LAST_FETCH`）/ m2（M4n）/ m3（M4t）/ m4（M4i）/ m5（M4u）/ m6（M4e classify 不附）**全 rc=1**；生产树 `test_bars_write_lock` **28/28**（25→28），**35/35 `tools/test_*.py` rc=0**，compileall / diff --check 过。
+
+### 3. D（01-04 读法补充，采纳）
+1. 若真看到带 `batch_errors.d093` 的 journal 行，**先判来源**：该行 `at` 与 `flog[sym].cache_changes` 某条 `at` 相同（assess 不写 flog）→ settle 的 ensure_bars 真值；否则出自 assess，而 `ready_source=="mkt"` 时 assess('mkt') 不抓 d093 → 本口 §47.1 修后不应再出现（若出现 = 还有别的读者路径，发我）。判据用 `at` 不用 kind。
+2. 窗口 12-23..01-04 内本地 sina 行 0 条 → assess 路径的 source_upgrade 在 01-04 mkt 快路上不可达（W7 钉的是回退路径）。
+3. 若 mkt 未就绪走回退 `assess('d093')`：12-30 那 148 行本地 mkt 会换回 d093——同值静默、异值进 journal；**既有行为**：d093 行 `amount=None` → 这 148 行 amount 被抹掉，health `ctx_amount_history` last20d 中位从 3 掉到 2。回退发生时才看，不回退不看；不设闸。
+
+备份 `ops/backups/a1de-6267-assess-last-fetch-20270102T140332Z/`（market.py / test_bars_write_lock.py / 本文档）；证据 `share/a94c/evidence/a1de_6267_assess_last_fetch_2027-01-02/`。

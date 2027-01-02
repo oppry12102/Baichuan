@@ -51,10 +51,19 @@ journal 07:54:07 记 d093→mkt 47.05，cache 现值却是 d093/47.04，之后 j
     存活（fill 行会带上 d093 超时）。本用例在 _update_one_symbol 两条路径（本地空 → fill；本地有 → 缺口 fill）钉住
     fill 不带、同批 source_change 带；变异 M4d 必 rc=1。
   W4 **assess_ready_source 路径的 batch_errors**（a1de mail#6074 B 次生）：旧 _classify_overwrite 不读 summary.errors，
+  W5 **assess 的 batch_errors 来自本批而非进程级 _LAST_FETCH**（a1de mail#6267 B）：同进程另一线程在本批写入途中覆盖
+    _LAST_FETCH[sym] 会把正常批的行标上别批的错误（假阳性）/ 超时批的行丢掉自己的（假阴性）。两线程确定性编排
+    （B 写 10 行 → 放行 A 取数并等它覆盖 → B 继续）：B 行不带、A 行带。641cf94 下必红。
+  W6 **可达路径**（a1de mail#6267 C）：assess('mkt') include_d093=False 永远产不出 batch_errors（mkt 空 ⟹ fetched 空 ⟹ 0 事件，
+    写成断言）；真实可达的是回退 assess('d093') + d093 超时 → source_change 带 batch_errors.d093（W4 钉的是不可达路径）。
+    用真实 fetch_remote_pair、只 patch _http_json。
+  W7 **assess 路径 source_upgrade 带、same_value 的 example 不带**（a1de mail#6267 C）：M4n「白名单去 source_upgrade」/
+    M4i/M4u「白名单加 same_value」会存活。
     01-04 首触 assess('mkt') 若 mkt 当批超时，source_change 行事后不可见。现与 _update_one_symbol 同白名单：
     超时批 source_change / value_change / source_upgrade 带、fill 与 same_value 不带；正常批零字节。
 隔离 tempdir，零生产读写、无网络。
 """
+import collections
 import contextlib
 import json
 import os
@@ -762,6 +771,10 @@ def test_w_d093_empty_batch_multi_day_flip_then_restore():
             assert len({e["at"] for e in chg}) == 1, chg                                           # 同秒
             assert all(e.get("batch_errors") == {"d093": "TimeoutError: timed out"} for e in chg), chg
             assert flog[SYM]["errors"] == {"d093": "TimeoutError: timed out"}
+            # a1de mail#6267 C（M4u）：同批的 same_value_source_change（H3 两源同值）永不带 batch_errors——
+            # 否则标注会漏进 flog.cache_changes / cache_guard 的 same_value 计数（别的读者看得见）。
+            sv = [e for e in flog[SYM]["cache_changes"] if e.get("kind") == "same_value_source_change"]
+            assert [e["day"] for e in sv] == [H3] and all("batch_errors" not in e for e in sv), sv
             disk = M.load_local_bars(SYM, use_mem=False)
             assert disk[H1]["src"] == "mkt" and disk[H1]["close"] == 10.02
 
@@ -935,6 +948,197 @@ def test_w4_assess_path_carries_batch_errors():
     return {"timeout_batch": ja, "clean_batch": jb, "values": va}
 
 
+def test_w5_assess_batch_errors_come_from_this_batch_not_process_global():
+    """a1de mail#6267 B：assess 的 batch_errors 原来在写入循环里读进程级 `_LAST_FETCH[sym]`——同进程另一线程
+    （settle 的 ensure_bars / 第二个 assess）在本批写入途中覆盖该键 → 正常批的行被标上别批的 batch_errors
+    （假阳性）、超时批的行丢掉自己的（假阴性）。修法：取数循环把本批 summary 存进局部 dict，写入循环只读它。
+    确定性编排（不靠 sleep 碰运气）：B=正常批先写 10 行 → 放行 A=超时批的取数并等它把 _LAST_FETCH 全覆盖
+    → B 继续写。641cf94 下 B 行带 batch_errors（必红）；修后 B 行不带、A 行带。"""
+    D5 = "2099-01-20"
+    NSYM = 12
+    SYMS5 = [f"sh60{i:04d}" for i in range(NSYM)]
+    SIG = {"A": {"d093": "TimeoutError: A-batch"}, "B": {}}
+    CLOSE = {"A": 12.0, "B": 13.0}
+    CALLER = {}
+
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    class Pool2(_TPE):
+        def __init__(self, max_workers=None, *a, **k):
+            k.setdefault("thread_name_prefix", "batch" + CALLER[threading.get_ident()])
+            super().__init__(max_workers, *a, **k)
+
+    def _batch_of_pool_thread():
+        n = threading.current_thread().name.split("_")[0]
+        return n[5:] if n.startswith("batch") else None
+
+    with tempfile.TemporaryDirectory(prefix="bars-lock-w5-") as td:
+        _fresh(td)
+        C.BASE = td
+        os.makedirs(os.path.join(td, "cache", "minute", D5), exist_ok=True)
+        M.all_universe_symbols = lambda asof, cfg=None: list(SYMS5)
+        M.sina_daily_from_minutes = lambda sym, day: None
+        for s in SYMS5:
+            M.save_local_bars(s, {D5: daily(D5, 10.0, src="d093")})
+        M.save_local_bars("sh000300", {})
+        lock = threading.Lock()
+        release = threading.Event()
+        other_done = threading.Event()
+        n_fetch = collections.Counter()
+        n_cls = collections.Counter()
+
+        def fetch(sym, start, end, cfg=None, timeout=0, include_d093=True):
+            t = _batch_of_pool_thread()
+            if t == "A":
+                release.wait(20)
+            b = daily(D5, CLOSE[t], src="mkt")
+            with lock:
+                n_fetch[t] += 1
+                if t == "A" and n_fetch[t] >= NSYM + 1:
+                    other_done.set()
+            return ({D5: b}, {"selected": "mkt", "errors": dict(SIG[t])}, {"mkt": {D5: b}, "d093": {}})
+
+        orig_cls = M._classify_overwrite
+
+        def classify(old_bars, new_bars, at, errors=None):
+            t = CALLER[threading.get_ident()]
+            with lock:
+                n_cls[t] += 1
+                k = n_cls[t]
+            if t == "B" and k == 10:
+                release.set()
+                other_done.wait(20)
+            return orig_cls(old_bars, new_bars, at, errors=errors)
+
+        old_fetch, old_pool = M.fetch_remote_pair, M.ThreadPoolExecutor
+        M.fetch_remote_pair = fetch
+        M._classify_overwrite = classify
+        M.ThreadPoolExecutor = Pool2
+        try:
+            errs = []
+            barrier = threading.Barrier(2)
+
+            def worker(batch):
+                CALLER[threading.get_ident()] = batch
+                barrier.wait()
+                try:
+                    M.assess_ready_source("d093", D5, CFG)
+                except Exception as e:  # pragma: no cover
+                    errs.append((batch, repr(e)))
+            ths = [threading.Thread(target=worker, args=(k,)) for k in ("A", "B")]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
+        finally:
+            M.fetch_remote_pair = old_fetch
+            M._classify_overwrite = orig_cls
+            M.ThreadPoolExecutor = old_pool
+        assert not errs, errs
+        j = _journal(td)
+        rows = [e for e in j if e.get("kind") != "fill" and e.get("symbol") != "sh000300"]
+        b_rows = [e for e in rows if e.get("close") == CLOSE["B"]]
+        a_rows = [e for e in rows if e.get("close") == CLOSE["A"]]
+        assert len(b_rows) == NSYM and len(a_rows) == NSYM, (len(b_rows), len(a_rows), rows[:3])
+        fp = [e for e in b_rows if "batch_errors" in e]
+        fn = [e for e in a_rows if "batch_errors" not in e]
+        assert not fp, ("正常批 B 的行被标上别批的 batch_errors（读到了进程级 _LAST_FETCH）", fp[:2])
+        assert not fn, ("超时批 A 的行丢了自己的 batch_errors", fn[:2])
+        assert all(e["batch_errors"] == SIG["A"] for e in a_rows), a_rows[:2]
+        # 行上的 at 必须属于各自批次：A 的行 at 晚于 B 的前 10 行（A 在放行后才写）
+        return {"b_rows": len(b_rows), "a_rows": len(a_rows), "false_positive": len(fp), "false_negative": len(fn)}
+
+
+def test_w6_assess_batch_errors_reachable_paths():
+    """a1de mail#6267 C：W4 钉的是不可达路径——assess('mkt') include_d093=False，errors 只可能含 mkt，而 mkt 空 ⟹
+    fetched 空 ⟹ 0 事件，所以 mkt 快路自身永远产不出 batch_errors；真实可达的是回退 assess('d093')（W4 没用例）。
+    用真实 fetch_remote_pair（只 patch _http_json）把两侧都钉成断言：
+      A assess('d093') + d093 超时：source_change（d093/10 本地 → mkt/12 覆盖？不——d093 超时则 merged 只有 mkt）带 batch_errors.d093；
+      B assess('mkt') + mkt 超时：0 行（不可达写成断言；若将来有人让 mkt 路径也产行，这条会提醒补白名单）。"""
+    def _run(source, fail):
+        with tempfile.TemporaryDirectory(prefix="bars-lock-w6-") as td:
+            _fresh(td)
+            C.BASE = td
+            os.makedirs(os.path.join(td, "cache", "minute", D), exist_ok=True)
+            M.all_universe_symbols = lambda asof, cfg=None: ["sh600001"]
+            M.sina_daily_from_minutes = lambda sym, day: None
+            M.save_local_bars("sh600001", {D: daily(D, 10.0, src="d093")})
+            M.save_local_bars("sh000300", {})
+            cfg = dict(CFG, data=dict(CFG["data"], d093_url="http://127.0.0.1:1/api/v1/kline",
+                                      mkt_url="http://127.0.0.1:1/kline/daily"))
+
+            def http(url, timeout=20):
+                if "kline/daily" in url:
+                    if fail == "mkt":
+                        raise TimeoutError("timed out")
+                    return {"rows": [{"ts": D, "open": 12.0, "high": 12.0, "low": 12.0, "close": 12.0,
+                                      "volume": 1000, "amount": 12000.0}]}
+                if fail == "d093":
+                    raise TimeoutError("timed out")
+                return {"data": [{"ts": D, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 1000}]}
+            old = M._http_json
+            M._http_json = http
+            try:
+                M.assess_ready_source(source, D, cfg)
+            finally:
+                M._http_json = old
+            j = _journal(td)
+            h = json.load(open(os.path.join(td, "state", "sources_health.json"), encoding="utf-8"))
+            b = M.load_local_bars("sh600001", use_mem=False).get(D) or {}
+            return ([{"kind": e["kind"], "from": e.get("from_src"), "to": e.get("to_src"),
+                      "be": e.get("batch_errors")} for e in j if e.get("symbol") == "sh600001"],
+                    (b.get("src"), b.get("close")),
+                    ("batch_errors" in ((h.get("cache_guard") or {}).get("last_same_value_source_change") or {}).get("example", {})))
+    ja, va, ga = _run("d093", "d093")
+    # d093 超时：merged 只有 mkt/12 → 本地 d093/10 被覆盖 → source_change 带 batch_errors.d093（可达路径）
+    assert ja == [{"kind": "source_change", "from": "d093", "to": "mkt", "be": {"d093": "TimeoutError: timed out"}}], ja
+    assert va == ("mkt", 12.0), va
+    jb, vb, gb = _run("mkt", "mkt")
+    # mkt 超时：fetched 空 → 0 事件、磁盘不动（不可达写成断言）
+    assert jb == [] and vb == ("d093", 10.0), (jb, vb)
+    assert ga is False and gb is False, (ga, gb)
+    return {"d093_timeout": ja, "mkt_timeout_rows": jb, "mkt_disk": vb}
+
+
+def test_w7_assess_source_upgrade_carries_and_same_value_example_does_not():
+    """a1de mail#6267 C：W4 没钉 assess 路径的 source_upgrade 与 same_value 两侧。
+      · 本地 sina/10 → 官方 mkt/12 → source_upgrade 带 batch_errors（M4n「白名单去 source_upgrade」会丢）；
+      · 本地 d093/10 → mkt/10 同值 → same_value 不进 journal、cache_guard.last_same_value_source_change.example 不带 batch_errors
+        （M4i/M4u「白名单加 same_value」会把标注漏进 example / flog.cache_changes）。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-w7-") as td:
+        _fresh(td)
+        C.BASE = td
+        os.makedirs(os.path.join(td, "cache", "minute", D), exist_ok=True)
+        syms = ["sh600001", "sh600002"]
+        M.all_universe_symbols = lambda asof, cfg=None: syms
+        M.sina_daily_from_minutes = lambda sym, day: None
+        M.save_local_bars("sh600001", {D: daily(D, 10.0, src="sina")})
+        M.save_local_bars("sh600002", {D: daily(D, 10.0, src="d093")})
+        M.save_local_bars("sh000300", {})
+        closes = {"sh600001": 12.0, "sh600002": 10.0, "sh000300": 11.0}
+
+        def fetch(sym, start, end, cfg=None, timeout=0, include_d093=True):
+            b = daily(D, closes[sym], src="mkt")
+            return ({D: b}, {"selected": "mkt", "errors": {"mkt": "TimeoutError: partial"}}, {"mkt": {D: b}, "d093": {}})
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            M.assess_ready_source("d093", D, CFG)
+        finally:
+            M.fetch_remote_pair = old
+        j = _journal(td)
+        by = {e["symbol"]: e for e in j}
+        assert by["sh600001"]["kind"] == "source_upgrade" and by["sh600001"].get("batch_errors") == {"mkt": "TimeoutError: partial"}, by["sh600001"]
+        assert "sh600002" not in by, by                                               # same_value 不进 journal
+        assert by["sh000300"]["kind"] == "fill" and "batch_errors" not in by["sh000300"], by["sh000300"]
+        h = json.load(open(os.path.join(td, "state", "sources_health.json"), encoding="utf-8"))
+        g = h["cache_guard"]
+        ex = (g.get("last_same_value_source_change") or {}).get("example") or {}
+        assert ex.get("symbol") == "sh600002" and "batch_errors" not in ex, ex
+        assert g["same_value_source_changes_total"] == 1, g
+        return {"source_upgrade": by["sh600001"], "same_value_example": ex}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -961,6 +1165,9 @@ if __name__ == "__main__":
                      ("w_d093_empty_multi_day_flip", test_w_d093_empty_batch_multi_day_flip_then_restore),
                      ("w2_batch_errors_kinds", test_w2_batch_errors_kinds_source_upgrade_and_value_change),
                      ("w3_fill_no_batch_errors", test_w3_fill_rows_never_carry_batch_errors),
-                     ("w4_assess_batch_errors", test_w4_assess_path_carries_batch_errors)):
+                     ("w4_assess_batch_errors", test_w4_assess_path_carries_batch_errors),
+                     ("w5_assess_errors_from_this_batch", test_w5_assess_batch_errors_come_from_this_batch_not_process_global),
+                     ("w6_assess_reachable_paths", test_w6_assess_batch_errors_reachable_paths),
+                     ("w7_assess_upgrade_and_same_value", test_w7_assess_source_upgrade_carries_and_same_value_example_does_not)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))
