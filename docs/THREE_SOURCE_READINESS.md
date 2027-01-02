@@ -1203,3 +1203,45 @@ journal 不回改；e62e 的 `[jcinv]` 只看带 close 的行，不受影响。
 
 **01-04 验收点**：15:30 settle 后 `bars_fetch_log` 里 130 只 `cache_sources` 应只有尾部 ~9 天（不再是 2400 天）；
 journal 不应再出现成批 source_change；若 16:05 fundamentals 50 期后 health `fund_date_semantics` 行数跳变 = 预期。
+
+## §40 晚上市标的 flog.first_day → 只走 12 天尾部增量（e62e mail#5453 follow-up，2027-01-02 17:0x CST，commit 16c8174）
+
+**背景**：e62e 独立复核 49fc4cd（round86f，只读）——`_history_floor` 根因修对了（floor=2017-01-03 =
+sh000300 本地首日，floor_equals_index_first=True），但量出残余：**70/200 只（35%）**晚上市标的
+（`min(local)`=上市日 > floor）仍每次整表重抓，占行数 23.1%（94,189/407,712）；其中 11 只首日仍在
+2017 年内（sh601881 2017-01-23 … sh600025 2017-12-15）。这 70 只 = 16:25/16:26 journal 70 行
+protected_official 的那批（逐只对上）。→ 建议最小改法：flog 记 `first_day` = 本地 bars 最早日，
+判定改 `min(local) > max(floor, flog.first_day)`。
+
+**修**（`src/market.py`）：
+- `_confirmed_first_day(raw, local_min, errors)`：整表抓取（full_branch）后，两源并集最早日 ==
+  本地最早日 → 确认「该日 = 上市首日」；有**可疑失败**（非 404 抓取错误，如 TimeoutError）→ 不确认
+  （远端可能还有更早数据）；d093 对次新股返回 404 是「该源本就没有」，不算可疑。
+- `_update_one_symbol`：`limit = max(floor, old_fd or floor)`；`min(local) > limit` 才整表，
+  否则 12 天尾部。整表后写 `flog[sym].first_day`（`old_fd` 保留，重复抓不丢）。
+  **cache_sources 原样不动**（仍是本批 new_bars 的来源图）——e62e 的 `[jcinv]` 与
+  `cache_sources` 口径不受影响。
+- 本地被截断（有 first_day 后 `min(local) > first_day`）→ 仍整表重抓修复（回归面守住）。
+
+**一次性回填**（`tools/backfill_first_day.py`，默认 dry-run）：177 只 `min(local) > floor` 的标的
+（全部 cache/bars，含 70 只 2026-12-11 期成分）用 20 天小窗口抓 [history_start, local_min+20天]：
+**177/177 确认**（两源并集最早 == 本地最早；其中 3 只 d093 404 = 次新股 sh688801/sz001246/sz301660，
+mkt 最早 == 本地最早，404 不算可疑）→ 0 rejected → 写 `state/bars_fetch_log.json`（新键 `first_day`；
+cache/bars、journal、sources_health 零写；备份 `ops/backups/first-day-20270102T085006Z/`）。
+证据 `share/a94c/evidence/first_day_2027-01-02/`（first_day_verify_fullwindow.json 90 只全窗口核查、
+first_day_verify_smallwindow_all177.json 177 只、backfill_result.json）。
+回填后只读对账：universe(200)+指数 201 只，`min(local) > max(floor, first_day)` 命中 **0**（全部走尾部）；
+sh601881/sz000166/sh600025/sh000300 直接跑 `_update_one_symbol`（fetch 打桩）→ req_start=2026-12-19（12 天尾部）。
+
+**回归**：新 `tools/test_first_day_followup.py`（A 整表确认写 first_day / B 有 first_day 走尾部 /
+B2 无 first_day 仍整表 / C Timeout 不确认 / D 404 不算可疑 / E 远端更早不确认 / F 老票不写 /
+G 远端缺段不确认 / H 有 first_day 后本地截断仍整表 / I 尾部不写 journal / K 端到端落盘）；
+`tools/test_*.py` **35/35 rc=0**；compileall / diff --check 过。变异：忽略 first_day、404 当可疑、
+不保留 old_fd → 均 rc=1。
+
+**上线**：17:02:58 CST restart → engine pid **809559**，idle/error=None，asof=last_settled_asof=2026-12-31，
+46/46，n_leak=0，`last_skip_reason=asof 与信号指纹均未变化`；weights 4668b2626df071f3、mother_curve
+5453e511c63f5155、journal 1534 行均未动；health 仍原 3 个已知 WARN。未 run_now / force settle。
+
+**01-04 验收补充**：15:30 settle 后 `bars_fetch_log` 应有 177 只带 `first_day`（晚上市），
+journal 不应成批 source_change；universe 201 只无一走整表分支。
