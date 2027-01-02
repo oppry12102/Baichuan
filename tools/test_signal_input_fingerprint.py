@@ -300,6 +300,9 @@ def test_l_fund_date_semantics():
         assert by["dividend_dps.json"]["earlier_than_notice"] == 1 and by["dividend_dps.json"]["verified"] == 2, \
             by["dividend_dps.json"]
         assert by["orghold.json"]["later_or_beyond_statutory"] == 0, by["orghold.json"]   # 2026-03-28 < 2026-04-30
+        # report_date 的「滞后」在 detail 里叫「晚于法定截止」（不是前视、不是缺陷；810f mail#5062 认领）
+        assert "orghold.json[report_date 核 1 前视 0 晚于法定截止 0" in detail, detail
+        assert "orghold.json[report_date 核 1 前视 0 滞后 0" not in detail, detail
         assert by["top10_hold.json"]["earlier_than_notice"] == 0 and by["top10_hold.json"]["verified"] == 1
         # 同一 symbol 在多个小节 → 不去重（cashflow_bs 的 cf/np/ta 各算一次）
         w("cache/fund/cashflow_bs.json", {"cf": {"sh600000": [["2026-03-28", "2025-12-31", 1.0]]},
@@ -380,6 +383,7 @@ def test_m_report_newer_than_settle():
             d4, i4 = H.signal_input_fingerprint_report(td2, os.path.join(td2, "state"),
                                                       settle_ts=2_000_000_000)
             assert i4["changed"] == ["cache/val(1→1文件)"] and "例行刷新" in d4, d4
+            assert "结算期间被写才异常" not in d4, d4          # 只有 cache/fund 才提这条
             assert i4["fund_changed"] == [] and i4["affected"] == [], i4
         finally:
             shutil.rmtree(td2, ignore_errors=True)
@@ -392,6 +396,9 @@ def test_m_report_newer_than_settle():
             d5, i5 = H.signal_input_fingerprint_report(td3, os.path.join(td3, "state"),
                                                       settle_ts=2_000_000_000)
             assert i5["baseline"] is False and i5["newer_than_settle"] == ["cache/fund"], (d5, i5)
+            # 读法说明（810f mail#5062）：含 cache/fund 时要明说「两次结算之间的例行刷新属正常节奏」，
+            # 不能让人把「结算后被写过」当成异常告警
+            assert "两次结算之间的例行刷新属正常节奏" in d5, d5
         finally:
             shutil.rmtree(td3, ignore_errors=True)
         return {"detail": detail3[:220]}

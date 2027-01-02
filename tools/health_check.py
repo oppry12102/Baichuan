@@ -280,10 +280,21 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
                             if float(v.get("max_mtime") or 0) > float(settle_ts) + 1.0]
     except (TypeError, ValueError):
         settle_newer = []
+    # 读法（明鉴 810f mail#5062 对齐时序后补）：「结算后被写过」是相对**最近一次 settle** 的墙钟，
+    # 不是异常告警——作者快照的例行刷新（工作日 08:20 全量 / 14:40 补 rzrq·fflow）本来就落在
+    # 「上一次 settle 之后、下一次 settle 之前」；平台 16:05 刷新若晚于当日 settle 也会出现在这里。
+    # 真正异常的是「结算**期间**被写」（changed_during_settle 非空）与「基线后内容变了且没再 settle」。
+    if _FUND_DIR in settle_newer:
+        settle_guide = ("（含 cache/fund：作者快照在最近一次结算之后被写过——两次结算之间的例行刷新属正常节奏；"
+                        "结算期间被写才异常，看 changed_during_settle）")
+    elif settle_newer:
+        settle_guide = "（仅平台例行刷新目录：16:05 刷新晚于当日 settle 时出现，属正常）"
+    else:
+        settle_guide = ""
     if not isinstance(rec, dict) or not isinstance(rec.get("dirs"), dict):
         return (f"尚无 signal_input_fingerprint.json（下次 settle 才落基线）；当前 "
                 + " ".join(f"{k}={v.get('n_files', '?')}" for k, v in cur.items())
-                + f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}"), \
+                + f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}{settle_guide}"), \
                {"baseline": False, "current": cur, "newer_than_settle": settle_newer}
     old = rec["dirs"]
     base_ts = rec.get("baseline_ts")
@@ -332,7 +343,7 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
     detail = (f"基线 asof={rec.get('asof')} reason={rec.get('reason')} at={rec.get('baseline_at')}；"
               f"内容变化 {len(changed)}: {changed[:6]}"
               f"；基线后被写过 {len(newer)}: {newer[:6]}"
-              f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}"
+              f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}{settle_guide}"
               + (f"；cache/fund 变 {len(fund_changed)}: {fund_changed[:6]}" if fund_changed else "")
               + (f"；受影响信号 {len(affected)}: {affected[:8]}" if affected else "")
               + (f"；结算期间就变过 {list(during)[:4]}" if during else "")
@@ -353,6 +364,9 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
 #   amount_match     行 = [披露日, 每股派息] → 在 fundamentals 里按「金额相同且报告期 <= 披露日 <= 报告期+500 天」
 #                    找候选报告期；**所有**候选的 NOTICE_DATE 都晚于披露日才算前视。
 #   report_date      行 = [报告期, ...]（消费者自己加法定披露截止）→ 只统计实际披露日晚于法定截止的行数。
+#                    这里的计数**不是前视、不是缺陷**：消费者（810f__inst_flow / 810f__ind_instflow）
+#                    按「报告期 + 法定截止」保守取数、不依赖 NOTICE_DATE，实际晚披露 1~15 天只会让
+#                    可用日更保守（明鉴 810f mail#5062 认领，生产 32 行；detail 里标「晚于法定截止」）。
 # 局限：cache/fundamentals 只有最近 12 期，更早的行 unverifiable（只做抽查，不宣称全覆盖）。
 _FUND_DATE_SEMANTICS = {
     "cashflow_bs.json": ("row_report_date", 1),
@@ -520,7 +534,8 @@ def fund_date_semantics_report(base):
                             ex.append(f"{sym} {rd} 实际披露晚于法定截止 {lag - lim} 天")
         rows_out.append({"file": fn, "kind": kind, "verified": ver, "earlier_than_notice": early,
                          "later_or_beyond_statutory": late, "unverifiable": unv, "examples": ex})
-        parts.append(f"{fn}[{kind} 核 {ver} 前视 {early} 滞后 {late} 无法核 {unv}]"
+        late_label = "晚于法定截止" if kind == "report_date" else "滞后"
+        parts.append(f"{fn}[{kind} 核 {ver} 前视 {early} {late_label} {late} 无法核 {unv}]"
                      + (f" 例 {ex[:2]}" if ex else ""))
     return "；".join(parts), rows_out
 

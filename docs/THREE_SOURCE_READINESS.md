@@ -1091,3 +1091,9 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
    （该工具本就 `allow_net=True` 写生产 cache/bars）：`state/bar_source_events.jsonl` 12:53–13:00 追加 11 条
    （sh600031 五个 2017–2018 历史日 d093→mkt→d093 来回、净 close 变化 0；sh600276 12-31 protected_official 1 条）
    + 676 条 same_value_source_change（只计数）。**净 close 变化 0 格**；weights/mother_curve 未动。
+9) **读法澄清**（810f mail#5062，时序对齐 + orghold 认领）：「结算后被写过」是相对**最近一次 settle** 的墙钟，
+   **不是异常告警**——作者快照的例行刷新（工作日 08:20 全量 / 14:40 补 rzrq·fflow）本来就落在两次结算之间，
+   平台 16:05 刷新晚于当日 settle 时也会出现。真正异常的是 `changed_during_settle` 非空（结算**期间**被写）
+   与「基线后内容变了且没再 settle」。health 文案已带这条读法（settle_guide）。`fund_date_semantics` 的
+   orghold 计数在 detail 里改标「晚于法定截止」（原「滞后」）：消费者 810f__inst_flow / 810f__ind_instflow
+   按「报告期 + 法定截止」保守取数、不依赖 NOTICE_DATE，晚披露 1~15 天只会让可用日更保守 → **非前视、非缺陷**（生产 32 行）。
