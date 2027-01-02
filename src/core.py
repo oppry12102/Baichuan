@@ -328,7 +328,26 @@ def discover_signals():
 
 
 def load_meta(sdir):
-    return C.read_json(os.path.join(sdir, "meta.json"), {}) or {}
+    """信号 meta.json → dict（唯一读取入口）。
+
+    a1de mail#4702 G4：非 dict 的 meta.json（number/list/str）曾能把该 asof 的自动结算
+    一直挡住（fingerprint 那步 k in meta 抛 TypeError，scheduler 只写 scheduler_error；
+    list/str 指纹不抛但 settle 走到 meta.get("top_n") 抛 AttributeError），两条路都不写
+    last_fingerprint → 每轮重试每轮失败。这里统一归一成 {}（等同空 meta），
+    指纹与结算两侧口径一致；同时留一个进程内告警表给 status/health 展示。
+    """
+    raw = C.read_json(os.path.join(sdir, "meta.json"), {})
+    if isinstance(raw, dict):
+        return raw
+    if raw not in (None, {}):        # None 视同缺文件（read_json 的默认）
+        try:
+            META_BAD.append({"dir": os.path.basename(str(sdir)), "type": type(raw).__name__})
+        except Exception:
+            pass
+    return {}
+
+
+META_BAD = []      # 非 dict meta.json 归一告警（load_meta 侧写，status 读取展示用）
 
 
 def map_scores_to_target(scores, asof, u_set, raw_by_sym, cfg, top_n, meta=None):
@@ -678,8 +697,22 @@ _META_DISPLAY_ONLY = ("author", "name", "thesis")
 
 
 def meta_behavior_payload(meta):
-    """meta 的行为子集（规范化比较用；缺省键保留「未写」态，写回 null 与不写等价）。"""
-    meta = meta or {}
+    """meta 的行为子集（规范化比较用）。
+
+    口径（a1de mail#4702 G1 订正）：**「写回 null」与「键不写」不等价**——
+    只要行为键出现在 meta 里（哪怕值是 null）就进指纹，指纹会变 → 最多多一轮幂等 settle。
+    这是有意为之：故意不把 null 归一成缺省。原因（逐键复算）：
+      · target_exposure / max_single_target 写 null → map_scores_to_target 的
+        float(meta.get(..., default)) 拿到 None → TypeError（坏 meta 该报错）；
+      · allow_network 写 null → bool(None) 静默变 False（比报错更坏的静默错）；
+      · 其余 7 键（top_n/horizon_days/timeout_s/mem_mb/params/engine_cfg/weighting）
+        null 与缺省行为等价。
+    归一 null 会把「本该报错的坏 meta」变成「静默用默认值」，方向更危险 → 只保留
+    「假阳（多一轮 settle）而不漏检」，注释与实现对齐。
+    非 dict 的 meta（list/str/number）由 load_meta 归一成 {}（a1de G4）。
+    """
+    if not isinstance(meta, dict):
+        return {}
     return {k: meta.get(k) for k in META_BEHAVIOR_KEYS if k in meta}
 
 
@@ -691,7 +724,15 @@ def compute_signals_fingerprint(signals_map, cfg):
         h.update(C.sha256_file(sp).encode())
         mp = os.path.join(os.path.dirname(sp), "meta.json")
         if os.path.exists(mp):
-            meta = C.read_json(mp, {}) or {}
+            meta = C.read_json(mp, {})
+            if not isinstance(meta, dict):
+                # 非 dict meta 按空 meta 进指纹（与 load_meta / settle 侧同口径，G4）
+                try:
+                    META_BAD.append({"dir": os.path.basename(os.path.dirname(mp)),
+                                     "type": type(meta).__name__})
+                except Exception:
+                    pass
+                meta = {}
             h.update(json.dumps(meta_behavior_payload(meta), sort_keys=True,
                                 ensure_ascii=False, separators=(",", ":")).encode())
     h.update(json.dumps(cfg.get("signal"), sort_keys=True).encode())

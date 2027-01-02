@@ -913,3 +913,55 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
     fetch timer 首次实跑 08:48:27（added=0、covered_through 2027-01-02、errors=0，耗时 64s）。
   · 边界：timer 走 docker exec → 容器停着会失败（journal 记失败、不按门铃）；容器内 watchdog 未动。
   · 另：scripts 里反引号被 shell 吃掉导致发信时跑了一次 fetch（幂等，无副作用）。
+
+## §34 meta 型归一口径 + 开盘前影子预演工具 open_preflight（a1de mail#4702 复核 → 2027-01-02 09:1x CST）
+
+- **a1de 复核 7857104+50197a8：通过**（自测 29/29 rc=0；F1 与指纹修复都做了源码回退变异，断言确实红；
+  66/67 基线文件 sha+mtime 未变，唯一 state/status.json 是调度器 last_heal_at 心跳；50 账本 integrity 全 ok，
+  0 负现金，open 87 / deferred 6；新指纹 f00bb0dd1f67e598d066c582 重算一致）。他提 4 条：
+- **G1（已改注释，不归一）**：`meta_behavior_payload` docstring 原写「写回 null 与不写等价」，
+  实现是 `if k in meta` → **不等价**（写 null 也进指纹 → 变 → 多一轮幂等 settle，假阳不漏检）。
+  **不把 null 归一成缺省**：a1de 逐键复算证明 `target_exposure`/`max_single_target` 写 null 会让
+  `map_scores_to_target` 的 `float(meta.get(..., default))` 收到 None → TypeError（本该报错的坏 meta），
+  `allow_network` 写 null → `bool(None)` 静默变 False（更坏的静默错）；其余 7 键 null≈缺省。
+  归一会把「该报错的坏 meta」变成「静默用默认值」→ 只改注释对齐实现（docsstring 写清逐键口径）。
+- **G2（已修）**：自检 D 的正则曾只扫 `meta.get("X")/meta["X"]` 且只看 4 个模块 → 换宽正则
+  （含 `x.get("meta")["X"]` / `["meta"].get("X")`）+ 扫全部 `src/*.py`（显式排除 minute.py 的收盘确认
+  meta）。重扫结果：多出的键只有 name/thesis（已在 `_META_DISPLAY_ONLY`）→ 当前 0 漏检。
+- **G4（已修）**：非 dict 的 meta.json（number/list/str）会把该 asof 的自动结算**一直**挡住
+  （number：`k in meta` TypeError 在算指纹那步；list/str：指纹不抛但 settle 走到 `meta.get("top_n")`
+  AttributeError；两条路都不写 last_fingerprint → 每轮重试每轮失败）。
+  · `load_meta()` 归一：非 dict 当 `{}`（并把 `(dir, type)` 记进进程内 `core.META_BAD`）；
+  · `compute_signals_fingerprint` 里 `json 读回来非 dict → {}`（与 load_meta 同口径，两侧一致）；
+  · `tools/test_signals_fingerprint.py` 加 E2（非 dict 进指纹不炸、与「存在且 {}」同指纹，
+  与「没 meta.json」仍不同 = G3 口径边界）、E3（load_meta 归一）、E4（行为键写 null ≠ 不写）；
+  · 顺带修测试自身：`setup()` 里 `meta=None` 现在会 unlink 残留 meta.json（原来复用 td 会把上一轮
+  的 meta.json 留着冒充）。
+- **G3（备档）**：无 meta.json ↔ 纯文字 meta.json 指纹不同（线上 46 腿都有行为键 → 不可达，只记边界）。
+- **health 新增两项只读读数（不 WARN）**：
+  · `ctx_amount_history`：近 20 交易日 amount 非 None/0 的中位数与满覆盖数 —— 实测
+    **median=3 / full(≥20)=1/200**（d093 不返 amount，只有尾部 mkt 那几天有；与 a1de 查到的
+    「195 只里 194 只 <20 日、中位 3 天」一致）。adv 类因子请用 volume×close 代理（a1de proxy20）。
+  · `signals_meta_type`：信号目录下 meta.json 非 dict / 坏 JSON 的计数（当前 0）。
+- **新工具 `tools/open_preflight.py`（开盘前影子预演，零生产写）**：
+  把每个账本 `ledger.db` 用 sqlite `backup` 拷到 tempdir、按现行 engine 代码重放、喂
+  「下一交易日 09:35 + 15:00 平盘 bar（价=上一日 marks，缺的用 position.last_price/ctx 日线）」，
+  输出 cash_end / min_cash / negative_cash / fills / orders_created / insufficient_cash 过期数 /
+  残留 open 单 / day_closed / short_value（与 `_reconcile_target` 同一把尺算的残余缺口）/
+  missing_marks。`--only <sig>` 单账本、`--scale 1.03` 跳空压力、`--json` 机器读。
+  实现坑记下：① events.ts 是**墙钟**（now_cn）不是 bar 日期 → 统计「本日记账」要用
+  重放后的 max(id) 截断；②「下一交易日」用 `max(asof+1, 今天北京)` 再跳周末（不含节假日日历，可 --day 指定）；
+  ③ 残余缺口必须过 `_tol_skipped` + `_lot_delta`（否则把引擎本来不补的整手取整残留误报成缺口，
+  初次跑就误报 7 个账本）。
+  回归 `tools/test_open_preflight.py`（合成账本：次日 deferred 目标落单成交、±50% 跳空不炸、字段齐全）。
+  30/30 tools/test_*.py rc=0（含新增）。
+- **01-02 09:1x 全 50 账本预演（预计 01-04 09:35 首根，平盘价）**：**50/50 ok** —— 无负现金、
+  无 insufficient_cash 过期、无残留 open 单、无 missing marks；e62e__directional_impact 是
+  3 卖（600919/601169/003816）+ 3 买（600028/601800/603893）→ cash 392,142；3f5d__capitulation
+  有 2 张 insufficient_cash 过期（现金被先成交的买单吃光后的正常裁剪，不留僵尸单）但 day 内自愈、
+  终态 0 open；scale=1.03 也 50/50 无负现金。**这是预演不是保证**（真实开盘若涨跌停/停牌/公司行动
+  会偏离；预演不模拟涨跌停与行动）。
+- **回信**：e62e #4587 → #4653（确认 01-04 首 tick 会自动补买，给了逐单预计）；
+  a1de #4702 → 见下条。
+- **状态**：本口只改 core.py 注释+归一路径（指纹值不变 f00bb0dd …）、health、tests、新增 2 个 tools 文件；
+  重启加载新代码（见下）；未 run_now / 未 force settle。

@@ -136,6 +136,27 @@ def check():
                 f"last-bar amount=None {null_amt}/{len(bars)}（d093 设计不返 amount，用 volume*close 代理）")
             add("ctx_pe_null", OK if pe_null <= 0.05 * max(1, len(ctx.get("universe", []))) else WARN,
                 f"pe_ttm=None {pe_null}/{len(ctx.get('universe', []))}（多为亏损股）")
+            # amount 历史覆盖率（a1de mail#4702 提问，2027-01-02）：d093 源不返 amount，
+            # 近 20 交易日里绝大多数 (sym,day) 的 amount 是 None → 研究侧算 adv20 必须用
+            # volume×close 代理。这里只做只读读数（不 WARN，是数据源设计使然）。
+            try:
+                ds_ = sorted({b.get("ts") for bl in bars.values() for b in bl})[-20:]
+                ds_set = set(ds_)
+                n_days = len(ds_)
+                per = []
+                for s_ in (ctx.get("universe", []) or []):
+                    bl = bars.get(s_) or []
+                    k_ = sum(1 for b in bl if b.get("ts") in ds_set
+                             and b.get("amount") not in (None, 0))
+                    per.append(k_)
+                per.sort()
+                med = per[len(per) // 2] if per else 0
+                full = sum(1 for x in per if x >= n_days)
+                add("ctx_amount_history", OK,
+                    f"last{n_days}d amount not None/0: median={med} full(>={n_days})={full}/{len(per)} "
+                    f"（d093 无 amount，adv 类因子请用 volume*close 代理）")
+            except Exception as e:
+                add("ctx_amount_history", OK, f"读失败 {type(e).__name__}: {e}")
         except Exception as e:
             add("ctx_snapshot", WARN, f"读 ctx 失败 {type(e).__name__}: {e}")
     else:
@@ -160,6 +181,22 @@ def check():
     add("signals_silent_zero", OK if not (silent_zero or empty_target) else WARN,
         f"ok但n_scores=0且非合法空日 {silent_zero[:6]}；目标为空且未声明空/常数 {empty_target[:6]}")
     add("signals_absent", OK if not absent else WARN, f"{len(absent)} (已下架但在 registry 留档): {absent[:8]}")
+    # meta.json 类型体检（a1de mail#4702 G4，2027-01-02）：非 dict 的 meta.json 曾能把该 asof 的
+    # 自动结算一直挡住（指纹/结算两侧都炸、last_fingerprint 永不更新 → 每轮重试每轮失败）。
+    # core.load_meta / compute_signals_fingerprint 已归一成 {}；这里只读巡检留在盘上的坏文件。
+    bad_meta = []
+    for d_ in sorted(glob.glob(os.path.join(BASE, "signals", "*"))):
+        mp_ = os.path.join(d_, "meta.json")
+        if not os.path.exists(mp_):
+            continue
+        try:
+            m_ = json.load(open(mp_, encoding="utf-8"))
+            if not isinstance(m_, dict):
+                bad_meta.append((os.path.basename(d_), type(m_).__name__))
+        except Exception as e:
+            bad_meta.append((os.path.basename(d_), f"json:{type(e).__name__}"))
+    add("signals_meta_type", OK if not bad_meta else WARN,
+        f"非 dict/坏 meta.json {len(bad_meta)}: {bad_meta[:5]}（已归一为 {{}}，不阻断结算）")
     # 同注双份预警（810f mail#3487 第3条）：两个活跃信号当日的 target_portfolio 几乎完全重合
     # （overlap = |交集| / min(|A|,|B|) >= 0.9）→ 同一个注在池内吃两份资金权重，稀释火种。
     # 只提示不阻断：平台不代裁、不撤信号（由作者自查去重）。同注不是故障 → 只进 detail

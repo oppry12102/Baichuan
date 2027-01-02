@@ -40,9 +40,12 @@ def setup(td, metas, sig_src="# sig\nX = 1\n"):
         d = Path(td) / "signals" / sid
         d.mkdir(parents=True, exist_ok=True)
         (d / "signal.py").write_text(sig_src, encoding="utf-8")
+        mp = d / "meta.json"
         if meta is not None:
-            (d / "meta.json").write_text(meta if isinstance(meta, str)
-                                         else json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            mp.write_text(meta if isinstance(meta, str)
+                          else json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        elif mp.exists():
+            mp.unlink()          # None = 没有 meta.json（不能让上一轮的残留文件冒充）
         sigs[sid] = str(d / "signal.py")
     return sigs
 
@@ -79,16 +82,40 @@ def main():
         # E 缺 meta.json / 非法 JSON 不炸
         assert fp(td, {"bb__nometa": None}) != ""
         assert fp(td, {"cc__bad": "{not json"}) != ""
-    # D 白名单自检（只读源码）
+        # E2 非 dict meta.json（a1de mail#4702 G4）：按空 meta 进指纹（不炸、与「文件存在但 {}」同指纹；
+        #   与「完全没 meta.json」仍不同——G3 口径边界 absent != text_only）
+        f_empty = fp(td, {"bb__nonedict": {}})
+        f_absent = fp(td, {"bb__nonedict": None})
+        for bad in (42, [1, 2], "hello", 3.14, True):
+            got = fp(td, {"bb__nonedict": bad})
+            assert got == f_empty, (bad, got, f_empty)
+        assert f_empty != f_absent
+        # E3 load_meta 对非 dict 归一成 {}（settle 侧同口径；不抛 AttributeError）
+        d_bad = Path(td) / "signals" / "dd__nonedict"
+        d_bad.mkdir(parents=True, exist_ok=True)
+        (d_bad / "meta.json").write_text("42", encoding="utf-8")
+        assert K.load_meta(str(d_bad)) == {}
+        # E4 行为键写 null ≠ 键不写（a1de G1：故意不归一，防静默用默认值）
+        m_null = dict(base_meta); m_null["target_exposure"] = None
+        assert fp(td, {"aa__one": m_null}) != f0
+    # D 白名单自检（只读源码）。a1de mail#4702 G2：换宽正则 + 扫全部 src/*.py
+    # （minute.py 的 meta 是收盘确认元数据，显式排除），并覆盖 ent.get("meta").get("X")
+    # / registry[sid].get("meta")["X"] 这类「不叫 meta 变量名」的读法。
     allowed = set(K.META_BEHAVIOR_KEYS) | set(K._META_DISPLAY_ONLY)
     used = set()
-    # 只扫会接触「信号 meta.json」的模块（minute.py 里的 meta 是收盘确认元数据，无关）
-    for p in [BASE / "src" / n for n in ("core.py", "server.py", "signal_worker.py", "allocator.py")]:
+    src_dir = BASE / "src"
+    for p in sorted(src_dir.glob("*.py")):
+        if p.name == "minute.py":
+            continue
         txt = p.read_text(encoding="utf-8")
-        used |= set(re.findall(r'(?<![A-Za-z_])meta(?:\.get\(|\[)"([a-zA-Z_]+)"', txt))
+        used |= set(re.findall(r'(?<![A-Za-z_])meta\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+        used |= set(re.findall(
+            r'\.get\(\s*["\']meta["\']\s*\)\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+        used |= set(re.findall(
+            r'\[\s*["\']meta["\']\s*\]\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
     missing = sorted(used - allowed)
     assert not missing, f"src 读了 meta 键但不在指纹白名单/展示名单里: {missing}"
-    print(json.dumps({"ok": True, "cases": 5, "behavior_keys": list(K.META_BEHAVIOR_KEYS),
+    print(json.dumps({"ok": True, "cases": 7, "behavior_keys": list(K.META_BEHAVIOR_KEYS),
                       "meta_keys_read_in_src": sorted(used),
                       "production_ledger_written": False}, ensure_ascii=False, indent=1))
 
