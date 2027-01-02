@@ -764,6 +764,48 @@ def check():
                     f"（d093 无 amount，adv 类因子请用 volume*close 代理）")
             except Exception as e:
                 add("ctx_amount_history", OK, f"读失败 {type(e).__name__}: {e}")
+            # 复权锚读数（元探 5c41 mail#6321 三问，2027-01-02）：ctx["bars"] 的复权 cum 从
+            # **窗口首根**重置为 1.0（build_ctx 先切 lookback 根再 adjusted_view），窗口随 asof
+            # 每天滑 1 根 → 窗口左端掉出一个除权日时该股整条复权价序列乘一个常数（收益率不变，
+            # 读绝对价位的信号名单会随锚变）。这是口径不是故障，恒 OK；只把「今天有多少只、
+            # 窗口首根恰是除权日的是谁、cum 分布」摆出来，供研究员判断门槛跨越。
+            # 不抓网：公司行动表走本地缓存（allow_net=False）；缺表时静默跳过。
+            try:
+                uni_ = [s_ for s_ in (ctx.get("universe") or []) if bars.get(s_)]
+                cum_ = {}
+                for s_ in uni_:
+                    bl = bars[s_]
+                    rp = os.path.join(BASE, "cache", "bars", f"{s_}.json")
+                    if not (bl and os.path.exists(rp)):
+                        continue
+                    rb = (C.read_json(rp, None) or {}).get("bars") or {}
+                    r = rb.get(bl[-1].get("ts")) if isinstance(rb, dict) else None
+                    if r and r.get("close"):
+                        cum_[s_] = bl[-1]["close"] / r["close"]
+                vals = sorted(cum_.values())
+                first_ts = min((bl[0].get("ts") for bl in bars.values() if bl), default=None)
+                ex_first = []
+                if first_ts and uni_:
+                    cfg_ = C.load_config()
+                    am = M.get_actions_map(sorted(set(uni_)), cfg_["data"]["history_start"], asof,
+                                           {}, cfg=cfg_, allow_net=False)
+                    for s_ in uni_:
+                        a = (am.get(s_) or {}).get(first_ts)
+                        if isinstance(a, dict) and (a.get("share_mult") not in (None, 1.0) or (a.get("cash_div") or 0) > 0):
+                            ex_first.append(f"{s_}(mult={a.get('share_mult')},div={a.get('cash_div')})")
+                if vals:
+                    q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))]
+                    dist = (f"cum min={vals[0]:.4f} p50={q(0.5):.4f} p95={q(0.95):.4f} max={vals[-1]:.4f}"
+                            f" non1={sum(1 for v in vals if abs(v - 1) > 1e-6)}/{len(vals)}")
+                else:
+                    dist = "cum n/a（cache/bars 缺）"
+                tip = ("；首根除权日：该根 close/prev_close-1 为未除权旧口径、其 cum 因子被窗口丢弃，"
+                       "下一 asof 窗口滑过它时该股复权价整体乘一个常数") if ex_first else ""
+                add("ctx_cum_anchor", OK,
+                    f"anchor=window_first[{first_ts}] {dist} 首根除权日={len(ex_first)} {ex_first[:6]}"
+                    f"（锚随 asof 滑动；读绝对价位的信号名单会随锚变，收益率不受影响；preview_backtest 为全历史锚）{tip}")
+            except Exception as e:
+                add("ctx_cum_anchor", OK, f"读失败 {type(e).__name__}: {e}")
         except Exception as e:
             add("ctx_snapshot", WARN, f"读 ctx 失败 {type(e).__name__}: {e}")
     else:
