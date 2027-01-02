@@ -5,10 +5,11 @@
 背景：`_LOCK` 只在单进程内生效、且只包住单次 load / save。引擎与研究工具并发跑时，两个进程各自
 load→merge→save 同一个 cache/bars/<sym>.json 会**丢更新**——生产实测 sh600309 2018-08-06：
 journal 07:54:07 记 d093→mkt 47.05，cache 现值却是 d093/47.04，之后 journal 再无该 (sym,day) 行、flog.cache_changes 也无。
-归因（2027-01-02 复核 e62e mail#5726 §三后修正）：**丢更新发生在 07:54 同批并发**——窄窗口回测（end=历史日 →
-_merge_source_maps 对 day==end 取 mkt/47.05）与正常尾部刷新各自在取数前读盘、无锁整文件写回；正常线程的旧快照里
-仍是 d093/47.04，合并 d093/47.04 = refresh（不进 journal、不进 cache_changes），save 整文件盖回。12:58 那批只是把
-已是 d093/47.04 的文件又 refresh 了一遍，不是肇事者（若 07:54 真落了盘，12:58 必留 source_change 行）。V 钉住这条序列。
+归因（2027-01-02 复核 e62e mail#5726 §三后修正；a1de mail#5901 再修正触发源）：**丢更新发生在 07:54 同批并发**——
+07:54 那批的 raw.d093 为空（超时/断连/静默空）→ _merge_source_maps 把窗口内全部 d093≠mkt 的日子换到 mkt（sh600031
+同秒 5 天、sh600276/sh600309 各 1 天；窄窗口 end=历史日一次最多换 1 天，解释不了）；同时另一线程用**取数前旧快照**
+（d093/47.04）合并 → refresh（不进 journal、不进 cache_changes）→ save 整文件盖回。12:58 那批只是把已是 d093/47.04
+的文件又 refresh 了一遍（若 07:54 真落了盘，12:58 必留 source_change 行）。V 钉住「并发盖回必须可见」，W 钉住触发源本身。
 另外同源但值变了原先记 kind="refresh"，而 _record_cache_events 会把 refresh 丢掉 → 静默改值。
 
 覆盖：
@@ -35,9 +36,12 @@ _merge_source_maps 对 day==end 取 mkt/47.05）与正常尾部刷新各自在�
   S **floor 与 need_start 的三种关系**（F2）：need_start 晚于指数末日 → 回退 need_start；早于指数首日 →
     指数首日（日历本身没有 2015–2016，不是缺口；抬到指数首日才不会每票整表回 2015）；生产口径 2017-01-03 不变。
   T **日历读失败不缓存**（F3）：异常路径直接返回 need_start 且不写缓存，之后日历恢复要能算出真 floor。
-  V **生产序列复现**（e62e mail#5726 §三）：窄窗口（end=历史日，mkt 优先）先写 mkt/47.05 → 正常窗口（历史日 d093 优先）
-    后到 47.04。锁前：后到者用取数前旧快照（d093/47.04）合并 → refresh 静默盖回；锁后：锁内重读拿到 mkt/47.05 →
+  V **生产序列复现**（e62e mail#5726 §三）：并发线程先写 mkt/47.05 → 本线程后到 47.04（历史日 d093 优先）。
+    锁前：后到者用取数前旧快照（d093/47.04）合并 → refresh 静默盖回；锁后：锁内重读拿到 mkt/47.05 →
     必须记 source_change mkt→d093（journal + cache_changes 可见），且磁盘末值 == journal 末行 close。
+  W **触发源=d093 当批空**（a1de mail#5901）：raw.d093 空（errors.d093=TimeoutError）→ 窗口内**多日同秒** d093→mkt
+    （生产 07:54 形态；end 逻辑做不到）→ 每行带 batch_errors → d093 恢复后换回 → journal 两段都可见、磁盘==journal 末行；
+    正常批（errors 空）的行**不带** batch_errors（零字节）。
 隔离 tempdir，零生产读写、无网络。
 """
 import contextlib
@@ -676,7 +680,7 @@ def test_t_floor_read_failure_not_cached():
 
 def test_v_narrow_window_then_normal_window_is_visible():
     """e62e mail#5726 §三：生产 sh600309 2018-08-06 的丢更新不是 12:58 整表重抓，而是 07:54 同批并发——
-    窄窗口回测线程（end=历史日 → mkt 优先）在**本线程取数期间**把 mkt/47.05 落盘；本线程（正常窗口，历史日 d093 优先）
+    并发线程（该批 raw.d093 空 → 历史日换 mkt，a1de mail#5901）在**本线程取数期间**把 mkt/47.05 落盘；本线程（d093 优先）
     若用取数前旧快照（d093/47.04）合并 d093/47.04 → refresh 静默盖回、无 journal 行（锁前实况）。
     锁后：锁内重读拿到 mkt/47.05 → 必须记 source_change mkt→d093（journal + cache_changes 可见），磁盘末值 == journal 末行。"""
     with tempfile.TemporaryDirectory(prefix="bars-lock-v-") as td:
@@ -689,7 +693,7 @@ def test_v_narrow_window_then_normal_window_is_visible():
 
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             assert end == "2099-01-07", (start, end)
-            # 模拟「取数期间」并发窄窗口回测线程（end=HIST，day==end → mkt 优先）整文件写回 mkt/47.05 并落 journal
+            # 模拟「取数期间」并发线程（该批 raw.d093 空 → 历史日换 mkt）整文件写回 mkt/47.05 并落 journal
             d = json.load(open(path, encoding="utf-8"))
             d["bars"][HIST] = daily(HIST, 47.05, src="mkt")
             C.atomic_write_json(path, d)
@@ -717,6 +721,61 @@ def test_v_narrow_window_then_normal_window_is_visible():
             M.fetch_remote_pair = old
     return {"journal": got, "disk": (disk["src"], disk["close"])}
 
+def test_w_d093_empty_batch_multi_day_flip_then_restore():
+    """a1de mail#5901：多日同秒 d093→mkt 的触发是 raw.d093 当批空，不是窄窗口 end。
+    钉住：① d093 空 → 窗口内所有 d093≠mkt 的日子同秒换 mkt（end 逻辑最多换 1 天）；② 每行 source_change 带
+    batch_errors（事后从 journal 可见「那批 d093 空过」）；③ d093 恢复 → 换回 d093，journal 两段都在、磁盘==末行；
+    ④ 正常批（errors 空）的行不带 batch_errors。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-w-") as td:
+        _fresh(td)
+        C.BASE = td
+        H1, H2, H3 = "2099-01-05", "2099-01-06", "2099-01-07"   # 历史日；H1/H2 两源差 1 分，H3 同值
+        END = "2099-01-20"
+        M.save_local_bars(SYM, {H1: daily(H1, 10.01, src="d093"), H2: daily(H2, 10.01, src="d093"),
+                                H3: daily(H3, 10.5, src="d093")})
+        raw_mkt = {H1: daily(H1, 10.02, src="mkt"), H2: daily(H2, 10.02, src="mkt"),
+                   H3: daily(H3, 10.5, src="mkt"), END: daily(END, 11.0, src="mkt")}
+        raw_d093 = {H1: daily(H1, 10.01, src="d093"), H2: daily(H2, 10.01, src="d093"),
+                    H3: daily(H3, 10.5, src="d093"), END: daily(END, 11.0, src="d093")}
+        old = M.fetch_remote_pair
+        try:
+            def fetch_empty(sym, start, end, cfg=None, timeout=20, include_d093=True):
+                merged = M._merge_source_maps(raw_mkt, {}, "mkt", "d093", end)
+                return merged, {"selected": "mkt", "errors": {"d093": "TimeoutError: timed out"}}, {"mkt": raw_mkt, "d093": {}}
+            M.fetch_remote_pair = fetch_empty
+            flog = {}
+            M._update_one_symbol(SYM, "2099-01-01", END, CFG, force=True, fetch_log=flog, allow_sina_fill=False)
+            chg = [e for e in flog[SYM]["cache_changes"] if e.get("kind") == "source_change"]
+            got = [(e["day"], e["from_src"], e["to_src"], e.get("close")) for e in chg]
+            assert got == [(H1, "d093", "mkt", 10.02), (H2, "d093", "mkt", 10.02)], got       # 多日、同一次合并
+            assert len({e["at"] for e in chg}) == 1, chg                                           # 同秒
+            assert all(e.get("batch_errors") == {"d093": "TimeoutError: timed out"} for e in chg), chg
+            assert flog[SYM]["errors"] == {"d093": "TimeoutError: timed out"}
+            disk = M.load_local_bars(SYM, use_mem=False)
+            assert disk[H1]["src"] == "mkt" and disk[H1]["close"] == 10.02
+
+            def fetch_ok(sym, start, end, cfg=None, timeout=20, include_d093=True):
+                merged = M._merge_source_maps(raw_mkt, raw_d093, "mkt", "d093", end)
+                return merged, {"selected": "d093+mkt", "errors": {}}, {"mkt": raw_mkt, "d093": raw_d093}
+            M.fetch_remote_pair = fetch_ok
+            M._FETCHED_TAIL.clear()
+            flog = {}
+            M._update_one_symbol(SYM, "2099-01-01", END, CFG, force=True, fetch_log=flog, allow_sina_fill=False)
+            chg2 = [e for e in flog[SYM]["cache_changes"] if e.get("kind") == "source_change"]
+            got2 = [(e["day"], e["from_src"], e["to_src"], e.get("close")) for e in chg2]
+            assert got2 == [(H1, "mkt", "d093", 10.01), (H2, "mkt", "d093", 10.01)], got2     # 恢复换回（可见）
+            assert all("batch_errors" not in e for e in chg2), chg2                             # 正常批零字节
+            disk = M.load_local_bars(SYM, use_mem=False)
+            assert disk[H1]["src"] == "d093" and disk[H1]["close"] == 10.01
+            j = [e for e in _journal(td) if e.get("day") in (H1, H2) and e.get("kind") == "source_change"]
+            assert [(e["from_src"], e["to_src"]) for e in j] == [("d093", "mkt"), ("d093", "mkt"), ("mkt", "d093"), ("mkt", "d093")], j
+            assert all(e.get("batch_errors") for e in j[:2]) and all("batch_errors" not in e for e in j[2:]), j
+            assert abs(float(j[-1]["close"]) - float(disk[j[-1]["day"]]["close"])) < 1e-9
+        finally:
+            M.fetch_remote_pair = old
+    return {"flip": got, "restore": got2, "journal_rows": len(j)}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -739,6 +798,7 @@ if __name__ == "__main__":
                      ("r_floor_cache_key_has_base", test_r_floor_cache_key_includes_base),
                      ("s_floor_not_before_need_start", test_s_floor_not_before_need_start),
                      ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached),
-                     ("v_narrow_then_normal_visible", test_v_narrow_window_then_normal_window_is_visible)):
+                     ("v_narrow_then_normal_visible", test_v_narrow_window_then_normal_window_is_visible),
+                     ("w_d093_empty_multi_day_flip", test_w_d093_empty_batch_multi_day_flip_then_restore)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))

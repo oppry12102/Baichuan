@@ -21,6 +21,8 @@
   I 首日确认后，尾部增量抓取不再重写 first_day（old_fd 保留，不是 None）；
   J 尾部刷新不写 journal / 不建 health（first_day 是纯取数记录语义）。
   K 端到端 ensure_bars：首次整表确认 first_day 落盘；第二次只走尾部窗口，first_day 保留。
+  X（a1de mail#5901 ④）任一官方源**静默空**（有响应 0 行、无 error）→ 不确认（d093 是历史优先源，缺席时 rmin 只是 mkt 的最早日）；
+    对照：该源 404 仍算合法缺席（D）；两源都在且同值 → 正常确认（A）。
   L/W（a1de mail#5752 B）first_day 是 window-bound：flog 同时记 first_day_floor（确认时 floor）；
     floor 前移（指数缓存补到更早 / history_start 前移）→ first_day 失效 → 整表重抓并按新 floor 重确认；
     floor 相同 → 仍只走尾部；尾部刷新保留 first_day_floor 不漂移；缺 first_day_floor 的旧条目视为未确认。
@@ -111,7 +113,7 @@ def test_a_full_refetch_confirms_and_writes_first_day():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
 
         _run(fetch, flog)
         assert seen and seen[0] == "2099-01-01", seen          # 无 first_day → 整表
@@ -128,7 +130,7 @@ def test_b_with_first_day_tail_only_and_kept():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
 
         _run(fetch, flog)
         assert seen, "should fetch tail"
@@ -157,7 +159,7 @@ def test_c_suspicious_error_no_first_day():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             bars = {d: daily(d) for d in LOCAL_DAYS}
             return bars, {"selected": "d093", "errors": {"mkt": "TimeoutError: timed out"}}, \
-                   {"mkt": {}, "d093": bars}
+                   {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert "first_day" not in flog[SYM], flog[SYM]
         return {"first_day": flog[SYM].get("first_day")}
@@ -181,7 +183,7 @@ def test_e_remote_earlier_not_confirmed():
         # 远端有更早数据（LOCAL 缺 IPO 后的 2 天）→ 不确认，且合并后本地被补上
         bars = {d: daily(d) for d in LOCAL_DAYS[2:]}
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert "first_day" not in flog[SYM], flog[SYM]
         loc = M.load_local_bars(SYM, use_mem=False)
@@ -197,7 +199,7 @@ def test_f_old_symbol_at_floor_no_first_day():
         flog = {}
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             bars = {d: daily(d) for d in IDX_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert "first_day" not in (flog.get(SYM) or {}), flog.get(SYM)
         return {"flog_keys": sorted((flog.get(SYM) or {}).keys())[:4]}
@@ -208,7 +210,7 @@ def test_g_truncated_remote_not_confirmed():
         flog = _setup_late(td)
         bars = {d: daily(d) for d in LOCAL_DAYS[2:]}             # 远端没给本地最早的 2 天
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert "first_day" not in flog[SYM], flog[SYM]
         return {"first_day": flog[SYM].get("first_day")}
@@ -223,7 +225,7 @@ def test_h_truncated_local_still_full_refetch():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert seen[0] == "2099-01-01", seen
         assert min(M.load_local_bars(SYM, use_mem=False)) == IPO
@@ -236,7 +238,7 @@ def test_i_tail_keeps_first_day_and_no_journal():
         flog = _setup_late(td, first_day=IPO)
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert flog[SYM]["first_day"] == IPO
         jp = os.path.join(td, "state", "bar_source_events.jsonl")
@@ -258,7 +260,7 @@ def test_k_end_to_end_persisted_and_tail():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
 
         old = M.fetch_remote_pair
         M.fetch_remote_pair = fetch
@@ -295,7 +297,7 @@ def test_w_floor_moved_invalidates_first_day_then_reconfirms():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}          # 远端在 [新 floor, …) 内最早仍只到 IPO
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         old = M.fetch_remote_pair
         M.fetch_remote_pair = fetch
         try:
@@ -318,7 +320,7 @@ def test_w2_legacy_entry_without_floor_is_unconfirmed():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert seen == ["2099-01-01"], seen
         assert flog[SYM]["first_day_floor"] == IDX_DAYS[0], flog[SYM]
@@ -334,11 +336,35 @@ def test_w3_same_floor_still_tail_with_explicit_floor():
         def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
             seen.append(start)
             bars = {d: daily(d) for d in LOCAL_DAYS}
-            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {d: daily(d, src="mkt") for d in bars}, "d093": bars}
         _run(fetch, flog)
         assert seen and seen[0] > "2099-01-20", seen
         assert flog[SYM]["first_day"] == IPO and flog[SYM]["first_day_floor"] == IDX_DAYS[0]
         return {"req_start": seen[0]}
+
+def test_x_silent_empty_source_not_confirmed():
+    """a1de mail#5901 ④：d093 静默空（HTTP 200 n=0，无 error）→ 不得单源确认 first_day。"""
+    with tempfile.TemporaryDirectory(prefix="fd-x-") as td:
+        flog = _setup_late(td)
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            bars = {d: daily(d, src="mkt") for d in LOCAL_DAYS}
+            return bars, {"selected": "mkt", "errors": {}}, {"mkt": bars, "d093": {}}
+        _run(fetch, flog)
+        assert "first_day" not in flog[SYM], flog[SYM]
+        return {"first_day": flog[SYM].get("first_day"), "errors": flog[SYM].get("errors")}
+
+
+def test_x2_mkt_silent_empty_not_confirmed():
+    """对称：mkt 静默空 → 同样不确认。"""
+    with tempfile.TemporaryDirectory(prefix="fd-x2-") as td:
+        flog = _setup_late(td)
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            bars = {d: daily(d) for d in LOCAL_DAYS}
+            return bars, {"selected": "d093", "errors": {}}, {"mkt": {}, "d093": bars}
+        _run(fetch, flog)
+        assert "first_day" not in flog[SYM], flog[SYM]
+        return {"first_day": flog[SYM].get("first_day")}
+
 
 if __name__ == "__main__":
     res = {}
@@ -355,6 +381,8 @@ if __name__ == "__main__":
                      ("k_end_to_end", test_k_end_to_end_persisted_and_tail),
                      ("w_floor_moved", test_w_floor_moved_invalidates_first_day_then_reconfirms),
                      ("w2_legacy_no_floor", test_w2_legacy_entry_without_floor_is_unconfirmed),
-                     ("w3_same_floor_tail", test_w3_same_floor_still_tail_with_explicit_floor)):
+                     ("w3_same_floor_tail", test_w3_same_floor_still_tail_with_explicit_floor),
+                     ("x_d093_silent_empty_no_confirm", test_x_silent_empty_source_not_confirmed),
+                     ("x2_mkt_silent_empty_no_confirm", test_x2_mkt_silent_empty_not_confirmed)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "first_day_followup", "result": res}, ensure_ascii=False))

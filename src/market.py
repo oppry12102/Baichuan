@@ -242,7 +242,14 @@ def _with_src(bar, src):
 
 
 def _merge_source_maps(primary, secondary, primary_name, secondary_name, end):
-    """日期并集；当日/尾部 primary 优先，更早历史 secondary 优先。"""
+    """日期并集；当日/尾部 primary 优先，更早历史 secondary 优先。
+
+    注意「分歧只审计、不静默换值」只对**两源都在且不同**成立：secondary 整体缺席（超时/断连/
+    静默空 200+n=0）时，窗口内所有 primary≠本地 的日子都会换到 primary 并落盘、进 journal
+    （a1de mail#5901：01-01 17:08 / 01-02 07:54 / 12:53 三批「同秒同只多日 d093→mkt」就是这条，
+    不是窄窗口 end=历史日——end 逻辑一次最多换 1 天）。01-04 起整表基本消失（floor + first_day），
+    这条最多影响 12 天尾部内的日子。
+    """
     merged = {}
     for day in sorted(set(primary) | set(secondary)):
         if day in primary and (day == end or day not in secondary):
@@ -976,6 +983,8 @@ def _confirmed_first_day(raw, local_min, errors):
     远端会不会给到更早的日线」——答案是会（见上）才值得整表；文档口径同步改。
     - 有「可疑失败」（非 404 的抓取错误，如 TimeoutError）→ 不确定远端是否还有更早数据 → 不确认。
       d093 对次新股常返回 404（该源本来就没这只），不算可疑。
+    - 任一官方源静默空（有响应但 0 行、无 error）→ 不确认（a1de mail#5901 ④）：d093 是历史优先源，
+      它缺席时 rmin 只是 mkt 的最早日，「两源可达最早日」名不副实。
     """
     rdays = set(raw.get("mkt") or {}) | set(raw.get("d093") or {})
     if not rdays or not local_min:
@@ -987,6 +996,12 @@ def _confirmed_first_day(raw, local_min, errors):
         if "404" in str(err):
             continue
         return None
+    # a1de mail#5901 ④：一个官方源**静默空**（HTTP 200 + n=0，无 error；d093 对无行窗口就是这样）
+    # 不得单源确认——d093 是历史优先源，它缺席时「远端在 [floor, …) 没有更早的行」只对 mkt 成立。
+    # 该源 404（本就没有这只）属合法缺席，不算。代价：静默空的那次不确认、下次再整表核一次。
+    for src in ("mkt", "d093"):
+        if not (raw.get(src) or {}) and "404" not in str(errs.get(src) or ""):
+            return None
     rmin = min(rdays)
     # 合并后 local_min ≤ rmin 恒成立（本地是本地∪远端的并集）；两者不等 = 远端本轮没给到
     # 本地已有的最早日（缺段/截断）→ 不确定，不确认。
@@ -1037,7 +1052,9 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
             now_iso = C.now_bj().isoformat()
             # 网络取数在锁外；「读盘→合并→落盘」整段放进跨进程锁，且**在锁内重新读盘**：
             # 取数期间别的进程可能已经写过这个文件，用取数前的快照合并会丢它的更新
-            # （e62e mail#5158：12:58 的整表重抓把 07:54 写入的 mkt/47.05 盖回 d093/47.04）。
+            # （e62e mail#5158：07:54 同批并发，另一线程把本线程刚写入的 mkt/47.05 盖回 d093/47.04；
+            # 归因修正见 docs §43/§44——那次 d093→mkt 的触发是该批 raw.d093 为空，不是窄窗口 end）。
+            batch_errors = {k: v for k, v in (summary.get("errors") or {}).items() if v}
             with _bars_file_lock(sym):
                 local = dict(load_local_bars(sym))
                 for day in sorted(set(raw.get("mkt", {})) | set(raw.get("d093", {})) | {end}):
@@ -1082,6 +1099,10 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                             _tail = (k == end) and (_local_max is None or end >= _local_max)
                             event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=_tail)
                             if event.get("kind") != "refresh":
+                                # a1de mail#5901 ③：journal 行带上**当批**取数错误——「某源当批空过/超时」
+                                # 事后从 journal 本身可见，不必去翻只留最后一批的 flog。正常批 errors 为空 → 零字节。
+                                if batch_errors and event.get("kind") in ("source_change", "source_upgrade", "value_change"):
+                                    event["batch_errors"] = dict(batch_errors)
                                 cache_events.append(event)
                     keys = sorted(local.keys())
                     for i, k in enumerate(keys):

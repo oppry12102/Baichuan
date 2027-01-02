@@ -1337,5 +1337,31 @@ journal 末值 mkt/47.05、cache 现值 d093/47.04，**相对差 2.13e-4**，认
 洞起点 ≥2024-10-23 的 17 段 val 有行 = 停牌。**D4「按洞定点抓取」取消，结案「不是本地缺口」**；§41 D4 的 follow-up 划掉。
 
 **上线**：restart → pid 见 summary；weights / mother_curve / journal 1534 行 / cache/bars 未动；flog 只多 177 个 first_day_floor 键。
-**01-04 验收读法增补**：journal 若出现 narrow-window 回测（历史日 d093→mkt）与其后正常窗口（mkt→d093）的 1 分钱来回 = 锁后**可见**的正常代价，不是锁失效；
+> **§44 修正（a1de mail#5901）**：本节「窄窗口回测 end=历史日 → mkt 优先」是触发源的**误归因**——多日同秒 d093→mkt 只能来自该批 **raw.d093 为空**；锁/V/「07:54 同批并发盖回」结论不变。以下 01-04 读法以 §44 为准。
+**01-04 验收读法增补（原文，已被 §44 替换）**：journal 若出现 narrow-window 回测（历史日 d093→mkt）与其后正常窗口（mkt→d093）的 1 分钱来回 = 锁后**可见**的正常代价，不是锁失效；
 锁失效的标志只有「cache/bars (sym,day) 的 close/src 与 journal 末事件不一致」或「cache_changes 记了但磁盘没变」。
+
+## §44 a1de #5901 复核 0e73a3e：归因再修正（多日同秒 d093→mkt 的触发 = raw.d093 当批空，不是窄窗口 end）+ journal 带 batch_errors + first_day 不得单源确认（2027-01-02 19:1x–19:3x CST）
+
+**反证（成立）**：`_merge_source_maps(primary=mkt, secondary=d093, end)` 只有 **day==end** 才取 mkt → 一次窄窗口最多换 1 天。
+生产 journal 里 01-01 17:08 / 01-02 07:54 / 12:53 三批 **sh600031 同 5 天同秒 d093→mkt**（sh600025 2 天、sh600276/sh600188 各 1 天）；
+`now_iso` 在一次 `_update_one_symbol` 里只取一次 → 同秒 5 行 = 一次合并。end 逻辑产生不了。
+本口只读独立复核：journal 按 (symbol, at 秒) 聚合，07:54 批 = 3 只 7 行全 d093→mkt 全 1 分钱；12:58–13:00 整表批（flog 196/198 只 cache_sources 2400+）journal **0 行**（d093 当批正常 → 不换）。
+a1de tempdir 复现（生产 sh600031 整表 + 真实两源）：整表 + raw.d093 空 → 恰 5 天换 mkt，值与方向逐日=生产；两源正常 → 0 行。
+**结论**：§43 把触发写成「窄窗口 end=历史日 → mkt 优先」是**过度具体化**，应改为「**该批 raw.d093 为空**（超时/断连/静默空 200+n=0）」。
+§43 的「07:54 同批并发、另一线程取数前旧快照盖回」对 **sh600309 2018-08-06** 仍成立（唯一真正丢更新残留）；对 sh600031/sh600276 的来回不需要「盖回」解释（锁前全部可见、没丢）。
+**锁 + 锁内重读 + V 回归仍正确**（丢更新是并发写问题，与触发源无关）。
+flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）——单源当批失败是常态；d093 对无行窗口返回 HTTP 200 + n=0（静默空、无 error）。
+
+**改动（`src/market.py`，commit 见 summary）**：
+1. **注释/读法**：`_merge_source_maps` docstring 写明「分歧只审计」只对两源都在成立、一个源整体缺席时窗口内多日换源并落盘；锁块注释的归因改 d093 空；`_bars_file_lock` 的 12:58 措辞保留（它只说明并发盖回）。
+2. **journal 行带 `batch_errors`**（a1de ③ 可观测性）：`_update_one_symbol` 把当批 `summary.errors`（非空才带）附到 `source_change / source_upgrade / value_change` 行；flog 仍只留最后一批，但「那批 d093 空过」事后从 journal 本身可见。正常批 errors 空 → **零字节**。
+3. **`_confirmed_first_day` 不得单源确认**（a1de ④）：任一官方源静默空（有响应 0 行、无 error）→ 不确认（d093 是历史优先源，缺席时 rmin 只是 mkt 的最早日，「两源可达最早日」名不副实）；该源 404 仍算合法缺席（次新股本就没有）。代价：静默空那次不确认、下次多整表核一次（罕见）。
+
+**回归**：`tools/test_bars_write_lock.py` 21 → **22**（新 **W**：d093 空 → 窗口内多日**同秒**换 mkt → 每行带 batch_errors → 恢复换回 → journal 两段可见、磁盘==末行；正常批行不带 batch_errors）；头注/V docstring/fetch 桩的归因改 d093 空（V 的断言一字未改）。
+`tools/test_first_day_followup.py` 14 → **16**（夹具改为两源同值；新 **X** d093 静默空不确认、**X2** mkt 静默空不确认；D 404 仍确认）。
+变异：「不附 batch_errors」→ W rc=1；「去掉两源非空判定」→ X rc=1。
+
+**01-04 读法（替换 §43 末段）**：锁后 journal 里历史日 d093↔mkt 的 1 分钱来回 = **d093 当批失败→恢复**的代价（行上 `batch_errors.d093` 直接可读），不是回测窗口代价；
+01-04 起整表基本消失（floor + first_day）→ 即便 d093 失败也只换 **12 天尾部内**的日子，量级从「全史」降到「≤12 天」。
+锁失效的标志仍只有「cache/bars (sym,day) 的 close/src 与 journal 末事件不一致」或「cache_changes 记了但磁盘没变」。
