@@ -481,14 +481,21 @@ def _health_path(date=None):
 _HEALTH_LOCK = threading.RLock()
 
 
-def write_sources_health(report):
+def write_sources_health(report, keep_disk_cache_guard=False):
     report = dict(report, updated_at=C.now_bj().isoformat())
     # 锁顺序固定为 全局 → _HEALTH_LOCK（_record_cache_events 走的就是这个顺序，反过来会死锁）
     with _bars_file_lock(), _HEALTH_LOCK:
+        latest = C.read_json(_health_path(), {}) or {}
+        # keep_disk_cache_guard（a1de #6357 B，2027-01-02）：assess_ready_source / refresh_source_audit
+        # 拿的是**函数开头**读的 health 快照，cache_guard 由 _sync_health_from_events 演进；同进程并发
+        # （scheduler complete_asof 期间 POST /run_now 再 assess；15:29 tick 拖过 15:30）时整份覆盖写会把
+        # 另一线程刚同步的 same_value_source_changes_total / last_events 抹回旧值（01-04 首触 assess('mkt')
+        # 的 +1,053 正是要看的数）。锁内改用磁盘最新值；每日档案与 latest 同一份。
+        if keep_disk_cache_guard and (latest.get("cache_guard") or {}):
+            report = dict(report, cache_guard=latest["cache_guard"])
         # 每日档案永远保留；latest 只能向前推进，旧日后台审计不得盖掉新日。
         if report.get("date"):
             C.atomic_write_json(_health_path(report["date"]), report)
-        latest = C.read_json(_health_path(), {}) or {}
         if not latest.get("date") or str(report.get("date") or "") >= str(latest.get("date")):
             C.atomic_write_json(_health_path(), report)
     return report
@@ -641,7 +648,7 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
               "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
               "audit_pending": [] if source == "d093" else ["d093"],
               "note": "候选源全量覆盖+新浪对账；d093 后台补审。历史账本/成交/净值不因晚到对账重写。"}
-    write_sources_health(report)
+    write_sources_health(report, keep_disk_cache_guard=True)
     # 覆盖写的来源事件同步进 cache_guard（journal 行已在标的锁内追加过，_journaled 防重复）
     _record_cache_events(assess_events)
     info = {"dates": sorted(merged.get(idx) or {}), "bars": merged.get(idx) or {},
@@ -691,7 +698,7 @@ def refresh_source_audit(asof, cfg=None):
               "cache_rule": "date_union;today_mkt;history_d093;missing_sina",
               "audit_pending": [], "audit_completed_at": C.now_bj().isoformat(),
               "note": "三源分歧逐项记录；不静默覆盖、不回写历史账本。"}
-    write_sources_health(report)
+    write_sources_health(report, keep_disk_cache_guard=True)
     return report
 
 def _fetch_log():

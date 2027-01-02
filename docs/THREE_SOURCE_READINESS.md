@@ -1461,3 +1461,27 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 3. 若 mkt 未就绪走回退 `assess('d093')`：12-30 那 148 行本地 mkt 会换回 d093——同值静默、异值进 journal；**既有行为**：d093 行 `amount=None` → 这 148 行 amount 被抹掉，health `ctx_amount_history` last20d 中位从 3 掉到 2。回退发生时才看，不回退不看；不设闸。
 
 备份 `ops/backups/a1de-6267-assess-last-fetch-20270102T140332Z/`（market.py / test_bars_write_lock.py / 本文档）；证据 `share/a94c/evidence/a1de_6267_assess_last_fetch_2027-01-02/`。
+
+## §48 a1de #6357 复核 4e4f1ff 通过 + B（health.cache_guard 并发覆盖写）→ 修（2027-01-02 22:3x CST，commit 见 git）
+
+### B 缺陷（既有、低危、只丢可观测性）
+- `assess_ready_source` 在函数开头 `old = read_json(health)`，report 的 `cache_guard = old.get("cache_guard") or {}`，末尾 `write_sources_health(report)` **整份覆盖** latest；`refresh_source_audit` 同形状。
+- `cache_guard` 由 `_record_cache_events → _sync_health_from_events` 演进（same_value_source_changes_total / last_events / last_sync_at）。同进程另一线程在「读完 old」与「写回」之间同步了计数 → 被 assess 写回的旧快照抹掉。
+- 可达窗口：scheduler `complete_asof`（assess≈111s）期间 `POST /run_now` → settle 再 assess；15:29 intraday tick 拖过 15:30。**01-04 首触 assess('mkt') 的 same_value +1,053 正是要看的数**，并发时回到 0/null。
+- 不改值、不改 journal、不改 flog；只丢 health 计数。
+
+### 修法（a1de 建议、a94c 实施）
+- `write_sources_health(report, keep_disk_cache_guard=False)`：锁内（`_bars_file_lock() → _HEALTH_LOCK` 顺序不变）先读磁盘 latest，`keep_disk_cache_guard=True` 且磁盘有 cache_guard 时用它替换 report 的；每日档案与 latest 用同一份。
+- `assess_ready_source` / `refresh_source_audit` 两处传 `True`；`_sync_health_from_events` 的 `write_sources_health(latest)` 不动（它自己就是 latest 的生产者，走默认 False）。
+- 为何是显式开关而不是无条件取磁盘：`test_sina_cache_guard` 先 `_record_cache_events` 再读 health 断言 `last_events[-1].kind==protected_official`——无条件取磁盘会让「本函数刚算的 cache_guard」被磁盘旧值替换（a1de 第一版踩过）。
+
+### 回归 W8 `tools/test_health_cache_guard_fence.py`
+- 编排（确定性，**不按线程 ident**——assess 用自己的 ThreadPoolExecutor 取数，池线程 ident ≠ 调用线程；a1de 原探针按 ident 卡有竞态，本口复跑时 T1 根本没卡住、把串行当并发）：`fetch_workers=1`；T1 先 start，**第一次 fetch 调用必属 T1**（T2 在 `in_fetch` 置位后才 start）→ 卡住第一个 fetch 即把 T1 卡在「已读完 old、未写回」；T2 用独立池跑完；断言 `mid_total==1`；放行 T1；断言 latest 仍 1。
+- `test_fence`：serial=1 / concurrent=1。`test_fence_has_teeth`：猴子补丁关栅栏 → concurrent 必须 null（证明有分辨力）。8/8 稳定。
+- 源码变异（两处 `keep_disk_cache_guard=True` 删掉）→ rc=1 `same_value_total=None`；恢复 ALL OK。
+- a1de 探针 `probe_cache_guard_clobber.py` 在修后副本：concurrent=1（修前 null）。
+- 35+1 回归：28 例副本 rc=0；8 例副本缺 `arena_engine`/`open_preflight`/tencent_qfq 快照属环境性，在生产目录各自 tempdir rc=0 → **36/36**。生产不变量 sources_health `be8387da2530cce8` / flog `fc478976a60cc3d0` / journal `bc69a06d64e5adc9` / weights `4668b2626df071f3` 跑前后同。
+
+### 01-04 读法补充
+- 首触 assess('mkt') 后看 `cache_guard.last_same_value_source_change.count≈1,053`：修后即使并发也不会被抹；若仍见 0/null，先看 `last_events`/journal 对照，再怀疑本修。
+备份 `ops/backups/health-cache-guard-fence-20270102T142835Z/`（market.py / 本文档）。
