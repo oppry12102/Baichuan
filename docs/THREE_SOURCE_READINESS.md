@@ -894,3 +894,12 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   `mother_submit` 字符串变）、mother_curve sha 5453e511c63f5155 未动、46/46 active、n_leak=0、
   health 26 项仍原 3 个已知 WARN；未 run_now / 未 force settle。
 - **未做**：`/run_now` 的语义不变（仍 force + allow_redecide）；README 已加一行口径说明。
+- **a1de mail#4497 复核补记（2027-01-02 08:4x CST）**：
+  · F1 已修：`tools/test_sina_cache_guard.py` 新增同值（6.62 vs 6.62）历史日用例（见上）。
+  · F3 数字订正：§31 写「175 条 + 326 根」只是 2023-12-29 那一天；同族窄窗口在
+    **2026-12-30 还有 179 条**，合计 **354 条事件 / 328 根 bar** 带 `tail_day` 标记（354/354 全 same_value）。
+  · F2 备档未修：sh600089 / sh600887 / sz002304 的 2023-12-29 —— `sources_health.selected_sources`
+    记 mkt 但 `cache/bars` 该日仍 d093、amount=None、无 source_upgraded 标记（形态像多进程各持
+    `_BARS_MEM` 整表回写丢更新；值无变化，只影响来源图与 amount 缺 3 个）。建议方向：
+    `save_local_bars` 写前核对 mtime/size 或 use_mem=False 重读 + health 加只读「selected_sources
+    vs bar src 不一致计数」。**本轮不动**（涉及缓存写路径，风险与收益不匹配）。
