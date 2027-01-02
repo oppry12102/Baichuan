@@ -21,6 +21,9 @@
   J 依赖扫描认 `os.path.join(p, "x.json")` 与 `fund_dir + "/x.json"` 两种写法；
   K 完整 health.check()：本项存在、恒 OK、不改 verdict（无 FAIL）、不写任何生产文件；
   L 文件里有严格晚于 asof 的日期行（如公告日整体 +1 年）→ 计入「未来日期行」，仍 OK。
+  N dict 行里**嵌着 list 序列**（[{sym, series:[[date,v],…]}, …]，a1de mail#5153）：找不到公共日期
+    字段时要继续往里钻，旧写法既不 append 也不递归 → 报成「静态表」、停更 400 天也不超期。
+  O 宇宙缺口的口径说明写进 detail（闻雷 4741 mail#5076：上游本就无该票时属正常，不是平台漏刷）。
 隔离 tempdir，零生产读写。
 """
 import copy
@@ -259,6 +262,39 @@ def test_m_dict_rows():
     return {"dict_rows_series": r["series"], "stale_when_stopped": r2["stale"]}
 
 
+def test_n_dict_rows_with_nested_series():
+    """a1de mail#5153：list[dict] 行里嵌 list 序列 → 也要认成时间序列（否则永远「静态表」）。"""
+    rows = [{"sym": "sh600000",
+             "series": [[(datetime.date(2098, 1, 1) + datetime.timedelta(days=92 * i)).isoformat(), float(i)]
+                       for i in range(10)]}]
+    detail, out = _run({"hn.json": {"hn": {"sh600000": rows}}},
+                       {"s_hn": 'open(os.path.join(p, "hn.json"))\n'})
+    r = _by_file(out)["hn.json"]
+    exp_max = (datetime.date(2098, 1, 1) + datetime.timedelta(days=92 * 9)).isoformat()
+    assert r["series"] == 1 and r["max_date"] == exp_max, r
+    assert "静态表" not in detail, detail
+    # 停更 400 天 → 超期
+    rows2 = [{"sym": "sh600000",
+              "series": [[(datetime.date(2096, 1, 1) + datetime.timedelta(days=92 * i)).isoformat(), float(i)]
+                        for i in range(10)]}]
+    detail2, out2 = _run({"hn.json": {"hn": {"sh600000": rows2}}},
+                        {"s_hn": 'open(os.path.join(p, "hn.json"))\n'})
+    r2 = _by_file(out2)["hn.json"]
+    assert r2["stale"] is True and "超期 1" in detail2, (r2, detail2)
+    return {"series": r["series"], "stale_when_stopped": r2["stale"]}
+
+
+def test_o_gap_wording():
+    """宇宙缺口的口径说明（4741 mail#5076）：上游本就无该票时属正常，不是平台漏刷。"""
+    detail, out = _run({"ff.json": {"ff": {"sh600000": [["2098-12-30", 1.0]],
+                                           "sh600001": [["2098-12-30", 1.0]]}}},
+                       {"s_ff": 'open(os.path.join(p, "ff.json"))\n'},
+                       universe=["sh600000", "sh600001", "sh600002"])
+    assert "宇宙缺口 1" in detail, detail
+    assert "上游本就无该票数据时属正常" in detail, detail
+    return {"detail": detail[:120]}
+
+
 def test_l_future_dated_rows():
     rows = _rows("2098-12-20", 17, 1) + [["2099-06-30", 1.0, 2.0], ["2099-07-01", 1.0, 2.0]]
     detail, out = _run({"cf.json": {"cf": {"sh600000": rows}}},
@@ -279,6 +315,8 @@ if __name__ == "__main__":
                      ("i_universe_gap", test_i_universe_gap),
                      ("j_dependency_scan_forms", test_j_dependency_scan_forms),
                      ("m_dict_rows", test_m_dict_rows),
+                     ("n_dict_rows_nested", test_n_dict_rows_with_nested_series),
+                     ("o_gap_wording", test_o_gap_wording),
                      ("l_future_dated_rows", test_l_future_dated_rows),
                      ("k_full_check_ok_and_verdict", test_k_full_check_ok_and_verdict)):
         res[name] = fn()

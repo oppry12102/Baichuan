@@ -26,6 +26,16 @@ REFRESH_STATE = os.path.join(C.BASE, "state", "fund_refresh.json")
 REVISION_LOG = os.path.join(C.BASE, "state", "cache_revision_events.jsonl")
 RUNNING = threading.Lock()
 
+# 取数窗口（2027-01-02，闻雷 4741 mail#5125 观测 → 平台复核后改）：
+# 旧值 12 把 cache/forecast 截成「最新 12 行」，与 factor-lab / cc80 用的全量（≤50 行）不同源，
+# 两个后果：① 任何人拿平台缓存回算历史都和 live 不等价（4741 实测 3f5d 1486/56100 对分数不同）；
+# ② 极端情况下（某股在 2ea3 的 60 交易日 / 3f5d 的 40 交易日窗口内累计 ≥12 行）下一次新增行会
+# **静默**把窗口内的行挤出去、改掉线上分数。data_plane 的 pageSize 上限就是 50
+# （fetch_forecast / fetch_fundamentals 都是 min(limit, 50)），所以取 50 = 上游能给的全量。
+# ctx 契约不变：load_fundamentals_pit 仍只取「点时可见的最近 12 期」（README 的 fundamentals 项）。
+FORECAST_LIMIT = 50
+FUNDAMENTALS_LIMIT = 50
+
 
 _FORECAST_DATE_KEYS = ("NOTICE_DATE", "REPORT_DATE", "REPORTDATE", "date")
 
@@ -99,8 +109,9 @@ def diff_rows(kind, old_rows, new_rows, window_start=None, fetch_limit=None):
     两种「旧有新无」是**拉取窗口滑动**而不是上游删数据，标 change="window_evicted"
     （调用方不写进事件账、只计数），否则每轮都会产出假修订噪音：
       · window_start：val 的窗口起点是「今天−800 天」，键 < 起点的行是自然淘汰；
-      · fetch_limit：forecast / fundamentals 都是 `/xxx?limit=12` 取最新 12 条，
-        新报告进来会把最老的一条挤出窗口 → 只要新列表长度 ≥ fetch_limit，
+      · fetch_limit：forecast / fundamentals 都是 `/xxx?limit=N`（N=FORECAST_LIMIT /
+        FUNDAMENTALS_LIMIT，现为 50 = data_plane 上限）取最新 N 条，新报告进来会把最老的一条
+        挤出窗口 → 只要新列表长度 ≥ fetch_limit，
         「旧有新无」一律按窗口滑动算；只有新列表短于 limit 时的缺失才是真 removed。
     """
     ev = []
@@ -181,12 +192,12 @@ def refresh_one(sym, base_url):
         res["val_err"] = str(e)[:100]
     # 2) forecast
     try:
-        u = f"{base_url}/forecast?symbol={sym}&limit=12"
+        u = f"{base_url}/forecast?symbol={sym}&limit={FORECAST_LIMIT}"
         j = _get_json(u, timeout=30)
         data = j.get("data")
         if isinstance(data, list) and data:
             fp_ = os.path.join(C.BASE, "cache", "forecast", f"{sym}.json")
-            _note("forecast", fp_, _old_rows(fp_, False), data, fetch_limit=12)
+            _note("forecast", fp_, _old_rows(fp_, False), data, fetch_limit=FORECAST_LIMIT)
             C.atomic_write_json(fp_, data)
             res["fc_n"] = len(data)
     except Exception as e:
@@ -194,12 +205,12 @@ def refresh_one(sym, base_url):
     # 3) fundamentals（原始列表）
     try:
         os.makedirs(os.path.join(C.BASE, "cache", "fundamentals"), exist_ok=True)
-        u = f"{base_url}/fundamentals?symbol={sym}&limit=12"
+        u = f"{base_url}/fundamentals?symbol={sym}&limit={FUNDAMENTALS_LIMIT}"
         j = _get_json(u, timeout=30)
         data = j.get("data")
         if isinstance(data, list) and data:
             fp_ = os.path.join(C.BASE, "cache", "fundamentals", f"{sym}.json")
-            _note("fundamentals", fp_, _old_rows(fp_, False), data, fetch_limit=12)
+            _note("fundamentals", fp_, _old_rows(fp_, False), data, fetch_limit=FUNDAMENTALS_LIMIT)
             C.atomic_write_json(fp_, data)
             res["fund_n"] = len(data)
     except Exception as e:

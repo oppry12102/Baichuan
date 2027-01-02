@@ -109,7 +109,7 @@ def main():
             report["fund_date_semantics"] = {
                 "files": used,
                 "note": "行日期 vs cache/fundamentals 的 NOTICE_DATE；earlier_than_notice>0 = 前视嫌疑，"
-                        "unverifiable = 超出 fundamentals 最近 12 期窗口（不猜）",
+                        "unverifiable = 超出 cache/fundamentals 现有报告期（不猜）",
                 "rows": [{k: r[k] for k in ("file", "kind", "verified", "earlier_than_notice",
                                             "later_or_beyond_statutory", "unverifiable", "examples")}
                          for r in _rows if r["file"] in used]}

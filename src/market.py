@@ -22,6 +22,8 @@
     }
 """
 import bisect
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -36,6 +38,93 @@ from datetime import datetime, timedelta
 import common as C
 
 _LOCK = threading.RLock()
+_BARS_LOCK_STATE = threading.local()     # .depths = {锁键: 深度}（同线程重入，见 _bars_file_lock）
+_BARS_LOCK_STATS = {"acquired": 0, "reentrant": 0, "degraded": 0}
+_BARS_LOCK_WAIT_S = 30.0                  # 等不到就降级为旧行为，绝不阻断取数
+_BARS_LOCK_KEY_RX = re.compile(r"^[a-z0-9]{2,16}$")   # 标的代码形态；不符合的一律走全局锁
+
+
+def _bars_lock_path(key):
+    if key is None:
+        return os.path.join(C.BASE, "state", ".bars_write.lock")
+    return os.path.join(C.BASE, "state", ".bars_locks", f"{key}.lock")
+
+
+@contextlib.contextmanager
+def _bars_file_lock(sym=None):
+    """跨进程互斥：cache/bars「读—改—写」临界区（听澜 e62e mail#5158）。
+
+    为什么需要：`_LOCK` 只在单进程内生效、且只包住单次 load / save。引擎与研究工具
+    （validate_signal / preview_backtest / 外部脚本）并发跑时，两个进程各自 load→merge→save
+    同一个 cache/bars/<sym>.json 会**丢更新**——生产实测 sh600309 2018-08-06：journal 记
+    mkt/47.05，cache 现值却是 d093/47.04（07:54 那批写进去的值被后一批整文件写回盖掉）。
+
+    两档锁（都是 flock，跨进程、同进程不同线程也互斥）：
+      · sym=<标的>  → state/.bars_locks/<sym>.lock：只挡同一个文件的并发写。不同标的互不阻塞，
+        所以 200 只的 ensure_bars 仍是 24 线程并行落盘（全局锁会把它们串成 ~10s）。
+        **合并与该标的的 journal 追加放在同一个临界区里**，journal 行序才等于实际合并顺序。
+      · sym=None    → state/.bars_write.lock：全局文件（bars_fetch_log.json、sources_health.json、
+        bar_source_events.jsonl）的读—改—写。
+    **临界区里必须重新 load**（拿磁盘最新再合并），否则锁只防了写、没防读。
+    - 拿不到锁文件、或等 _BARS_LOCK_WAIT_S 秒还拿不到 → 降级为旧行为（yield False），绝不阻断
+      取数；降级次数记在 _BARS_LOCK_STATS["degraded"]，由 _sync_health_from_events 写进 cache_guard。
+    - 同线程同键嵌套按深度只加一次（flock 是 per-open-file-description 的，嵌套会自锁）。
+    - 加锁顺序约定：先标的锁、后全局锁；任何路径都不得在持全局锁时再去等标的锁（否则死锁）。
+    """
+    key = str(sym).lower() if sym is not None else None
+    if key is not None and not _BARS_LOCK_KEY_RX.match(key):
+        key = None
+    depths = getattr(_BARS_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = _BARS_LOCK_STATE.depths = {}
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
+        _BARS_LOCK_STATS["reentrant"] += 1
+        try:
+            yield True
+        finally:
+            depths[key] -= 1
+        return
+    fh = None
+    try:
+        path = _bars_lock_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(path, "a+")
+    except OSError:
+        fh = None
+    if fh is None:
+        _BARS_LOCK_STATS["degraded"] += 1
+        yield False
+        return
+    got = False
+    deadline = time.time() + _BARS_LOCK_WAIT_S
+    try:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.02)
+        if not got:
+            _BARS_LOCK_STATS["degraded"] += 1
+            yield False
+            return
+        depths[key] = 1
+        _BARS_LOCK_STATS["acquired"] += 1
+        yield True
+    finally:
+        depths[key] = 0
+        if got:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
 _BARS_MEM = {}            # sym -> {date: bar}
 _BARS_STAT = {}           # sym -> (mtime_ns, size), external-writer invalidation
 _VAL_CACHE = {}           # sym -> (dates_list, pe_list, mcap_list)
@@ -387,7 +476,8 @@ _HEALTH_LOCK = threading.RLock()
 
 def write_sources_health(report):
     report = dict(report, updated_at=C.now_bj().isoformat())
-    with _HEALTH_LOCK:
+    # 锁顺序固定为 全局 → _HEALTH_LOCK（_record_cache_events 走的就是这个顺序，反过来会死锁）
+    with _bars_file_lock(), _HEALTH_LOCK:
         # 每日档案永远保留；latest 只能向前推进，旧日后台审计不得盖掉新日。
         if report.get("date"):
             C.atomic_write_json(_health_path(report["date"]), report)
@@ -422,22 +512,34 @@ def _base_health(asof, symbols, observations, cfg, probe=None):
 
 
 def _migrate_legacy_sources(sym, bars, end, cfg):
-    """旧缓存无 src：当日 amount 非空按 mkt，旧日默认 d093；显式 sina 保留。"""
+    """旧缓存无 src：当日 amount 非空按 mkt，旧日默认 d093；显式 sina 保留。
+
+    要落盘时走跨进程锁并在锁内重新读盘（与 _update_one_symbol 同纪律）：这是整文件
+    「读—改—写」，用调用方手里的旧快照直接写会盖掉别的进程刚写的更新。
+    """
     flog = _fetch_log().get(sym, {})
     if str(flog.get("src") or "") == "sina":
         default = "sina"
     else:
         default = None
-    changed = False
-    for day, bar in bars.items():
-        if bar.get("src") in ("mkt", "d093", "sina"):
-            bar["sources"] = {"price": bar["src"], "volume": bar["src"]}
-            continue
-        src = default or ("mkt" if day == end else "d093")
-        bar.update(_with_src(bar, src))
-        changed = True
-    if changed:
-        save_local_bars(sym, bars)
+
+    def _apply(d):
+        changed = False
+        for day, bar in d.items():
+            if bar.get("src") in ("mkt", "d093", "sina"):
+                bar["sources"] = {"price": bar["src"], "volume": bar["src"]}
+                continue
+            src = default or ("mkt" if day == end else "d093")
+            bar.update(_with_src(bar, src))
+            changed = True
+        return changed
+
+    if not _apply(bars):
+        return bars
+    with _bars_file_lock(sym):
+        cur = dict(load_local_bars(sym))
+        if _apply(cur):
+            save_local_bars(sym, cur)
     return bars
 
 
@@ -455,7 +557,7 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
     same_batch = bool(source == "mkt" and probe and old.get("ready_asof") == asof
                       and (old.get("mkt_probe") or {}).get("daily_eod_batch_at")
                       == probe.get("daily_eod_batch_at"))
-    raw_by_sym, merged, todo = {}, {}, []
+    raw_by_sym, merged, fetched, todo, assess_events = {}, {}, {}, [], []
     for sym in syms:
         local = dict(load_local_bars(sym))
         local = _migrate_legacy_sources(sym, local, asof, cfg)
@@ -470,11 +572,24 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
         with ThreadPoolExecutor(max_workers=int(cfg["data"].get("fetch_workers", 24))) as ex:
             for sym, (bars, summary, raw) in ex.map(_one, todo):
                 raw_by_sym[sym] = raw
+                fetched[sym] = bars
                 merged[sym].update(bars)
                 _LAST_FETCH[sym] = {"end": asof, "raw": raw, "summary": summary}
         for sym in todo:
-            if merged[sym] != load_local_bars(sym):
-                save_local_bars(sym, merged[sym])
+            # 与 _update_one_symbol 同一条纪律：整文件「读—改—写」放进跨进程锁，且在锁内重新读盘
+            # （取数期间别的进程可能写过这个文件；用取数前的快照合并会丢它的更新）。
+            with _bars_file_lock(sym):
+                cur = dict(load_local_bars(sym))
+                evs = _classify_overwrite(cur, fetched[sym], C.now_bj().isoformat())
+                cur.update(fetched[sym])
+                merged[sym] = cur
+                if cur != load_local_bars(sym):
+                    save_local_bars(sym, cur)
+                # 顺带**记账**（_classify_overwrite）：以前这里直接 update+save，落盘了但没记账；
+                # 现在把「改了什么」写进 journal，**不改变写什么值**。
+                _append_journal_rows([dict(e, symbol=sym) for e in evs
+                                      if e.get("kind") not in ("refresh", "same_value_source_change")])
+                assess_events.extend(dict(e, symbol=sym, _journaled=True) for e in evs)
     observations = {}
     for sym in symbols:
         raw = raw_by_sym.get(sym) or {}
@@ -510,6 +625,8 @@ def assess_ready_source(source, asof, cfg=None, probe=None):
               "audit_pending": [] if source == "d093" else ["d093"],
               "note": "候选源全量覆盖+新浪对账；d093 后台补审。历史账本/成交/净值不因晚到对账重写。"}
     write_sources_health(report)
+    # 覆盖写的来源事件同步进 cache_guard（journal 行已在标的锁内追加过，_journaled 防重复）
+    _record_cache_events(assess_events)
     info = {"dates": sorted(merged.get(idx) or {}), "bars": merged.get(idx) or {},
             "source": source if ready else "not_ready", "readiness": report}
     return ready, info
@@ -571,6 +688,78 @@ def _save_fetch_log(log):
 _CACHE_EVENT_LOCK = threading.Lock()
 
 
+def _same_bar_value(a, b):
+    """close / volume 是否实质相同（浮点容差）。来源事件分类与同值换源判据共用。"""
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        return a == b
+    return abs(a - b) <= max(1e-4, 1e-7 * max(abs(a), abs(b)))
+
+
+def _classify_overwrite(old_bars, new_bars, at):
+    """只记账、不改数据：assess_ready_source 整文件覆盖写时，逐日分类成来源事件。
+
+    assess 以前直接 merged.update(bars) + save → **落盘了但没记账**。这里按与 _merge_cache_bar
+    同一套口径把「改了什么」写进 journal，**不改变写什么值**（写值行为一个字不动）：
+      · 该日本地没有 → fill；
+      · 换源且值实质相同 → same_value_source_change（不写 journal，只计数）；
+      · sina → 官方源 → source_upgrade；其它换源 → source_change；
+      · 同源但 close/volume 变了 → value_change；同源同值 → 不记。
+    """
+    evs = []
+    for day in sorted(new_bars):
+        new = new_bars[day]
+        old = old_bars.get(day)
+        if old is None:
+            evs.append({"day": day, "at": at, "kind": "fill",
+                        "from_src": None, "to_src": new.get("src")})
+            continue
+        old_src, new_src = old.get("src"), new.get("src")
+        same_vals = (_same_bar_value(old.get("close"), new.get("close"))
+                     and _same_bar_value(old.get("volume"), new.get("volume")))
+        base = {"day": day, "at": at, "from_src": old_src, "to_src": new_src}
+        if old_src != new_src:
+            if same_vals:
+                evs.append(dict(base, kind="same_value_source_change", same_value=True,
+                                previous_close=old.get("close"), close=new.get("close"),
+                                previous_volume=old.get("volume"), volume=new.get("volume")))
+            elif old_src == "sina":
+                evs.append(dict(base, kind="source_upgrade",
+                                reason="official_daily_replaced_sina_minute_aggregate",
+                                previous_close=old.get("close"), previous_volume=old.get("volume"),
+                                close=new.get("close"), volume=new.get("volume")))
+            else:
+                evs.append(dict(base, kind="source_change", same_value=False,
+                                previous_close=old.get("close"), close=new.get("close"),
+                                previous_volume=old.get("volume"), volume=new.get("volume")))
+        elif not same_vals:
+            evs.append(dict(base, kind="value_change", same_value=False,
+                            previous_close=old.get("close"), close=new.get("close"),
+                            previous_volume=old.get("volume"), volume=new.get("volume")))
+    return evs
+
+
+def _append_journal_rows(rows):
+    """把来源事件追加进 state/bar_source_events.jsonl（O_APPEND；调用方保证已持对应的锁）。"""
+    if not rows:
+        return
+    path = os.path.join(C.BASE, "state", "bar_source_events.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _CACHE_EVENT_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            for event in rows:
+                f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _strip_internal(event):
+    return {k: v for k, v in event.items() if not k.startswith("_")}
+
+
 def _merge_cache_bar(local, day, new_bar, at=None, tail_day=False):
     """合并一根日线并返回来源事件；日线官方值有权拒绝新浪降级覆盖。
 
@@ -598,20 +787,9 @@ def _merge_cache_bar(local, day, new_bar, at=None, tail_day=False):
             "previous_close": old.get("close"), "previous_volume": old.get("volume"),
             "previous_close_correction": old.get("close_correction"),
         }
-    def _same(a, b):
-        if a is None and b is None:
-            return True
-        if a is None or b is None:
-            return False
-        try:
-            a, b = float(a), float(b)
-        except (TypeError, ValueError):
-            return a == b
-        return abs(a - b) <= max(1e-4, 1e-7 * max(abs(a), abs(b)))
-
     same_vals = bool(old is not None and not upgraded and old_src != new_src
-                     and _same(old.get("close"), value.get("close"))
-                     and _same(old.get("volume"), value.get("volume")))
+                     and _same_bar_value(old.get("close"), value.get("close"))
+                     and _same_bar_value(old.get("volume"), value.get("volume")))
     if same_vals and not (tail_day and old_src == "d093" and new_src == "mkt"):
         # a1de mail#2002 残差3：mkt↔d093 同值换源（close/volume 实质相同，常见于 mkt 单票
         # 瞬断时 d093 补上、下轮又切回）不是数据变化：保留原 bar 不动（src/amount 元数据
@@ -635,10 +813,21 @@ def _merge_cache_bar(local, day, new_bar, at=None, tail_day=False):
                     previous_close=old.get("close"), previous_volume=old.get("volume"),
                     close=value.get("close"), volume=value.get("volume"))
     local[day] = value
-    kind = ("fill" if old is None else "source_upgrade" if upgraded
-            else "source_change" if old_src != new_src else "refresh")
+    if old is None:
+        kind = "fill"
+    elif upgraded:
+        kind = "source_upgrade"
+    elif old_src != new_src:
+        kind = "source_change"
+    elif not (_same_bar_value(old.get("close"), value.get("close")) and _same_bar_value(old.get("volume"), value.get("volume"))):
+        # 同源但值变了（上游回改已发布日 / 口径调整）：旧代码记 kind="refresh"，而
+        # _record_cache_events 会把 refresh 丢掉 → **静默改值**，journal 与 cache 脱节
+        # （e62e mail#5158 的不变量破口）。现在写 journal；「写什么值」的行为不变。
+        kind = "value_change"
+    else:
+        kind = "refresh"
     event = dict(base, kind=kind)
-    if kind == "source_change":
+    if kind in ("source_change", "value_change"):
         event.update(same_value=False, previous_close=old.get("close"), close=value.get("close"),
                      previous_volume=old.get("volume"), volume=value.get("volume"))
     if upgraded:
@@ -649,18 +838,24 @@ def _merge_cache_bar(local, day, new_bar, at=None, tail_day=False):
 
 
 def _record_cache_events(events):
-    """追加紧凑来源 journal，并把 latest health 的来源图同步到真实缓存。"""
-    same_value = [dict(e) for e in events if e.get("kind") == "same_value_source_change"]
+    """追加紧凑来源 journal，并把 latest health 的来源图同步到真实缓存。
+
+    跨进程锁（_bars_file_lock）保护「读 sources_health.json → 改 → 写」这一段：两个进程并发
+    ensure_bars 时，后写的一方会拿自己读到的旧 selected_sources/cache_guard 整份盖掉另一方
+    刚同步的结果。journal 追加本身是 O_APPEND 小写入，锁只是顺带保证顺序。
+    """
+    same_value = [_strip_internal(e) for e in events if e.get("kind") == "same_value_source_change"]
     rows = [dict(e) for e in events if e.get("kind") not in ("refresh", "same_value_source_change")]
     if not rows and not same_value:
         return
-    path = os.path.join(C.BASE, "state", "bar_source_events.jsonl")
-    if rows:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with _CACHE_EVENT_LOCK:
-            with open(path, "a", encoding="utf-8") as f:
-                for event in rows:
-                    f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    with _bars_file_lock():
+        # _update_one_symbol 已在标的锁内把本标的的行追加过（保证行序=合并顺序），带 _journaled
+        # 标记回来；这里只补直接调用方（测试/其它路径）还没记账的行。
+        _append_journal_rows([e for e in rows if not e.get("_journaled")])
+        _sync_health_from_events(rows, same_value)
+
+
+def _sync_health_from_events(rows, same_value):
     with _HEALTH_LOCK:
         latest = C.read_json(_health_path(), {}) or {}
         health_date = str(latest.get("date") or "")
@@ -676,7 +871,8 @@ def _record_cache_events(events):
                 continue
             if event.get("kind") in ("fill", "source_upgrade", "source_change"):
                 selected.setdefault(sym, {})[day] = event.get("to_src")
-            applied.append(event)
+            # value_change：同源改值，来源图不变，但必须留在 journal 与 last_events 里
+            applied.append(_strip_internal(event))
         if not applied and not same_value:
             return
         latest["selected_sources"] = selected
@@ -688,6 +884,7 @@ def _record_cache_events(events):
         guard = dict(latest.get("cache_guard") or {})
         guard.update({"last_sync_at": C.now_bj().isoformat(),
                       "last_batch_events": len(applied) + len(same_value),
+                      "bars_write_lock": dict(_BARS_LOCK_STATS),
                       "source_counts_on_health_date": counts,
                       "journal": "state/bar_source_events.jsonl",
                       "last_events": applied[-30:]})
@@ -728,54 +925,65 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
             cache_events = []
             sina_fills = []
             now_iso = C.now_bj().isoformat()
-            for day in sorted(set(raw.get("mkt", {})) | set(raw.get("d093", {})) | {end}):
-                if not (req_start <= day <= end) or day in new_bars:
-                    continue
-                old = local.get(day)
-                if old:
-                    if old.get("src") in ("mkt", "d093"):
-                        cache_events.append({
-                            "day": day, "at": now_iso, "kind": "protected_official",
-                            "from_src": old.get("src"), "to_src": old.get("src"),
-                            "reason": "local_official_kept_daily_sources_missing",
-                        })
-                    continue
-                if not allow_sina_fill:
-                    # a1de mail#2417：15:05 收盘确认时不构造新浪兜底行（候选日只剩尾部 end，
-                    # 读的仍是确认前的旧 15:00 分钟缓存，属自指来源）；官方日线没到就留空，
-                    # 由后续 settle/ctx 的 ensure_bars（届时分钟缓存已带确认值）补。
-                    continue
-                sb = sina_daily_from_minutes(sym, day)
-                if sb:
-                    sb["cache_fill_reason"] = "local_mkt_d093_missing"
-                    sb["fallback_reason"] = (
-                        "sina_15:00_unconfirmed" if sb.get("aggregate_quality") != "close_confirmed"
-                        else "sina_minute_aggregate_close_confirmed")
-                    new_bars[day] = sb
-                    sina_fills.append(day)
-            _LAST_FETCH[sym] = {"end": end, "raw": raw, "summary": summary}
-            # allow_sina_fill=False 且官方源本轮无当日行（15:05 常规情形）时什么都没写：
-            # 不占 _FETCHED_TAIL、不写 flog（避免把「官方未到」的探测记成该日已完成取数，
-            # 12 小时内挡住后续 ensure_bars 的补取）。
-            if allow_sina_fill or new_bars or cache_events:
-                _FETCHED_TAIL.add((sym, end))
-            if new_bars:
-                # tail_day（就绪日 mkt 优先受控升级）只对该标的**本地最新一天**成立；
-                # 研究员回测传窄窗口（如 preview_backtest --end 2023-12-29）时，end 只是
-                # 窗口终点并非尾部——旧写法 tail_day=(k == end) 会把历史日误当尾部，
-                # 2027-01-01 因此产生 175 条无意义 source_upgrade 与 326 根历史 bar 换源。
-                _local_max = max(local) if local else None
-                for k, v in new_bars.items():
-                    if req_start <= k <= end:
-                        _tail = (k == end) and (_local_max is None or end >= _local_max)
-                        event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=_tail)
-                        if event.get("kind") != "refresh":
-                            cache_events.append(event)
-                keys = sorted(local.keys())
-                for i, k in enumerate(keys):
-                    if i > 0:
-                        local[k]["prev_close"] = local[keys[i - 1]]["close"]
-                save_local_bars(sym, local)
+            # 网络取数在锁外；「读盘→合并→落盘」整段放进跨进程锁，且**在锁内重新读盘**：
+            # 取数期间别的进程可能已经写过这个文件，用取数前的快照合并会丢它的更新
+            # （e62e mail#5158：12:58 的整表重抓把 07:54 写入的 mkt/47.05 盖回 d093/47.04）。
+            with _bars_file_lock(sym):
+                local = dict(load_local_bars(sym))
+                for day in sorted(set(raw.get("mkt", {})) | set(raw.get("d093", {})) | {end}):
+                    if not (req_start <= day <= end) or day in new_bars:
+                        continue
+                    old = local.get(day)
+                    if old:
+                        if old.get("src") in ("mkt", "d093"):
+                            cache_events.append({
+                                "day": day, "at": now_iso, "kind": "protected_official",
+                                "from_src": old.get("src"), "to_src": old.get("src"),
+                                "reason": "local_official_kept_daily_sources_missing",
+                            })
+                        continue
+                    if not allow_sina_fill:
+                        # a1de mail#2417：15:05 收盘确认时不构造新浪兜底行（候选日只剩尾部 end，
+                        # 读的仍是确认前的旧 15:00 分钟缓存，属自指来源）；官方日线没到就留空，
+                        # 由后续 settle/ctx 的 ensure_bars（届时分钟缓存已带确认值）补。
+                        continue
+                    sb = sina_daily_from_minutes(sym, day)
+                    if sb:
+                        sb["cache_fill_reason"] = "local_mkt_d093_missing"
+                        sb["fallback_reason"] = (
+                            "sina_15:00_unconfirmed" if sb.get("aggregate_quality") != "close_confirmed"
+                            else "sina_minute_aggregate_close_confirmed")
+                        new_bars[day] = sb
+                        sina_fills.append(day)
+                _LAST_FETCH[sym] = {"end": end, "raw": raw, "summary": summary}
+                # allow_sina_fill=False 且官方源本轮无当日行（15:05 常规情形）时什么都没写：
+                # 不占 _FETCHED_TAIL、不写 flog（避免把「官方未到」的探测记成该日已完成取数，
+                # 12 小时内挡住后续 ensure_bars 的补取）。
+                if allow_sina_fill or new_bars or cache_events:
+                    _FETCHED_TAIL.add((sym, end))
+                if new_bars:
+                    # tail_day（就绪日 mkt 优先受控升级）只对该标的**本地最新一天**成立；
+                    # 研究员回测传窄窗口（如 preview_backtest --end 2023-12-29）时，end 只是
+                    # 窗口终点并非尾部——旧写法 tail_day=(k == end) 会把历史日误当尾部，
+                    # 2027-01-01 因此产生 175 条无意义 source_upgrade 与 326 根历史 bar 换源。
+                    _local_max = max(local) if local else None
+                    for k, v in new_bars.items():
+                        if req_start <= k <= end:
+                            _tail = (k == end) and (_local_max is None or end >= _local_max)
+                            event = _merge_cache_bar(local, k, v, at=now_iso, tail_day=_tail)
+                            if event.get("kind") != "refresh":
+                                cache_events.append(event)
+                    keys = sorted(local.keys())
+                    for i, k in enumerate(keys):
+                        if i > 0:
+                            local[k]["prev_close"] = local[keys[i - 1]]["close"]
+                    save_local_bars(sym, local)
+                # journal 追加与合并放在**同一个标的锁临界区**里：行序 = 实际合并顺序。
+                # （refresh 与 same_value_source_change 不进 journal，与 _record_cache_events 同口径。）
+                _append_journal_rows([dict(e, symbol=sym) for e in cache_events
+                                      if e.get("kind") not in ("refresh", "same_value_source_change")])
+                for e in cache_events:
+                    e["_journaled"] = True
             if allow_sina_fill or new_bars or cache_events:
                 flog[sym] = {"end": end, "ts": time.time(), "src": src,
                              "errors": summary.get("errors") or {},
@@ -786,7 +994,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                                  "from": e.get("from_src"), "to": e.get("to_src"),
                                  "kind": e.get("kind")} for e in cache_events},
                              "sina_fills": sina_fills,
-                             "cache_changes": cache_events}
+                             "cache_changes": [_strip_internal(e) for e in cache_events]}
             if changes_sink is not None:
                 changes_sink[sym] = cache_events
     _LAST_FETCH.setdefault(sym, {"end": end, "raw": {}, "summary": {"selected": "local"}})
@@ -815,14 +1023,17 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True,
     # 持久化取数记录（只更新本批 syms 对应键，避免覆盖其它并发写入）
     # a1de mail#3920 F6：旧代码无条件重写 state/bars_fetch_log.json——allow_net=False 什么都没
     # 改成也照样原子重写（回归测试因此触碰生产 state 的 mtime）。只为真变了的键落盘。
-    disk_log = _fetch_log()
-    changed = False
-    for s in syms:
-        if s in flog and flog.get(s) != flog0.get(s):
-            disk_log[s] = flog[s]
-            changed = True
-    if changed:
-        _save_fetch_log(disk_log)
+    # 读—改—写放进跨进程锁并在锁内重读：否则引擎与研究工具并发跑时，后写的一方会把
+    # 先写一方刚记的取数记录整份盖掉（e62e mail#5158：07:54 那批的 flog 条目就是这么丢的）。
+    with _bars_file_lock():
+        disk_log = _fetch_log()
+        changed = False
+        for s in syms:
+            if s in flog and flog.get(s) != flog0.get(s):
+                disk_log[s] = flog[s]
+                changed = True
+        if changed:
+            _save_fetch_log(disk_log)
     events = [dict(event, symbol=sym) for sym, changes in changes_by_sym.items()
               for event in changes]
     _record_cache_events(events)

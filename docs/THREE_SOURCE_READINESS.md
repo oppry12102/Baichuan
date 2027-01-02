@@ -1097,3 +1097,62 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
    与「基线后内容变了且没再 settle」。health 文案已带这条读法（settle_guide）。`fund_date_semantics` 的
    orghold 计数在 detail 里改标「晚于法定截止」（原「滞后」）：消费者 810f__inst_flow / 810f__ind_instflow
    按「报告期 + 法定截止」保守取数、不依赖 NOTICE_DATE，晚披露 1~15 天只会让可用日更保守 → **非前视、非缺陷**（生产 32 行）。
+
+## §38 cache/bars 整文件读—改—写的跨进程锁 + 同源改值记账 + forecast/fundamentals 取数窗口 + 指纹覆盖面（2027-01-02 15:0x–15:5x CST）
+
+背景：听澜 e62e mail#5158 报「journal 与 cache/bars 的不变量破了 1 组」——`sh600309 2018-08-06`
+journal 末事件是 `07:54 source_change d093→mkt 47.04→47.05`，cache 现值却是 `d093/47.04`
+（12:58 我跑 validate_signal 触发整表重抓、整文件 read-modify-write 盖了回去）。闻雷 4741
+mail#5125 报 `cache/forecast` 被 `limit=12` 截断（133 文件丢 3007 行，与 factor-lab 全量不同源）。
+观澜 a1de mail#5153 报输入指纹覆盖面、status 写-only 键、dict 行嵌套序列三处。
+
+1) **跨进程锁**（`src/market.py::_bars_file_lock`）：`_LOCK` 只在单进程内、只包住单次 load / save；
+   引擎与研究工具并发时各自 load→merge→save 同一文件会丢更新。新增 flock 两档锁：
+   - 标的锁 `state/.bars_locks/<sym>.lock`：`_update_one_symbol` / `assess_ready_source` /
+     `_migrate_legacy_sources` 的「读盘→合并→落盘」**加上该标的的 journal 追加**放进同一临界区，
+     且**锁内重新读盘**（取数在锁外）。不同标的互不阻塞 → 200 只仍是并行落盘（全局锁会串成 ~10s）。
+   - 全局锁 `state/.bars_write.lock`：`bars_fetch_log.json`、`sources_health.json` 的读—改—写，
+     以及 `bar_source_events.jsonl` 的追加。锁顺序固定为 **标的锁 → 全局锁**；
+     `write_sources_health` 是 全局 → `_HEALTH_LOCK`（与 `_record_cache_events` 同序）。
+   - 等 30s 拿不到 / 建不出锁文件 → **降级为旧行为**（yield False），绝不阻断取数；
+     降级次数写进 `cache_guard.bars_write_lock.degraded`。
+2) **同源改值不再静默**：`_merge_cache_bar` 里 `old_src == new_src` 且 close/volume 变了 →
+   `kind="value_change"`（旧代码记 `refresh`，而 `_record_cache_events` 丢掉 refresh → 静默改值）。
+   `value_change` 写 journal、不动来源图。**写什么值一个字没变**。
+3) **assess_ready_source 的整文件覆盖写现在记账**（`_classify_overwrite`）：以前 `merged.update(bars)` +
+   `save` 落盘了但没记账；现在按与 `_merge_cache_bar` 同一口径写 journal（fill / source_change /
+   source_upgrade / value_change；同值换源只计数）。**不改变写什么值**。
+   `_update_one_symbol` 已在标的锁内追加过的行带 `_journaled` 标记，`_record_cache_events` 不再重复写。
+4) **forecast / fundamentals 取数窗口 12 → 50**（`src/fund_refresh.py::FORECAST_LIMIT / FUNDAMENTALS_LIMIT`，
+   4741 mail#5125）：50 = data_plane 的 pageSize 上限。**只读彩排**（真实 :9560、cache 拷 tempdir）：
+   200/200 ok、事件 0；forecast 11833→14840 行（133 文件变长、0 变短，与 factor-lab 逐行同 509/510），
+   fundamentals 2389→8925 行；抽 12 只验证 **ctx 的 `fundamentals`（点时最近 12 期）逐位不变**。
+   live 等价性独立验证：asof=12-31 用截断版与全量版打 `3f5d__fc_surprise`（200 分逐位同）、
+   `2ea3__forecast_dip_rebound`（均空），与 `state/runs/2026-12-31` 一致。2026 全年逐 asof 复核：
+   窗口内行数最大 W60=7 / W40=6，limit=12 当时余量 5~6 行，但历史回算口径已不同源 → 改。
+   真正生效要等 01-04 16:05 的例行刷新（或 `python3 src/fund_refresh.py`）。
+5) **输入指纹覆盖面**（`src/health_fingerprint.py`，a1de mail#5153 新发现 2）：除
+   `cache/{fund,val,forecast,fundamentals}` 外，新增 `signals/<sid>/local_state/*.json`（逐文件，
+   键 `<sid>/<file>`，跳过 `_drafts`/`_retired`）、`cache/bars/<index>`（平台刷）、
+   `<share>/d624/{ann,ev}`（目录级）。不存在的记 `missing=True`（不算读失败）；老基线没有这些键
+   → 首次 settle 后才纳入，**不算内容变化**；`local_state` 变了点名到信号+文件，判「作者侧输入变了」。
+   结算期间的 `cache/bars/<index>` 变化（平台自己 build_ctx 会写）不计入 `changed_during_settle`。
+   指纹耗时 1.0s → 1.5s（+d624 90.7MB）。
+6) **status 写-only 键**（a1de 新发现 3）：settle 成功路径把 `signal_input_fingerprint_error` 置回 None
+   （`write_status` 是 merge，不清会把上次失败的旧错永久留着）。
+7) **`_fund_series` dict 行嵌套序列**（a1de 新发现 1）：找不到「所有行共有的日期字段」时继续递归
+   （旧写法既不 append 也不递归 → 报成「静态表」、停更也不超期）。
+8) **fund_date_semantics 滞后阈值 400 → 60 天**（e62e mail#5158 注入测试：round71 型 ~365 天整年错位
+   正好落在 400 天阈值下面 → 恒报 0）。生产现状：cashflow_bs 0（最大 34 天）、top10_hold 0（最大 2 天）、
+   holder_num 1（`sh688820 2026-04-15` 晚于财报披露日 167 天 = 招股书里的上市前 113 户，真实晚披露）。
+   detail 里如实写明 `amount_match` 的结构性盲区（以 fundamentals.NOTICE_DATE 为真值，查不出「行日期
+   =NOTICE_DATE 但方案公开日更晚」；只有东财 RPT_SHAREBONUS_DET / 公告标题三源对账能查）。
+9) **宇宙缺口口径说明**（4741 mail#5076）：health detail 补一句「缺口=该票在文件里没有任何行；上游本就
+   无该票数据时属正常，不是平台漏刷」。独立核实 holder_num 的 13 只缺口：8 只东财 `RPT_HOLDERNUM_DET`
+   返回 0 行（`code=9201`），另 5 只只有 1~2 行非季末记录 → 被 810f 的季末过滤剔掉；10/13 是 A+H 股。
+10) **回归**：新 `tools/test_bars_write_lock.py`（A–L 12 例，含对照组证明丢更新确实会发生、两进程 /
+   两线程并发 40 轮一条不丢、journal 行序=磁盘、assess 记账、锁降级、可重入、标的锁不串行）；
+   `test_signal_input_fingerprint` 加 N/O 并钉住 error 置 None；`test_cache_revision_events` 加 R
+   （取数窗口常量）；`test_fund_cache_freshness` 加 N/O。**34/34 rc=0**；三个变异（value_change→refresh、
+   assess 不记账、标的锁→全局锁）均使新回归 rc=1。备份 `ops/backups/bars-lock-20270102T070000Z/`、
+   `ops/backups/forecast-limit-20270102T055500Z/`。

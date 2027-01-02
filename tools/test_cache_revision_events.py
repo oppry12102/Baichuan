@@ -30,6 +30,9 @@ revised、旧有新无记 removed、**纯新增（新交易日）不算修订**�
   P 生产形状自检：cache/fundamentals 200 文件 REPORTDATE 0 重复、cache/forecast 510 文件
     (REPORT_DATE, PREDICT_FINANCE) 0 重复（没有则跳过）；
   Q 同键多行**按内容集合比**（行序无关）：val 同日多行重排 → 0 事件。
+  R 取数窗口（闻雷 4741 mail#5125 观测 → 平台复核后改）：FORECAST_LIMIT / FUNDAMENTALS_LIMIT
+    = 50（data_plane pageSize 上限）；refresh_one 请求的 URL 里带 limit=50、diff_rows 的
+    fetch_limit 也用同一个常量 —— 取数窗口与「满窗口才算滑窗」的判据不会再各写各的。
 隔离 tempdir，零生产读写。
 """
 import json
@@ -337,6 +340,53 @@ def test_i_refresh_one_emits_revisions():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_r_fetch_window_limits():
+    """取数窗口常量：50 = data_plane 上限；URL 与 fetch_limit 同源。"""
+    assert FR.FORECAST_LIMIT == 50 and FR.FUNDAMENTALS_LIMIT == 50, (FR.FORECAST_LIMIT, FR.FUNDAMENTALS_LIMIT)
+    td = tempfile.mkdtemp(prefix="a94c-limit-")
+    old = (FR.REVISION_LOG, FR._get_json, C.atomic_write_json, C.BASE)
+    urls = []
+
+    def fake_get(url, timeout=30):
+        urls.append(url)
+        if "valuation_history" in url:
+            return {"data": {"rows": [{"date": "2026-12-30", "pe_ttm": 1.0}]}}
+        if "forecast" in url:
+            return {"data": [{"NOTICE_DATE": "2026-10-30", "REPORT_DATE": "2026-12-31",
+                              "PREDICT_FINANCE": "归属于上市公司股东的净利润", "PREDICT_TYPE": "预增"}]}
+        if "fundamentals" in url:
+            return {"data": [{"REPORTDATE": "2026-09-30", "NOTICE_DATE": "2026-10-30", "BASIC_EPS": 1.0}]}
+        raise RuntimeError(url)
+
+    try:
+        FR.REVISION_LOG = os.path.join(td, "cache_revision_events.jsonl")
+        for sub in ("val", "forecast", "fundamentals"):
+            os.makedirs(os.path.join(td, "cache", sub), exist_ok=True)
+        FR._get_json = fake_get
+        C.atomic_write_json = lambda path, obj, indent=None: None
+        C.BASE = td
+        FR.refresh_one("sh600000", "http://stub")
+        fc = [u for u in urls if "/forecast?" in u]
+        fd = [u for u in urls if "/fundamentals?" in u]
+        assert fc and fc[0].endswith("limit=50"), fc
+        assert fd and fd[0].endswith("limit=50"), fd
+        assert not any("limit=12" in u for u in urls), urls
+        # 满 50 行时的「旧有新无」按滑窗计，不记假 removed
+        old_rows = [{"NOTICE_DATE": f"2026-{m:02d}-01", "REPORT_DATE": f"2025-{m:02d}-28",
+                     "PREDICT_FINANCE": f"指标{m}", "PREDICT_TYPE": "预增"} for m in range(1, 51)]
+        new_rows = old_rows[1:] + [{"NOTICE_DATE": "2027-01-20", "REPORT_DATE": "2026-12-31",
+                                    "PREDICT_FINANCE": "指标X", "PREDICT_TYPE": "预增"}]
+        ev = FR.diff_rows("forecast", old_rows, new_rows, fetch_limit=FR.FORECAST_LIMIT)
+        assert [e["change"] for e in ev] == ["window_evicted"], ev
+        # 新列表短于窗口 → 缺失才是真 removed
+        ev2 = FR.diff_rows("forecast", old_rows, new_rows[:10], fetch_limit=FR.FORECAST_LIMIT)
+        assert sorted(e["change"] for e in ev2) == ["removed"] * 40, ev2[:3]
+        return {"forecast_url": fc[0].split("?")[-1], "fundamentals_url": fd[0].split("?")[-1]}
+    finally:
+        (FR.REVISION_LOG, FR._get_json, C.atomic_write_json, C.BASE) = old
+        shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_val_revised", test_a_val_revised), ("b_pure_addition", test_b_pure_addition_not_revision),
@@ -352,6 +402,7 @@ if __name__ == "__main__":
                      ("o_key_change_boundary", test_o_key_change_is_removed_plus_add),
                      ("p_production_key_unique", test_p_production_key_uniqueness),
                      ("q_same_key_order", test_q_same_key_rows_order_insensitive),
+                     ("r_fetch_window_limits", test_r_fetch_window_limits),
                      ("i_refresh_one_emits_revisions", test_i_refresh_one_emits_revisions)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "cache_revision_events", "result": res}, ensure_ascii=False))

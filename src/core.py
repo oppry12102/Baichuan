@@ -903,16 +903,25 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         # 信号输入缓存内容指纹（结算**后**再算一次，与结算前的基线比：结算期间被改过就记下来）
         try:
             if _input_fp_before is not None:
+                from health_fingerprint import EXTRA_PLATFORM  # noqa: WPS433
                 _after = input_fingerprint_dirs(C.BASE)
+                # 平台自己在 build_ctx / build_panels 里就会重写 cache/bars/<指数>（当日新 bar、
+                # 三源刷新），它变**不是**「结算期间被外部改写」；外部改写看 health 的
+                # 「内容变化 / 基线后被写过」。其余输入（cache/{fund,val,forecast,fundamentals}、
+                # signals/*/local_state、share/d624）结算期间变了照常记。
                 _during = sorted(rel for rel, v in _after.items()
-                                 if v.get("sha256") != (_input_fp_before.get(rel) or {}).get("sha256"))
+                                 if v.get("sha256") != (_input_fp_before.get(rel) or {}).get("sha256")
+                                 and rel not in EXTRA_PLATFORM)
                 C.atomic_write_json(os.path.join(STATE_DIR, "signal_input_fingerprint.json"), {
                     "asof": asof, "reason": reason,
                     "baseline_at": _input_fp_at, "baseline_ts": _input_fp_ts,
                     "settle_at": C.now_bj().isoformat(timespec="seconds"),
                     "dirs": _input_fp_before, "changed_during_settle": _during})
                 # 每次 settle 都写（空列表也写）：status 里这一项只反映最近一次结算
-                write_status(signal_input_changed_during_settle=_during)
+                write_status(signal_input_changed_during_settle=_during,
+                             # 成功路径必须把 error 清回 None：write_status 是 merge，不清就会把
+                             # 上一次失败留下的旧错永久挂在 status 上（观澜 a1de mail#5153 新发现 3）
+                             signal_input_fingerprint_error=None)
         except Exception as exc:  # noqa: BLE001
             write_status(signal_input_fingerprint_error=f"{type(exc).__name__}: {exc}"[:160])
 

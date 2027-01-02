@@ -176,7 +176,7 @@ EOF
 | `fundamentals` | dict | `{sym: [财报行, ...]}`：每股最多最近 12 期季报/年报行，按报告期升序，全部满足 **`NOTICE_DATE < asof`**（严格公告日点时过滤）。行字段含 `REPORTDATE, NOTICE_DATE, TOTAL_OPERATE_INCOME, PARENT_NETPROFIT, DEDUCT_PARENT_NETPROFIT, BASIC_EPS, WEIGHTAVG_ROE, YSTZ, SJLTZ, BPS` 等（来自东财 `arena_data`） |
 | `fund_dir` | str | 平台自有基本面缓存目录（如 `dividend_dps.json`、`deduct_ratio.json`） |
 | `val_dir` | str | 自有历史估值目录（`<sym>.json` = `{"count", "rows": [{date, pe_ttm, total_market_cap, ...}]}`） |
-| `forecast_dir` | str | 自有业绩预告目录（`<sym>.json` = `[{NOTICE_DATE, REPORT_DATE, PREDICT_TYPE, ADD_AMP_LOWER, ADD_AMP_UPPER, ...}]`），环境变量 `FACTOR_FORECAST_DIR` 也已指向它 |
+| `forecast_dir` | str | 自有业绩预告目录（`<sym>.json` = `[{NOTICE_DATE, REPORT_DATE, PREDICT_TYPE, ADD_AMP_LOWER, ADD_AMP_UPPER, ...}]`），环境变量 `FACTOR_FORECAST_DIR` 也已指向它。每文件最多 50 行（`fund_refresh.FORECAST_LIMIT` = data_plane pageSize 上限；2027-01-02 前是 12 行，与 factor-lab 全量不同源，4741 mail#5125 观测 → 已改） |
 | `arena_data_url` | str | `http://127.0.0.1:9560`（只读公开接口；信号子进程默认允许联网，可直接 HTTP 调用） |
 | `horizon_days` | int | 来自 `meta.json` |
 | `params` | dict | 来自 `meta.json` |
@@ -267,7 +267,7 @@ EOF
 
 ### 每日基本面缓存自更新
 
-平台每天北京时间 **16:05** 后自动通过独立的 `stock-live-data.service`（东财/巨潮公开接口）刷新 `cache/val/`、`cache/forecast/`、`cache/fundamentals/` 自有缓存（不再依赖老赛场的 `9500` 或任何人手工预拉）。
+平台每天北京时间 **16:05** 后自动通过独立的 `stock-live-data.service`（东财/巨潮公开接口）刷新 `cache/val/`、`cache/forecast/`、`cache/fundamentals/` 自有缓存（不再依赖老赛场的 `9500` 或任何人手工预拉）。`cache/forecast` / `cache/fundamentals` 每文件取 `?limit=50`（上游上限）；**ctx 契约不变**：`ctx["fundamentals"]` 仍是「点时可见的最近 12 期」。
 行情三源为远端 `d093`、`mkt` 与新浪分钟，token 在平台 `config_tokens.json`（0600，不入库）。自 2026-12-31 三源升级起，`complete_asof` 按候选日的 universe 覆盖率与新浪收盘对账放行：mkt 合格即结算，d093 晚到只后台补审；失败 5 分钟退避。统一 `cache/bars` 每根带 `src/sources`，当日 mkt 优先、历史 d093 优先、缺格新浪补，分歧写 `state/sources_health.json`（`/status.sources_health` 可看），不静默覆盖、不回写历史账本。分钟缺槽可用 mkt 分钟池备源；15:00 末根 15:05 后确认，必要时按 mkt 官方 close 校正并保留原值。详见 `docs/THREE_SOURCE_READINESS.md` 与 A22/A23。
 
 ---

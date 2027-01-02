@@ -20,6 +20,11 @@ build_ctx 前落一份内容指纹基线（state/signal_input_fingerprint.json�
   I 指纹本身：同内容不同 mtime 同 sha；改名/改内容变 sha；非 .json 不计；
   J 结算侧接线自检：core.settle 的源码里在 build_ctx 前落基线、失败只写 status（静态断言）；
   K preflight：present=false → retired；present=true 无 target → no-target；有 target → fed；asof_source。
+  N 域外输入（a1de mail#5153 新发现 2）：signals/<sid>/local_state/*.json 逐文件点名（同名文件按
+    <sid>/<file> 区分）、cache/bars/<index>、<share>/d624 目录级；不存在的记 missing、不算读失败；
+    老基线没有 extra 键 → 首次 settle 后才纳入，**不算内容变化**；local_state 变了 → 点名 + 「作者侧输入变了」。
+  O fund_date_semantics 的滞后阈值（e62e mail#5158）：行日期晚于财报披露日 365 天（round71 型整年
+    错位）现在能抓到（旧阈值 400 天恒报 0）；30 天不算；detail 里如实写明 amount_match 的结构性盲区。
 隔离 tempdir，零生产读写。
 """
 import copy
@@ -252,7 +257,13 @@ def test_i_fingerprint_semantics():
         assert isinstance(a["cache/fund"].get("files"), dict) and set(a["cache/fund"]["files"]) == {
             "dividend_dps.json", "industry.json"}, a["cache/fund"]
         assert "files" not in a["cache/val"], a["cache/val"]
-        assert sorted(a) == sorted(HF.INPUT_DIRS)
+        assert sorted(a) == sorted(list(HF.INPUT_DIRS) + list(HF.EXTRA_KEYS)), sorted(a)
+        # 显式不要 extras（测试/探针用）→ 只有四个平台目录
+        b2 = HF.input_fingerprint_dirs(td, with_extras=False)
+        assert sorted(b2) == sorted(HF.INPUT_DIRS), sorted(b2)
+        # tempdir 里没有 local_state / 指数 bars / d624 → missing=True，不算读失败
+        for k in HF.EXTRA_KEYS:
+            assert a[k].get("missing") is True and "error" not in a[k], (k, a[k])
         return {"dirs": sorted(a), "val_sha": a["cache/val"]["sha256"][:16]}
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -267,6 +278,9 @@ def test_j_settle_wiring_static():
     assert i_ctx - 2000 < i_fp < i_ctx, (i_fp, i_ctx)          # 基线在 build_ctx 之前
     assert i_run < i_wr, (i_run, i_wr)                         # 结算后再算一次并落盘
     assert "signal_input_fingerprint_error" in src
+    # 成功路径必须把 error 清回 None：write_status 是 merge，不清就会把上次失败的旧错永久留着
+    # （a1de mail#5153 新发现 3）
+    assert "signal_input_fingerprint_error=None" in src
     return {"fp_before_ctx": True, "written_after_scoring": True}
 
 
@@ -406,6 +420,123 @@ def test_m_report_newer_than_settle():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def _mk_extras(root):
+    """root/stock-live 之外的域外输入：root/d624、root/stock-live/signals/*/local_state、指数 bars。"""
+    base = os.path.join(root, "stock-live")
+    os.makedirs(os.path.join(base, "state"), exist_ok=True)
+    os.makedirs(os.path.join(root, "d624", "ann"), exist_ok=True)
+    os.makedirs(os.path.join(root, "d624", "ev"), exist_ok=True)
+    with open(os.path.join(root, "d624", "ann", "sh600000.json"), "w") as f:
+        f.write('[["2098-01-01", "标题"]]')
+    with open(os.path.join(root, "d624", "ev", "sh600000.json"), "w") as f:
+        f.write('[["2098-01-02", "inquiry", -1]]')
+    for sid, body in (("aa__one", '{"sh600000": [["2098-01-01", "x"]]}'),
+                      ("bb__two", '{"sh600000": [["2098-01-02", "y"]]}')):
+        d = os.path.join(base, "signals", sid, "local_state")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "ann_supp.json"), "w") as f:      # 两个信号同名文件、内容不同
+            f.write(body)
+    os.makedirs(os.path.join(base, "signals", "_drafts", "zz", "local_state"), exist_ok=True)
+    with open(os.path.join(base, "signals", "_drafts", "zz", "local_state", "ann_supp.json"), "w") as f:
+        f.write('{"draft": true}')
+    os.makedirs(os.path.join(base, "cache", "bars"), exist_ok=True)
+    with open(os.path.join(base, "cache", "bars", "sh000300.json"), "w") as f:
+        f.write('{"symbol": "sh000300", "bars": {"2098-12-31": {"close": 1.0}}}')
+    return base
+
+
+def test_n_extras():
+    """域外输入：逐文件点名 / missing / 老基线不算变化 / 变了点名 / 平台目录归例行刷新。"""
+    root = tempfile.mkdtemp(prefix="sif-extras-")
+    try:
+        base = _mk_extras(root)
+        _mk(base)
+        cur = HF.input_fingerprint_dirs(base)
+        ls = cur[HF.EXTRA_LOCAL_STATE]
+        assert ls["n_files"] == 2, ls                      # _drafts 不算
+        assert sorted(ls["files"]) == ["aa__one/ann_supp.json", "bb__two/ann_supp.json"], ls["files"]
+        assert ls["files"]["aa__one/ann_supp.json"]["sha256"] != ls["files"]["bb__two/ann_supp.json"]["sha256"]
+        assert cur[HF.EXTRA_INDEX_BARS]["n_files"] == 1 and cur[HF.EXTRA_D624]["n_files"] == 2
+        state = os.path.join(base, "state")
+
+        # 1) 老基线（只有四个平台目录）→ extras 新纳入，**不算内容变化**
+        rec = {"asof": ASOF, "reason": "test", "baseline_at": "x", "baseline_ts": 1.0,
+               "dirs": {k: v for k, v in cur.items() if k in HF.INPUT_DIRS}}
+        with open(os.path.join(state, "signal_input_fingerprint.json"), "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        d1, i1 = H.signal_input_fingerprint_report(base, state)
+        assert i1["changed"] == [] and sorted(i1["extras_new_vs_baseline"]) == sorted(HF.EXTRA_KEYS), i1
+        assert "不算内容变化" in d1, d1
+
+        # 2) 带 extras 的基线 → local_state 改一个文件：点名 <sid>/<file>，判「作者侧输入变了」
+        with open(os.path.join(state, "signal_input_fingerprint.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(rec, dirs=cur), f)
+        p = os.path.join(base, "signals", "bb__two", "local_state", "ann_supp.json")
+        with open(p, "w") as f:
+            f.write('{"sh600000": [["2098-01-02", "y"], ["2098-01-03", "z"]]}')
+        d2, i2 = H.signal_input_fingerprint_report(base, state)
+        assert i2["changed"] == ["signals/local_state(2→2文件)"], i2
+        assert i2["local_state_changed"] == ["bb__two/ann_supp.json"], i2
+        assert "作者侧输入变了" in d2 and "bb__two/ann_supp.json" in d2, d2
+
+        # 3) 只动指数 bars（平台自己刷）→ 归「例行刷新」，不是作者侧
+        with open(os.path.join(state, "signal_input_fingerprint.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(rec, dirs=HF.input_fingerprint_dirs(base)), f)   # 用当下现状重做基线
+        with open(os.path.join(base, "cache", "bars", "sh000300.json"), "w") as f:
+            f.write('{"symbol": "sh000300", "bars": {"2098-12-31": {"close": 2.0}}}')
+        d3, i3 = H.signal_input_fingerprint_report(base, state)
+        assert i3["changed"] == ["cache/bars/sh000300(1→1文件)"], i3
+        assert "例行刷新" in d3 and "作者侧输入变了" not in d3, d3
+
+        # 4) d624 变了（4741 事件腿的共享公告库）→ 作者侧
+        with open(os.path.join(state, "signal_input_fingerprint.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(rec, dirs=HF.input_fingerprint_dirs(base)), f)   # 用当下现状重做基线
+        with open(os.path.join(root, "d624", "ev", "sh600000.json"), "w") as f:
+            f.write('[["2098-01-02", "penalty", -2]]')
+        d4, i4 = H.signal_input_fingerprint_report(base, state)
+        assert i4["changed"] == ["share/d624(2→2文件)"] and "作者侧输入变了" in d4, (d4, i4)
+
+        # 5) local_state 整个没了 → 记「消失」，不抛
+        shutil.rmtree(os.path.join(base, "signals", "aa__one", "local_state"))
+        shutil.rmtree(os.path.join(base, "signals", "bb__two", "local_state"))
+        d5, i5 = H.signal_input_fingerprint_report(base, state)
+        assert "signals/local_state(消失)" in i5["changed"], i5
+        assert i5["errors"] == [], i5
+        return {"extras": sorted(HF.EXTRA_KEYS), "local_changed": i2["local_state_changed"]}
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_o_late_threshold():
+    """row_report_date 滞后阈值 400→60（e62e mail#5158）：365 天整年错位现在抓得到。"""
+    td = tempfile.mkdtemp(prefix="sif-late-")
+    try:
+        os.makedirs(os.path.join(td, "cache", "fund"))
+        os.makedirs(os.path.join(td, "cache", "fundamentals"))
+        w = lambda rel, obj: open(os.path.join(td, rel), "w", encoding="utf-8").write(
+            json.dumps(obj, ensure_ascii=False))
+        fund = [{"REPORTDATE": "2025-12-31", "NOTICE_DATE": "2026-03-28"}]
+        w("cache/fundamentals/sh600000.json", fund)
+        # 365 天后（round71 型整年错位）：旧阈值 400 天 → 恒 0；新阈值 60 天 → 记 1
+        w("cache/fund/cashflow_bs.json", {"cf": {"sh600000": [["2027-03-28", "2025-12-31", 1.0]]}})
+        detail, rows = H.fund_date_semantics_report(td)
+        by = {r["file"]: r for r in rows}
+        assert by["cashflow_bs.json"]["later_or_beyond_statutory"] == 1, by["cashflow_bs.json"]
+        assert by["cashflow_bs.json"]["late_examples"], by["cashflow_bs.json"]
+        assert "滞后>60天 1" in detail, detail
+        # 30 天后：不算滞后
+        w("cache/fund/cashflow_bs.json", {"cf": {"sh600000": [["2026-04-27", "2025-12-31", 1.0]]}})
+        detail2, rows2 = H.fund_date_semantics_report(td)
+        assert {r["file"]: r for r in rows2}["cashflow_bs.json"]["later_or_beyond_statutory"] == 0
+        assert "滞后>60天 0" in detail2, detail2
+        # 结构性盲区如实写在 detail 里
+        assert "amount_match" in detail2 and "平台侧无法自查" in detail2, detail2
+        assert H._ROW_REPORT_LATE_DAYS == 60
+        return {"late_365d": 1, "late_30d": 0}
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def test_k_preflight_buckets():
     import open_preflight as P
     td = tempfile.mkdtemp(prefix="sif-pf-")
@@ -451,6 +582,7 @@ if __name__ == "__main__":
                      ("i_semantics", test_i_fingerprint_semantics), ("j_settle_wiring", test_j_settle_wiring_static),
                      ("l_fund_date_semantics", test_l_fund_date_semantics),
                      ("m_newer_than_settle", test_m_report_newer_than_settle),
+                     ("n_extras", test_n_extras), ("o_late_threshold", test_o_late_threshold),
                      ("k_preflight_buckets", test_k_preflight_buckets)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "signal_input_fingerprint", "result": res}, ensure_ascii=False))

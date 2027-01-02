@@ -95,6 +95,12 @@ def _fund_series(doc):
                         break
                 if key:
                     out.append([[r[key][:10], r] for r in o])
+                else:
+                    # a1de mail#5153：dict 行里**嵌着 list 序列**（[{sym, series:[[date,v],…]}, …]）时
+                    # 旧写法既不 append 也不递归 → 报成「静态表」、永远不超期。找不到公共日期字段就
+                    # 继续往里钻（不猜日期字段）。
+                    for v in o:
+                        rec(v)
             else:
                 for v in o:
                     rec(v)
@@ -234,6 +240,7 @@ def fund_cache_report(base, asof, reg, universe=None):
                          + (f" 未来行{r['future_rows']}" if r.get("future_rows") else "") + "]")
     detail = (f"文件 {len(rows)} / 信号 {n_sig}；超期 {len(stale)}: {stale[:6]}"
               f"；宇宙缺口 {len(gaps)}: {gaps[:6]}"
+              f"（缺口=该票在文件里没有任何行；上游本就无该票数据时属正常，不是平台漏刷）"
               f"；未来日期行 {len(fut)}: {fut[:6]}"
               f"{(' 读失败 ' + str(bad[:3])) if bad else ''} | " + " ".join(parts))
     return detail, rows
@@ -263,6 +270,9 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
       · newer_than_baseline —— 其中基线之后被写过的（= 当前已结算结果用的还是旧输入）；
       · fund_changed       —— cache/fund 里具体变了哪个作者快照（新增/删除/改写）；
       · affected           —— 读这些文件的在架信号（dep_rows = fund_cache_report 的依赖扫描）。
+      · extras（a1de mail#5153 新发现 2）—— INPUT_DIRS 之外、在架信号也会读的域外输入：
+        signals/<sid>/local_state/*.json（作者自维护快照，逐文件点名）、cache/bars/<index>（平台刷）、
+        <share>/d624/{ann,ev}（4741 事件腿的共享公告库，目录级）。
     **不自动重结算**（是否重决策由信号作者/平台判断），只把事实摆出来。
     返回 (detail, info)。
     """
@@ -277,9 +287,14 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
     try:
         if settle_ts is not None:
             settle_newer = [rel for rel, v in cur.items()
-                            if float(v.get("max_mtime") or 0) > float(settle_ts) + 1.0]
+                            if not v.get("missing") and float(v.get("max_mtime") or 0) > float(settle_ts) + 1.0]
     except (TypeError, ValueError):
         settle_newer = []
+    extra_keys = [k for k in getattr(_HF, "EXTRA_KEYS", ()) if k in cur]
+    present_extras = [k for k in extra_keys if not cur[k].get("missing")]
+    # 老基线（4e262cf / 7d91274 落的）没有 extra 键：第一次 settle 之后才有，不算「内容变化」
+    extra_new = [k for k in extra_keys if isinstance(rec, dict) and isinstance(rec.get("dirs"), dict)
+                 and k not in rec["dirs"] and not cur[k].get("missing")]
     # 读法（明鉴 810f mail#5062 对齐时序后补）：「结算后被写过」是相对**最近一次 settle** 的墙钟，
     # 不是异常告警——作者快照的例行刷新（工作日 08:20 全量 / 14:40 补 rzrq·fflow）本来就落在
     # 「上一次 settle 之后、下一次 settle 之前」；平台 16:05 刷新若晚于当日 settle 也会出现在这里。
@@ -288,20 +303,31 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
         settle_guide = ("（含 cache/fund：作者快照在最近一次结算之后被写过——两次结算之间的例行刷新属正常节奏；"
                         "结算期间被写才异常，看 changed_during_settle）")
     elif settle_newer:
-        settle_guide = "（仅平台例行刷新目录：16:05 刷新晚于当日 settle 时出现，属正常）"
+        settle_guide = "（仅平台例行刷新/作者自维护目录：16:05 刷新晚于当日 settle 时出现，属正常）"
     else:
         settle_guide = ""
+    extra_note = (f"；域外输入 {len(present_extras)}/{len(extra_keys)}: "
+                  + " ".join(f"{k}={cur[k].get('n_files', '?')}" for k in extra_keys))
     if not isinstance(rec, dict) or not isinstance(rec.get("dirs"), dict):
         return (f"尚无 signal_input_fingerprint.json（下次 settle 才落基线）；当前 "
-                + " ".join(f"{k}={v.get('n_files', '?')}" for k, v in cur.items())
+                + " ".join(f"{k}={v.get('n_files', '?')}" for k, v in cur.items() if k not in extra_keys)
+                + extra_note
                 + f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}{settle_guide}"), \
-               {"baseline": False, "current": cur, "newer_than_settle": settle_newer}
+               {"baseline": False, "current": cur, "newer_than_settle": settle_newer,
+                "extras": extra_keys, "extras_new_vs_baseline": extra_new}
     old = rec["dirs"]
     base_ts = rec.get("baseline_ts")
     changed, errors, newer = [], [], []
     for rel, v in cur.items():
+        if v.get("missing"):
+            # extra 现在不存在（作者删了 local_state / d624 不可达）：老基线里有过才算变化
+            if isinstance(old.get(rel), dict) and not old[rel].get("missing"):
+                changed.append(f"{rel}(消失)")
+            continue
         o = old.get(rel)
         if not isinstance(o, dict):
+            if rel in extra_keys:
+                continue                      # 老基线没有 extra 键：首次 settle 后才纳入，不算变化
             changed.append(f"{rel}(新目录)")
             continue
         if v.get("error") or o.get("error"):
@@ -314,6 +340,20 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
                     newer.append(rel)
             except (TypeError, ValueError):
                 pass
+    # 域外逐文件（signals/<sid>/local_state）：点名哪个信号的哪个文件
+    ls_key = getattr(_HF, "EXTRA_LOCAL_STATE", None)
+    local_changed = []
+    if ls_key in cur and isinstance(old.get(ls_key), dict):
+        o_l = old[ls_key].get("files") or {}
+        c_l = cur[ls_key].get("files") or {}
+        for fn in sorted(set(o_l) | set(c_l)):
+            x, y = o_l.get(fn), c_l.get(fn)
+            if x is None:
+                local_changed.append(fn + "(新增)")
+            elif y is None:
+                local_changed.append(fn + "(删除)")
+            elif x.get("sha256") != y.get("sha256"):
+                local_changed.append(fn)
     o_f = (old.get(_FUND_DIR) or {}).get("files") or {}
     c_f = (cur.get(_FUND_DIR) or {}).get("files") or {}
     fund_changed = []
@@ -334,24 +374,31 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
     affected = sorted(set(affected))
     during = rec.get("changed_during_settle") or []
     changed_dirs = {c.split("(")[0] for c in changed}
-    if fund_changed:
-        nature = "（作者快照变了：已结算日分数可能与磁盘输入不一致；下次 settle 用新输入重算，历史 runs 不回改）"
-    elif changed_dirs and changed_dirs <= set(_PLATFORM_REFRESHED):
+    author_dirs = {_FUND_DIR, getattr(_HF, "EXTRA_LOCAL_STATE", None), getattr(_HF, "EXTRA_D624", None)}
+    if fund_changed or local_changed or (changed_dirs & author_dirs):
+        nature = ("（作者快照变了 / 作者侧输入变了：已结算日分数可能与磁盘输入不一致；"
+                  "下次 settle 用新输入重算，历史 runs 不回改）")
+    elif changed_dirs and changed_dirs <= set(_PLATFORM_REFRESHED) | set(getattr(_HF, "EXTRA_PLATFORM", ())):
         nature = "（仅平台例行刷新目录：16:05 追加/滑窗属正常，点时判读看 cache_revision_events 与元尺 drift_check）"
     else:
         nature = ""
+    if extra_new:
+        nature += f"（基线早于域外输入纳入，本次新增 {extra_new}，不算内容变化）"
     detail = (f"基线 asof={rec.get('asof')} reason={rec.get('reason')} at={rec.get('baseline_at')}；"
               f"内容变化 {len(changed)}: {changed[:6]}"
               f"；基线后被写过 {len(newer)}: {newer[:6]}"
               f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}{settle_guide}"
               + (f"；cache/fund 变 {len(fund_changed)}: {fund_changed[:6]}" if fund_changed else "")
+              + (f"；local_state 变 {len(local_changed)}: {local_changed[:6]}" if local_changed else "")
               + (f"；受影响信号 {len(affected)}: {affected[:8]}" if affected else "")
               + (f"；结算期间就变过 {list(during)[:4]}" if during else "")
               + (f"；读失败 {errors[:3]}" if errors else "")
               + nature)
     return detail, {"baseline": True, "changed": changed, "newer_than_baseline": newer,
                     "newer_than_settle": settle_newer,
-                    "fund_changed": fund_changed, "affected": affected,
+                    "fund_changed": fund_changed, "local_state_changed": local_changed,
+                    "affected": affected, "extras": extra_keys,
+                    "extras_new_vs_baseline": extra_new,
                     "changed_during_settle": during, "errors": errors,
                     "current": cur, "record": rec}
 
@@ -359,7 +406,8 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
 # ---- cache/fund 行日期语义声明（听澜 e62e mail#4905 建议的最小自动守卫；只读、恒 OK、不进 verdict）
 # kind:
 #   row_report_date  行 = [披露日, 报告期, ...]（ridx = 报告期所在列）→ 披露日不得早于该报告期在
-#                    cache/fundamentals 里的 NOTICE_DATE（早于 = 前视）；晚 400 天以上只作「滞后」计数。
+#                    cache/fundamentals 里的 NOTICE_DATE（早于 = 前视）；晚 _ROW_REPORT_LATE_DAYS 天以上只作「滞后」计数
+#                    （旧值 400 天抓不到 round71 型整年错位，e62e mail#5158）。
 #   notice_date      行 = [披露日, 值] → 披露日必须是该票 fundamentals 里出现过的 NOTICE_DATE。
 #   amount_match     行 = [披露日, 每股派息] → 在 fundamentals 里按「金额相同且报告期 <= 披露日 <= 报告期+500 天」
 #                    找候选报告期；**所有**候选的 NOTICE_DATE 都晚于披露日才算前视。
@@ -367,7 +415,8 @@ def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=No
 #                    这里的计数**不是前视、不是缺陷**：消费者（810f__inst_flow / 810f__ind_instflow）
 #                    按「报告期 + 法定截止」保守取数、不依赖 NOTICE_DATE，实际晚披露 1~15 天只会让
 #                    可用日更保守（明鉴 810f mail#5062 认领，生产 32 行；detail 里标「晚于法定截止」）。
-# 局限：cache/fundamentals 只有最近 12 期，更早的行 unverifiable（只做抽查，不宣称全覆盖）。
+# 局限：只能核 cache/fundamentals 里有的报告期（自 2027-01-02 起 fund_refresh 取 limit=50，
+# 约 12 年季报；此前是 12 期），更早的行 unverifiable（只做抽查，不宣称全覆盖）。
 _FUND_DATE_SEMANTICS = {
     "cashflow_bs.json": ("row_report_date", 1),
     "holder_num.json": ("row_report_date", 1),
@@ -377,6 +426,18 @@ _FUND_DATE_SEMANTICS = {
     "orghold.json": ("report_date", 0),
 }
 _STATUTORY_DAYS = {"12-31": 120, "06-30": 62, "09-30": 31, "03-31": 30}
+# row_report_date 的「滞后」阈值。旧值 400 天：听澜 e62e mail#5158 注入测试证明 round71 型整年错位
+# （~365 天）正好落在阈值下面 → 恒报 0，会让人误以为这类缺陷已被覆盖。降到 60 天后：
+# 生产 cashflow_bs 0 行（最大 34 天）、top10_hold 0 行（最大 2 天）、holder_num 1 行
+# （sh688820 2025-06-30 的 113 户是招股书里的上市前数据，2026-04-15 才披露，167 天，属真实晚披露）。
+_ROW_REPORT_LATE_DAYS = 60
+
+
+def _fund_file_names(fdir):
+    try:
+        return sorted(f for f in os.listdir(fdir) if f.endswith(".json"))
+    except OSError:
+        return []
 
 
 def _fund_file_series(doc):
@@ -404,7 +465,7 @@ def fund_date_semantics_report(base):
     e62e mail#4905：validate_signal 的未来函数对照只查 bars 混入，不查外部缓存的日期语义 →
     「行日期早于披露日」这类前视只能靠人工三源对账发现。这里把平台侧能查的那部分做成常驻抽查：
     对每个声明了语义的文件，逐行与 fundamentals 的 NOTICE_DATE 对照，报 verified / 前视 / 滞后 / 无法核。
-    **不判 verdict、不改任何文件**；无法核（超出 fundamentals 的 12 期窗口）就明说，不猜。
+    **不判 verdict、不改任何文件**；无法核（超出 cache/fundamentals 现有报告期）就明说，不猜。
     """
     import re as _re
     fdir = os.path.join(base, "cache", "fund")
@@ -437,6 +498,7 @@ def fund_date_semantics_report(base):
             continue
         ver = early = late = unv = 0
         ex = []
+        late_ex = []
         for sym, rows in _fund_file_series(doc):
             fr = fund(sym)
             if kind == "row_report_date":
@@ -460,8 +522,10 @@ def fund_date_semantics_report(base):
                         early += 1
                         if len(ex) < 3:
                             ex.append(f"{sym} {d0}<{nd}")
-                    elif (_pd(d0) - _pd(nd)).days > 400:
+                    elif (_pd(d0) - _pd(nd)).days > _ROW_REPORT_LATE_DAYS:
                         late += 1
+                        if len(late_ex) < 3:
+                            late_ex.append(f"{sym} {d0} 晚于财报披露日 {(_pd(d0) - _pd(nd)).days} 天")
             elif kind == "notice_date":
                 nds = {str(x.get("NOTICE_DATE") or "")[:10] for x in fr} - {""}
                 if not nds:
@@ -533,10 +597,18 @@ def fund_date_semantics_report(base):
                         if len(ex) < 3:
                             ex.append(f"{sym} {rd} 实际披露晚于法定截止 {lag - lim} 天")
         rows_out.append({"file": fn, "kind": kind, "verified": ver, "earlier_than_notice": early,
-                         "later_or_beyond_statutory": late, "unverifiable": unv, "examples": ex})
-        late_label = "晚于法定截止" if kind == "report_date" else "滞后"
+                         "later_or_beyond_statutory": late, "unverifiable": unv, "examples": ex,
+                         "late_examples": late_ex})
+        late_label = ("晚于法定截止" if kind == "report_date"
+                      else f"滞后>{_ROW_REPORT_LATE_DAYS}天" if kind == "row_report_date" else "滞后 n/a")
         parts.append(f"{fn}[{kind} 核 {ver} 前视 {early} {late_label} {late} 无法核 {unv}]"
-                     + (f" 例 {ex[:2]}" if ex else ""))
+                     + (f" 例 {ex[:2]}" if ex else "")
+                     + (f" 滞后例 {late_ex[:2]}" if late_ex else ""))
+    uncovered = sorted(f for f in _fund_file_names(fdir) if f not in _FUND_DATE_SEMANTICS)
+    parts.append("口径局限：amount_match 以 fundamentals.NOTICE_DATE 为真值，**查不出**「行日期=NOTICE_DATE "
+                 "但方案公开日更晚」这类（只有东财 RPT_SHAREBONUS_DET / 公告标题三源对账能查，平台侧无法自查）；"
+                 "row_report_date 只报行日期晚于财报披露日 >"
+                 f"{_ROW_REPORT_LATE_DAYS} 天的行；未声明语义、不查的文件 {len(uncovered)}: {uncovered[:6]}")
     return "；".join(parts), rows_out
 
 

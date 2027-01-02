@@ -68,8 +68,13 @@ def scan_meta_keys(txt):
     覆盖写法：meta.get / meta[ / x.get("meta")… / x["meta"]…，含防御式
     `(x.get("meta") or {})`、`(x.get("meta") or dict())`、`x.get("meta", {})`、
     `x.get("meta", None) or {}`（观澜 a1de mail#4982 N1：后三种旧正则全漏，变异验证假绿）。
-    原理上抓不到：把 meta 取出来赋给别名变量再读键（`m = ent.get("meta"); m.get("K")`）——
-    只能靠约定（平台代码里直接用 registry[sid].get("meta") / load_meta()）。
+    原理上抓不到（a1de mail#5153 grep 确认生产 0 处，只能靠约定：平台代码里直接用
+    registry[sid].get("meta") / load_meta()）：
+      · 别名变量：`m = ent.get("meta"); m.get("K")`
+      · 无括号的 or 链：`ent.get("meta") or {}.get(K)`（有括号 `(… or {}).get(K)` 才认）
+      · 三元：`reg[sid]["meta"] if cond else {}` 之后的 `.get(K)`
+      · 海象：`if (m := ent.get("meta")): m.get(K)`；以及 `getattr(ent, "meta")`
+      · 嵌套字典只记第一层：`.get("engine_cfg", {}).get("X")` 记成 engine_cfg，不记 X
     """
     used = set(re.findall(r'(?<![A-Za-z_])meta\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
     used |= set(re.findall(_META_GET + _META_KEY, txt))

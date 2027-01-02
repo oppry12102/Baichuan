@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""cache/bars 整文件「读—改—写」的跨进程锁 + 同源改值不再静默（听澜 e62e mail#5158）。
+
+背景：`_LOCK` 只在单进程内生效、且只包住单次 load / save。引擎与研究工具并发跑时，两个进程各自
+load→merge→save 同一个 cache/bars/<sym>.json 会**丢更新**——生产实测 sh600309 2018-08-06：
+journal 记 mkt/47.05，cache 现值却是 d093/47.04（12:58 的整表重抓把 07:54 写入的值盖了回去）。
+另外同源但值变了原先记 kind="refresh"，而 _record_cache_events 会把 refresh 丢掉 → 静默改值。
+
+覆盖：
+  A 同源改值 → kind=value_change，带 previous_close/close，进 journal；来源图（selected_sources）不变；
+  B 同源同值 → 仍是 refresh，不进 journal、不刷 cache_guard；
+  C 对照组（无锁、确定性时序）证明丢更新确实会发生：先读快照 → 别人整份写回 → 自己用旧快照写回；
+  D 带锁的两进程 × 40 轮并发读改写同一文件 → 一条更新都不丢；
+  E 带锁的两线程同进程并发 → 一条不丢（flock 按 open file description 互斥，同进程不同线程也互斥）；
+  F _update_one_symbol 在锁内**重新读盘**：取数期间别的进程写进的新行不会被本次合并盖掉；
+  G 锁降级：state 目录建不出锁文件 → yield False、不抛、取数照常（绝不阻断）；
+  H 同线程嵌套取锁可重入（ensure_bars 落 flog 时已持锁 → _record_cache_events 再取一次）；
+  I 两档锁：标的锁只挡同一文件，不同标的互不阻塞（200 只仍是并行落盘，不是全局串行）；
+  J journal 行序 = 实际合并顺序：合并与该标的的 journal 追加在同一个临界区里，两进程并发改同一
+    (sym, day) 后，journal 最后一条的 close 必等于磁盘现值；
+  K assess_ready_source 的整文件覆盖写现在**记账**（fill / source_change / value_change），且写什么值
+    一个字没变；_update_one_symbol 已记账的行不会被 _record_cache_events 重复追加。
+隔离 tempdir，零生产读写、无网络。
+"""
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+BASE = str(Path(__file__).resolve().parents[1])
+sys.path.insert(0, BASE + "/src")
+import common as C  # noqa: E402
+import market as M  # noqa: E402
+
+SYM = "sh600001"
+D = "2099-01-07"
+CFG = {"universe": {"index_symbol": "sh000300", "extra_universe_symbols": []},
+       "data": {"history_start": "2099-01-01", "fetch_workers": 2,
+                "fetch_timeout_s": 0.01, "parallel_history_refresh": True,
+                "readiness": {"coverage_min": 0.98, "sina_reference_min": 0.0,
+                              "price_rel_tolerance": 0.005, "price_abs_floor": 0.02,
+                              "volume_rel_tolerance": 0.10, "divergence_ratio_max": 0.02,
+                              "retry_seconds": 300}},
+       "schedule": {"eod_ready_hms": "15:30:00"}}
+
+
+def daily(day, close=10.0, volume=1000.0, src="d093"):
+    return {"ts": day, "open": close, "high": close, "low": close, "close": close,
+            "volume": volume, "prev_close": close, "amount": close * volume,
+            "src": src, "sources": {"price": src, "volume": src}}
+
+
+def _fresh(td):
+    os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+    os.makedirs(os.path.join(td, "state"), exist_ok=True)
+    M._BARS_MEM.clear(); M._BARS_STAT.clear(); M._LAST_FETCH.clear(); M._FETCHED_TAIL.clear()
+    M._BARS_LOCK_STATS.update({"acquired": 0, "reentrant": 0, "degraded": 0})
+
+
+def _journal(td):
+    p = os.path.join(td, "state", "bar_source_events.jsonl")
+    if not os.path.exists(p):
+        return []
+    return [json.loads(x) for x in open(p, encoding="utf-8") if x.strip()]
+
+
+def test_a_value_change_is_journalled():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-a-") as td:
+        _fresh(td)
+        C.BASE = td
+        local = {D: daily(D, 10.0)}
+        ev = M._merge_cache_bar(local, D, daily(D, 10.5), tail_day=False)
+        assert ev["kind"] == "value_change", ev
+        assert ev["previous_close"] == 10.0 and ev["close"] == 10.5 and ev["same_value"] is False, ev
+        assert local[D]["close"] == 10.5, local[D]
+        C.atomic_write_json(os.path.join(td, "state", "sources_health.json"),
+                            {"date": D, "ready": True, "ready_asof": D,
+                             "selected_sources": {SYM: {D: "d093"}}})
+        M._record_cache_events([dict(ev, symbol=SYM)])
+        j = _journal(td)
+        assert len(j) == 1 and j[0]["kind"] == "value_change", j
+        h = json.load(open(os.path.join(td, "state", "sources_health.json"), encoding="utf-8"))
+        assert h["selected_sources"][SYM][D] == "d093", h["selected_sources"]        # 来源图不变
+        assert h["cache_guard"]["last_batch_events"] == 1
+        assert "bars_write_lock" in h["cache_guard"], h["cache_guard"]
+        return {"kind": ev["kind"], "journal": len(j)}
+
+
+def test_b_same_value_is_refresh():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-b-") as td:
+        _fresh(td)
+        C.BASE = td
+        local = {D: daily(D, 10.0)}
+        ev = M._merge_cache_bar(local, D, daily(D, 10.0), tail_day=False)
+        assert ev["kind"] == "refresh", ev
+        M._record_cache_events([dict(ev, symbol=SYM)])
+        assert _journal(td) == [], _journal(td)
+        return {"kind": ev["kind"]}
+
+
+def test_c_control_lost_update_without_lock():
+    """对照组：不加锁、时序确定 → 必丢更新（证明 D/E 不是空测）。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-c-") as td:
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, {D: daily(D)})
+        stale = dict(M.load_local_bars(SYM, use_mem=False))          # A 读快照
+        other = dict(M.load_local_bars(SYM, use_mem=False))          # B 读—改—写（完整）
+        other["2099-01-08"] = daily("2099-01-08")
+        M.save_local_bars(SYM, other)
+        stale["2099-01-09"] = daily("2099-01-09")                    # A 用旧快照写回
+        M.save_local_bars(SYM, stale)
+        disk = M.load_local_bars(SYM, use_mem=False)
+        assert "2099-01-08" not in disk, disk                        # B 的更新被盖掉
+        assert "2099-01-09" in disk
+        return {"lost": "2099-01-08"}
+
+
+_STRESS = r'''
+import os, sys
+sys.path.insert(0, %(src)r)
+import common as C
+import market as M
+C.BASE = %(td)r
+sym, tag, n = %(sym)r, %(tag)r, %(n)d
+M._BARS_MEM.clear(); M._BARS_STAT.clear()
+for i in range(n):
+    with M._bars_file_lock():
+        bars = dict(M.load_local_bars(sym, use_mem=False))
+        bars["%%s-%%03d" %% (tag, i)] = {"ts": "x", "close": 1.0, "src": "d093"}
+        M.save_local_bars(sym, bars)
+'''
+
+
+def test_d_two_processes_no_lost_update():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-d-") as td:
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, {D: daily(D)})
+        procs = []
+        for tag in ("p1", "p2"):
+            code = _STRESS % {"src": BASE + "/src", "td": td, "sym": SYM, "tag": tag, "n": 40}
+            procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=td))
+        rcs = [p.wait() for p in procs]
+        assert rcs == [0, 0], rcs
+        disk = M.load_local_bars(SYM, use_mem=False)
+        want = {D} | {f"{t}-{i:03d}" for t in ("p1", "p2") for i in range(40)}
+        assert want <= set(disk), sorted(want - set(disk))[:10]
+        return {"keys": len(disk), "expected": len(want)}
+
+
+def test_e_two_threads_no_lost_update():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-e-") as td:
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, {D: daily(D)})
+        errs = []
+
+        def work(tag):
+            try:
+                for i in range(40):
+                    with M._bars_file_lock():
+                        bars = dict(M.load_local_bars(SYM, use_mem=False))
+                        bars[f"{tag}-{i:03d}"] = {"ts": "x", "close": 1.0, "src": "d093"}
+                        M.save_local_bars(SYM, bars)
+            except Exception as e:  # noqa: BLE001
+                errs.append(repr(e))
+
+        ts = [threading.Thread(target=work, args=(t,)) for t in ("t1", "t2")]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        assert not errs, errs
+        disk = M.load_local_bars(SYM, use_mem=False)
+        want = {D} | {f"{t}-{i:03d}" for t in ("t1", "t2") for i in range(40)}
+        assert want <= set(disk), sorted(want - set(disk))[:10]
+        return {"keys": len(disk), "lock_stats": dict(M._BARS_LOCK_STATS)}
+
+
+def test_f_update_one_symbol_rereads_inside_lock():
+    """取数期间别的进程往同一文件加了一行 → 本次合并不得把它盖掉（旧代码必丢）。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-f-") as td:
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, {"2099-01-05": daily("2099-01-05"), "2099-01-06": daily("2099-01-06")})
+        path = os.path.join(td, "cache", "bars", f"{SYM}.json")
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            # 模拟「取数期间另一个进程整份写回并新增一行」
+            d = json.load(open(path, encoding="utf-8"))
+            d["bars"]["2099-01-04"] = daily("2099-01-04")
+            C.atomic_write_json(path, d)
+            return ({"2099-01-07": daily("2099-01-07", 11.0)},
+                    {"selected": "d093", "errors": {}},
+                    {"d093": {"2099-01-07": daily("2099-01-07", 11.0)}, "mkt": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            flog = {}
+            _, local = M._update_one_symbol(SYM, "2099-01-01", "2099-01-07", CFG, force=True,
+                                            fetch_log=flog)
+        finally:
+            M.fetch_remote_pair = old
+        disk = M.load_local_bars(SYM, use_mem=False)
+        assert "2099-01-04" in disk, sorted(disk)                      # 别人的更新没被盖掉
+        assert disk["2099-01-07"]["close"] == 11.0, disk["2099-01-07"]
+        kinds = [e["kind"] for e in (flog.get(SYM) or {}).get("cache_changes") or []]
+        assert "value_change" not in kinds and "source_change" not in kinds, kinds   # 新增日 = fill
+        return {"days": sorted(disk)}
+
+
+def test_g_lock_degrades_without_raising():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-g-") as td:
+        _fresh(td)
+        C.BASE = td
+        os.makedirs(os.path.join(td, "state"), exist_ok=True)
+        blocker = os.path.join(td, "state", ".bars_write.lock")
+        with open(blocker, "w") as f:                                   # 锁「路径」是目录 → open 失败
+            pass
+        os.remove(blocker)
+        os.makedirs(blocker)                                           # 目录占位：open(path,"a+") 抛 IsADirectoryError
+        with M._bars_file_lock() as ok:
+            assert ok is False, ok
+        assert M._BARS_LOCK_STATS["degraded"] >= 1, M._BARS_LOCK_STATS
+        return {"degraded": M._BARS_LOCK_STATS["degraded"]}
+
+
+def test_h_reentrant_same_thread():
+    with tempfile.TemporaryDirectory(prefix="bars-lock-h-") as td:
+        _fresh(td)
+        C.BASE = td
+        with M._bars_file_lock() as a:
+            with M._bars_file_lock() as b:
+                assert a is True and b is True, (a, b)
+        assert M._BARS_LOCK_STATS["reentrant"] == 1, M._BARS_LOCK_STATS
+        assert M._BARS_LOCK_STATS["degraded"] == 0, M._BARS_LOCK_STATS
+        # 取过锁的线程再取一次不阻塞、不降级
+        with M._bars_file_lock() as c:
+            assert c is True
+        return {"stats": dict(M._BARS_LOCK_STATS)}
+
+
+def test_i_per_symbol_locks_do_not_serialize():
+    """标的锁只挡同一文件：A 标的持锁时，B 标的仍能立刻拿到锁。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-i-") as td:
+        _fresh(td)
+        C.BASE = td
+        assert M._bars_lock_path("sh600001") != M._bars_lock_path("sh600002")
+        assert M._bars_lock_path(None).endswith(".bars_write.lock")
+        assert os.path.dirname(M._bars_lock_path("sh600001")).endswith(os.path.join("state", ".bars_locks"))
+        held = threading.Event()
+        release = threading.Event()
+        got_b = []
+        old_wait = M._BARS_LOCK_WAIT_S
+        M._BARS_LOCK_WAIT_S = 0.5          # 若实现退化成全局锁，0.5s 拿不到 → 断言失败（不必等 30s）
+
+        def holder():
+            with M._bars_file_lock("sh600001"):
+                held.set()
+                release.wait(5)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        assert held.wait(5)
+        try:
+            with M._bars_file_lock("sh600002") as ok:
+                got_b.append(ok)
+        finally:
+            release.set()
+            t.join(5)
+            M._BARS_LOCK_WAIT_S = old_wait
+        assert got_b == [True], got_b
+        # 同一标的则必须等：holder 持锁期间另一个线程在 0.3s 内拿不到
+        held2 = threading.Event(); release2 = threading.Event(); res = []
+        t2 = threading.Thread(target=lambda: (held2.set(), release2.wait(5)))
+        t2.start(); held2.wait(5)
+        try:
+            with M._bars_file_lock("sh600001"):
+                t3 = threading.Thread(target=lambda: res.append(_try_lock("sh600001")))
+                t3.start(); t3.join(5)
+                assert res == [False], res            # 0.3s 内没拿到 → 不阻塞别人、也没降级
+        finally:
+            release2.set(); t2.join(5)
+        return {"different_symbol": True, "same_symbol_blocked": True}
+
+
+def _try_lock(sym, wait=0.3):
+    old = M._BARS_LOCK_WAIT_S
+    M._BARS_LOCK_WAIT_S = wait
+    try:
+        with M._bars_file_lock(sym) as ok:
+            return ok
+    finally:
+        M._BARS_LOCK_WAIT_S = old
+
+
+_ORDER = r'''
+import json, os, sys
+sys.path.insert(0, %(src)r)
+import common as C
+import market as M
+C.BASE = %(td)r
+sym, tag, n, day = %(sym)r, %(tag)r, %(n)d, %(day)r
+M._BARS_MEM.clear(); M._BARS_STAT.clear()
+for i in range(n):
+    with M._bars_file_lock(sym):
+        bars = dict(M.load_local_bars(sym, use_mem=False))
+        old = bars.get(day) or {}
+        close = float(tag) + i / 100.0
+        bars[day] = dict(old, ts=day, open=close, high=close, low=close, close=close,
+                         volume=1000.0, prev_close=close, amount=None, src="d093",
+                         sources={"price": "d093", "volume": "d093"})
+        M.save_local_bars(sym, bars)
+        M._append_journal_rows([{"day": day, "at": "x", "kind": "value_change", "symbol": sym,
+                                 "from_src": "d093", "to_src": "d093",
+                                 "previous_close": old.get("close"), "close": close}])
+'''
+
+
+def test_j_journal_order_matches_disk():
+    """两进程并发改同一 (sym, day)：journal 最后一条的 close 必等于磁盘现值（合并与记账同临界区）。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-j-") as td:
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, {D: daily(D, 10.0)})
+        procs = []
+        for tag in (20, 30):
+            code = _ORDER % {"src": BASE + "/src", "td": td, "sym": SYM, "tag": tag, "n": 30, "day": D}
+            procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=td))
+        rcs = [p.wait() for p in procs]
+        assert rcs == [0, 0], rcs
+        disk = M.load_local_bars(SYM, use_mem=False)[D]["close"]
+        j = [e for e in _journal(td) if e.get("day") == D and e.get("kind") == "value_change"]
+        assert len(j) == 60, len(j)
+        assert abs(float(j[-1]["close"]) - float(disk)) < 1e-9, (j[-1], disk)
+        return {"rows": len(j), "disk": disk, "last_journal": j[-1]["close"]}
+
+
+def test_k_assess_overwrite_is_journalled():
+    """assess_ready_source 的整文件覆盖写：写值不变，但现在记账；且不重复追加。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-k-") as td:
+        _fresh(td)
+        C.BASE = td
+        os.makedirs(os.path.join(td, "cache", "minute", D), exist_ok=True)
+        syms = ["sh000300", "sh600001", "sh600002"]
+        M.all_universe_symbols = lambda asof, cfg=None: syms[1:]
+        M.sina_daily_from_minutes = lambda sym, day: None
+        # 本地：sh600001 已有 d093/10.0（远端给 mkt/10.0 → 换源同值），sh600002 已有 d093/10.0
+        # （远端给 mkt/12.0 → source_change），sh000300 本地没有（→ fill）
+        M.save_local_bars("sh600001", {D: daily(D, 10.0, src="d093")})
+        M.save_local_bars("sh600002", {D: daily(D, 10.0, src="d093")})
+        M.save_local_bars("sh000300", {})
+
+        def fetch(sym, start, end, cfg=None, timeout=0, include_d093=True):
+            close = {"sh600001": 10.0, "sh600002": 12.0, "sh000300": 11.0}[sym]
+            b = daily(D, close, src="mkt")
+            return ({D: b}, {"selected": "mkt", "errors": {}}, {"mkt": {D: b}, "d093": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            ok, info = M.assess_ready_source("mkt", D, CFG)
+        finally:
+            M.fetch_remote_pair = old
+        # 写什么值一个字没变
+        assert M.load_local_bars("sh600001", use_mem=False)[D]["src"] == "mkt"
+        assert M.load_local_bars("sh600002", use_mem=False)[D]["close"] == 12.0
+        assert M.load_local_bars("sh000300", use_mem=False)[D]["close"] == 11.0
+        j = _journal(td)
+        kinds = sorted((e["symbol"], e["kind"]) for e in j)
+        assert kinds == [("sh000300", "fill"), ("sh600002", "source_change")], kinds     # 同值换源不写 journal
+        assert all("_journaled" not in e for e in j), j                                  # 内部标记不落盘
+        h = json.load(open(os.path.join(td, "state", "sources_health.json"), encoding="utf-8"))
+        g = h["cache_guard"]
+        assert g["last_batch_events"] == 3, g                                          # fill + source_change + same_value
+        assert g["same_value_source_changes_total"] == 1, g
+        assert h["selected_sources"]["sh600002"][D] == "mkt" and h["selected_sources"]["sh000300"][D] == "mkt"
+        assert "bars_write_lock" in g, g
+        return {"journal": kinds, "cache_guard_events": g["last_batch_events"]}
+
+
+def test_l_update_one_symbol_journals_once():
+    """_update_one_symbol 在标的锁内已追加 journal；ensure_bars 的 _record_cache_events 不再重复写。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-l-") as td:
+        _fresh(td)
+        C.BASE = td
+        # 本地已有 end 日（d093/10.0）但缺 need_start → 触发取数；远端给 mkt/12.0 → source_change
+        M.save_local_bars(SYM, {"2099-01-05": daily("2099-01-05", 10.0, src="d093"),
+                             "2099-01-07": daily("2099-01-07", 10.0, src="d093")})
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            b = daily(end, 12.0, src="mkt")                    # 换源且值不同 → source_change
+            return ({end: b}, {"selected": "mkt", "errors": {}}, {"mkt": {end: b}, "d093": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            out = M.ensure_bars([SYM], "2099-01-01", "2099-01-07", cfg=CFG, force=True)
+        finally:
+            M.fetch_remote_pair = old
+        assert out[SYM]["2099-01-07"]["close"] == 12.0
+        j = _journal(td)
+        assert len(j) == 1 and j[0]["kind"] == "source_change" and j[0]["symbol"] == SYM, j
+        flog = json.load(open(os.path.join(td, "state", "bars_fetch_log.json"), encoding="utf-8"))[SYM]
+        assert all("_journaled" not in e for e in flog["cache_changes"]), flog["cache_changes"]
+        h = json.load(open(os.path.join(td, "state", "sources_health.json"), encoding="utf-8"))
+        assert h["cache_guard"]["last_batch_events"] == 1, h["cache_guard"]
+        return {"journal_rows": len(j)}
+
+
+if __name__ == "__main__":
+    res = {}
+    for name, fn in (("a_value_change", test_a_value_change_is_journalled),
+                     ("b_same_value_refresh", test_b_same_value_is_refresh),
+                     ("c_control_lost_update", test_c_control_lost_update_without_lock),
+                     ("d_two_processes", test_d_two_processes_no_lost_update),
+                     ("e_two_threads", test_e_two_threads_no_lost_update),
+                     ("f_reread_inside_lock", test_f_update_one_symbol_rereads_inside_lock),
+                     ("g_degrade", test_g_lock_degrades_without_raising),
+                     ("h_reentrant", test_h_reentrant_same_thread),
+                     ("i_per_symbol_locks", test_i_per_symbol_locks_do_not_serialize),
+                     ("j_journal_order", test_j_journal_order_matches_disk),
+                     ("k_assess_journalled", test_k_assess_overwrite_is_journalled),
+                     ("l_journal_once", test_l_update_one_symbol_journals_once)):
+        res[name] = fn()
+    print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))
