@@ -1563,3 +1563,5 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - 37/37 `tools/test_*.py` rc=0（宿主机 `prod_write_audit` 逐个拦，生产写尝试 0）。
 - 生产不变量前后全同：weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、flog `fc478976a60cc3d0`、journal `bc69a06d64e5adc9`（1534 行）、sources_health `be8387da2530cce8`；未 force settle、未改 cache/账本/config。
 备份 `ops/backups/a1de-6601-refresh-selected-sources-<ts>/`。
+
+**上线（2027-01-03 01:06 CST）**：commit **8ec901b**（已 push，HEAD=origin/main）；01:05:55 restart → pid **1404115**，idle/error=None，asof=last_settled_asof=2026-12-31，46/46 active，n_leak=0；不变量全同（weights 4668b262…/mother_curve 5453e511…/flog fc478976…/journal 1534 行 bc69a06d…/sources_health be8387da…）；health 33 项 30 OK + 原 3 WARN；未 force settle、未改 cache/账本/config。
