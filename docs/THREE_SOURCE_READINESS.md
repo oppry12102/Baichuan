@@ -965,3 +965,14 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   a1de #4702 → 见下条。
 - **状态**：本口只改 core.py 注释+归一路径（指纹值不变 f00bb0dd …）、health、tests、新增 2 个 tools 文件；
   重启加载新代码（见下）；未 run_now / 未 force settle。
+
+### §34 追加：宿主 verify timer 是「记录型不是告警型」（4741 mail#4671）
+- 4741 指出并在本口口径确认：`stock-live-ann-supp-verify.timer`（16:20/16:40/17:00）**不告警**——
+  `--expect` 不匹配只打印 pending、rc=0，三档全 pending 也不会叫醒任何人。它是「事后可查的记录」。
+  真正会按门铃的只有 4741 容器内 watchdog（16:20 起 20min×6，fail 才铃）。
+- 平台 settle 链路：`eod_ready_hms=15:30` 只放开候选，真推进要等 mkt EOD 批（12-31 16:25 京）+ 覆盖率/
+  三源对账 + 45s poll → **16:20 那档几乎必然 pending**，17:00 能否判定取决于当日数据面快慢。
+- 结论：不改两个 timer（4741 不动、flock 互斥安全）；**宿主机直跑版不做**（SIGNAL_DIRS 不改），
+  docker exec 版够用（容器停着失败就失败）。
+- 另：`tools/open_preflight.py` 已进 git（eee766e），README 工具清单见 §34；改完已 POST /restart
+  （pid 131579，09:13:21 CST），重启后 0 条非 BOOT 账本事件，46/46 active，n_leak=0。
