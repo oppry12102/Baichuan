@@ -20,7 +20,93 @@ import common as C
 import market as M
 
 REFRESH_STATE = os.path.join(C.BASE, "state", "fund_refresh.json")
+# 自有缓存（val / forecast / fundamentals）上游修订事件账（追加写，2027-01-02 元尺 b823 mail#4856 问出
+# 的缺口）。refresh_one 每次整份覆盖前先按自然键与旧文件对比：同一键内容变了记 revised、
+# 旧有新无记 removed；**纯新增（新交易日）不算修订**。只记事件，不改任何刷新结果。
+REVISION_LOG = os.path.join(C.BASE, "state", "cache_revision_events.jsonl")
 RUNNING = threading.Lock()
+
+
+_FORECAST_DATE_KEYS = ("NOTICE_DATE", "REPORT_DATE", "REPORTDATE", "date")
+
+
+def _row_key(kind, row):
+    if not isinstance(row, dict):
+        return None
+    if kind == "val":
+        return str(row.get("date") or "")[:10] or None
+    if kind == "forecast":
+        # 业绩预告的字段名随源变动（NOTICE_DATE / REPORT_DATE / date），按出现顺序取第一个非空日期
+        for k in _FORECAST_DATE_KEYS:
+            v = str(row.get(k) or "")[:10]
+            if v:
+                return v
+        return None
+    a = str(row.get("REPORTDATE") or "")[:10]
+    b = str(row.get("NOTICE_DATE") or "")[:10]
+    return f"{a}|{b}" if (a or b) else None
+
+
+def _canon(rows):
+    return json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _index(kind, rows):
+    out = {}
+    if not isinstance(rows, list):
+        return out
+    for r in rows:
+        k = _row_key(kind, r)
+        if k:
+            out.setdefault(k, []).append(r)
+    return out
+
+
+def _changed_fields(old_rows, new_rows):
+    if len(old_rows) == 1 and len(new_rows) == 1 and isinstance(old_rows[0], dict) \
+            and isinstance(new_rows[0], dict):
+        a, b = old_rows[0], new_rows[0]
+        return {f: [a.get(f), b.get(f)] for f in sorted(set(a) | set(b)) if a.get(f) != b.get(f)}
+    return {"_rows": [_canon(old_rows)[:200], _canon(new_rows)[:200]]}
+
+
+def diff_rows(kind, old_rows, new_rows, window_start=None):
+    """同一自然键上内容变化 / 旧有新无 → 事件列表；纯新增不算。
+
+    window_start：拉取窗口起点（val 是「今天−800 天」）。键 < window_start 的「旧有新无」是
+    **窗口滑动自然淘汰**，不是上游删数据 → 标 change="window_evicted"（调用方不写进事件账，
+    只计数），否则每天会产出上百条假修订噪音。
+    """
+    ev = []
+    o, n = _index(kind, old_rows), _index(kind, new_rows)
+    for k in sorted(set(o) & set(n)):
+        if _canon(o[k]) != _canon(n[k]):
+            ev.append({"kind": kind, "key": k, "change": "revised", "fields": _changed_fields(o[k], n[k])})
+    for k in sorted(set(o) - set(n)):
+        if window_start and k < window_start:
+            ev.append({"kind": kind, "key": k, "change": "window_evicted"})
+        else:
+            ev.append({"kind": kind, "key": k, "change": "removed", "fields": {"_rows": [_canon(o[k])[:200], None]}})
+    return ev
+
+
+def append_revision_events(events, at=None):
+    """追加写事件账（带文件锁）；任何异常都吞掉，绝不影响刷新本身。"""
+    if not events:
+        return 0
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(REVISION_LOG), exist_ok=True)
+        ts = at or C.now_bj().isoformat(timespec="seconds")
+        with open(REVISION_LOG, "a", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            for e in events:
+                rec = dict(e)
+                rec.setdefault("at", ts)
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return len(events)
+    except Exception:
+        return 0
 
 
 def _get_json(url, timeout=30):
@@ -30,6 +116,24 @@ def _get_json(url, timeout=30):
 
 def refresh_one(sym, base_url):
     res = {"symbol": sym}
+    revs = []
+
+    def _note(kind, path, old_rows, new_rows, window_start=None):
+        try:
+            for e in diff_rows(kind, old_rows, new_rows, window_start=window_start):
+                e["symbol"] = sym
+                revs.append(e)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _old_rows(path, wrapper):
+        try:
+            d = C.read_json(path, None)
+            if d is None:
+                return None
+            return d.get("rows") if wrapper else d
+        except Exception:  # noqa: BLE001
+            return None
     code = sym.split(".")[0] if "." in sym else M.split_symbol(sym)[1]
     # 1) valuation_history：近 800 天足够回看 250 日估值
     try:
@@ -41,8 +145,9 @@ def refresh_one(sym, base_url):
         rows = ((j.get("data") or {}).get("rows")) or []
         if rows:
             rows = sorted(rows, key=lambda r: r.get("date") or "")
-            C.atomic_write_json(os.path.join(C.BASE, "cache", "val", f"{sym}.json"),
-                                {"count": len(rows), "rows": rows})
+            vp = os.path.join(C.BASE, "cache", "val", f"{sym}.json")
+            _note("val", vp, _old_rows(vp, True), rows, window_start=start)
+            C.atomic_write_json(vp, {"count": len(rows), "rows": rows})
             res["val_n"] = len(rows)
     except Exception as e:
         res["val_err"] = str(e)[:100]
@@ -52,7 +157,9 @@ def refresh_one(sym, base_url):
         j = _get_json(u, timeout=30)
         data = j.get("data")
         if isinstance(data, list) and data:
-            C.atomic_write_json(os.path.join(C.BASE, "cache", "forecast", f"{sym}.json"), data)
+            fp_ = os.path.join(C.BASE, "cache", "forecast", f"{sym}.json")
+            _note("forecast", fp_, _old_rows(fp_, False), data)
+            C.atomic_write_json(fp_, data)
             res["fc_n"] = len(data)
     except Exception as e:
         res["fc_err"] = str(e)[:100]
@@ -63,10 +170,13 @@ def refresh_one(sym, base_url):
         j = _get_json(u, timeout=30)
         data = j.get("data")
         if isinstance(data, list) and data:
-            C.atomic_write_json(os.path.join(C.BASE, "cache", "fundamentals", f"{sym}.json"), data)
+            fp_ = os.path.join(C.BASE, "cache", "fundamentals", f"{sym}.json")
+            _note("fundamentals", fp_, _old_rows(fp_, False), data)
+            C.atomic_write_json(fp_, data)
             res["fund_n"] = len(data)
     except Exception as e:
         res["fund_err"] = str(e)[:100]
+    res["revisions"] = revs
     return res
 
 
@@ -90,11 +200,17 @@ def refresh_all(force=False, asof=None):
             for r in ex.map(lambda s: refresh_one(s, base_url), u):
                 out.append(r)
         ok_n = sum(1 for r in out if r.get("val_n") or r.get("fc_n"))
+        all_ev = [e for r in out for e in (r.get("revisions") or [])]
+        events = [e for e in all_ev if e.get("change") in ("revised", "removed")]
+        n_evicted = sum(1 for e in all_ev if e.get("change") == "window_evicted")
+        n_rev = append_revision_events(events)
         C.atomic_write_json(REFRESH_STATE, {"last_date": today, "last_asof": asof,
                                             "n_symbols": len(u), "n_ok": ok_n,
                                             "duration_s": round(time.time() - t0, 1),
+                                            "n_revisions": n_rev, "n_window_evicted": n_evicted,
                                             "at": C.now_bj().strftime("%Y-%m-%d %H:%M:%S")})
-        return {"ok": True, "n_symbols": len(u), "n_ok": ok_n}
+        return {"ok": True, "n_symbols": len(u), "n_ok": ok_n, "n_revisions": n_rev,
+                "n_window_evicted": n_evicted}
     finally:
         RUNNING.release()
 

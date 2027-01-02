@@ -1024,3 +1024,28 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   `tools/open_preflight.py`、`src/core.py`（META_BAD 告警表，不进指纹）、docs；
   **未重启引擎**（core.py 改动下次重启生效，语义与现网一致）、未 run_now / 未 force settle、
   零新账本事件；weights 4668b2626df071f3 / mother_curve 5453e511c63f5155 未动。
+
+### §36 追加：自有缓存（val/forecast/fundamentals）上游修订事件账（元尺 b823 mail#4856 问 1）
+- **缺口**：`fund_refresh.refresh_one` 每次**整份覆盖** `cache/{val,forecast,fundamentals}/<sym>.json`，
+  上游（东财 RPT_VALUEANALYSIS_DET 等）回改已发布日的行时平台此前**不留任何痕迹**
+  （bar 有 `state/bar_source_events.jsonl`，自有缓存没有）。实例：sh688072 的 12-30 行
+  total_shares 292,173,270 → 296,942,120（pe_ttm 同比例 52.464202 → 53.320523），12-29 及以前未变，
+  文件 mtime 2027-01-01 16:05:52（= 平台 16:05 日更那次）。**一次性上游修订，不是平台 bug**，
+  后续是否还有取决于上游；平台能做的是从今天起留痕。
+- **处置**：`src/fund_refresh.py` 覆盖前按自然键对比旧文件，同键内容变了记 `revised`
+  （fields 记 [旧, 新]）、旧有新无记 `removed`、**纯新增（新交易日）不算修订**；追加写
+  `state/cache_revision_events.jsonl`（带文件锁、任何异常都吞掉，**绝不影响刷新本身**）。
+  · 自然键：val=`date`；fundamentals=`REPORTDATE|NOTICE_DATE`（同日多份财报各归各键）；
+    forecast=第一个非空日期字段（NOTICE_DATE/REPORT_DATE/REPORTDATE/date，字段名随源变动）。
+  · **窗口滑动淘汰不记事件**：val 拉取窗口是「今天−800 天」，键 < 窗口起点的「旧有新无」是
+    窗口滑动自然淘汰，标 `window_evicted` 只计数（`n_window_evicted`），不进事件账
+    ——否则每天上百条假修订噪音（生产只读实跑第一版就报了 186 条，全部是这一类）。
+- **生产只读实跑**（cache 拷 tempdir、`C.BASE` 指过去、跑 `refresh_all(force, asof=2026-12-31)`，
+  零生产写）：200/200 ok、**修订事件 0**、window_evicted 186。说明 01-01 16:05 那次之后上游
+  没有再改已发布的行；证据 `share/a94c/cache_revision_dryrun_2027-01-02.json`。
+  注意：这只说明「相对 01-01 16:05 的缓存没变」，**01-01 那次本身的修订没有事件留痕**（机制当时还不存在）。
+- **新回归** `tools/test_cache_revision_events.py`（A–K 11 例：改值/纯新增/removed/fundamentals 键/
+  同键多行/坏输入/追加写/写失败吞掉/refresh_one 产出/窗口淘汰/refresh_all 只写真修订）。**32/32 rc=0**。
+- **未做**：不给历史修订补事件（无从回溯）；不把 cache 修订纳入信号指纹（指纹只管信号与配置，
+  数据面变更靠事件账 + 快照输入指纹）。`state/cache_revision_events.jsonl` 目前**尚不存在**
+  （首次真实修订时才创建），新文件，git 不跟踪 state/。

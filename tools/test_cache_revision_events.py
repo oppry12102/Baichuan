@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""自有缓存（val / forecast / fundamentals）上游修订事件账 fund_refresh.diff_rows / append_revision_events。
+
+背景（元尺 b823 mail#4856 问 1）：东财 RPT_VALUEANALYSIS_DET 会回改已发布日的行（sh688072 的
+12-30 total_shares 292,173,270 → 296,942,120），而 refresh_one 是整份覆盖写 → 平台此前不留任何
+修订痕迹（bar 有 bar_source_events.jsonl，自有缓存没有）。现在覆盖前按自然键对比，同键内容变化记
+revised、旧有新无记 removed、**纯新增（新交易日）不算修订**。事件账只追加，不改任何刷新结果。
+
+覆盖：
+  A val 同行改值（total_shares + pe_ttm）→ 1 条 revised，fields 记 [旧, 新]；
+  B 纯新增一行（新交易日）→ 0 事件；
+  C 旧有新无 → removed；
+  D fundamentals 自然键 (REPORTDATE|NOTICE_DATE)，同日多份财报按列表整体比；
+  E 同键同日多行（一对多）→ _rows 整体 canon 比；
+  F 非 list / 空 / None 输入不抛；
+  G append_revision_events 追加写、逐行可解析、带 at；空列表不建文件；
+  H 写失败（目录不可写）→ 返回 0，不抛（绝不影响刷新本身）；
+  I refresh_one 覆盖写时顺带产出 revisions（桩掉网络与落盘，零生产读写）；
+  J 窗口滑动淘汰（键 < window_start 的「旧有新无」）标 window_evicted，不与真修订混；
+  K refresh_all 只把 revised/removed 写进事件账，window_evicted 只计数。
+隔离 tempdir，零生产读写。
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = str(Path(__file__).resolve().parents[1])
+sys.path.insert(0, BASE + "/src")
+import common as C  # noqa: E402
+import fund_refresh as FR  # noqa: E402
+
+
+def test_a_val_revised():
+    old = [{"date": "2026-12-29", "pe_ttm": 52.41830552, "total_shares": 292173270},
+           {"date": "2026-12-30", "pe_ttm": 52.464202, "total_shares": 292173270}]
+    new = [{"date": "2026-12-29", "pe_ttm": 52.41830552, "total_shares": 292173270},
+           {"date": "2026-12-30", "pe_ttm": 53.32052264, "total_shares": 296942120}]
+    ev = FR.diff_rows("val", old, new)
+    assert len(ev) == 1, ev
+    e = ev[0]
+    assert e["kind"] == "val" and e["key"] == "2026-12-30" and e["change"] == "revised", e
+    assert e["fields"]["total_shares"] == [292173270, 296942120], e
+    assert e["fields"]["pe_ttm"] == [52.464202, 53.32052264], e
+    return {"event": e}
+
+
+def test_b_pure_addition_not_revision():
+    old = [{"date": "2026-12-30", "pe_ttm": 1.0}]
+    new = old + [{"date": "2026-12-31", "pe_ttm": 1.1}]
+    assert FR.diff_rows("val", old, new) == [], FR.diff_rows("val", old, new)
+    return {"events": 0}
+
+
+def test_c_removed():
+    ev = FR.diff_rows("val", [{"date": "2026-12-29", "pe_ttm": 1.0}], [{"date": "2026-12-30", "pe_ttm": 1.0}])
+    assert len(ev) == 1 and ev[0]["change"] == "removed" and ev[0]["key"] == "2026-12-29", ev
+    return {"event": ev[0]["change"]}
+
+
+def test_d_fundamentals_key():
+    old = [{"REPORTDATE": "2023-12-31 00:00:00", "NOTICE_DATE": "2024-04-30 00:00:00", "DEDUCT_RATIO": 0.92},
+           {"REPORTDATE": "2024-03-31 00:00:00", "NOTICE_DATE": "2024-04-30 00:00:00", "DEDUCT_RATIO": 0.91}]
+    new = [dict(r) for r in old]
+    new[0]["DEDUCT_RATIO"] = 0.93
+    ev = FR.diff_rows("fundamentals", old, new)
+    assert len(ev) == 1 and ev[0]["key"] == "2023-12-31|2024-04-30", ev
+    assert ev[0]["fields"]["DEDUCT_RATIO"] == [0.92, 0.93], ev
+    # 同日两份财报（共用一个公告日）→ 各归各的 REPORTDATE 键，不互相串
+    assert FR.diff_rows("fundamentals", old, old) == []
+    return {"key": ev[0]["key"]}
+
+
+def test_e_multi_rows_same_key():
+    old = [{"REPORTDATE": "2023-12-31", "NOTICE_DATE": "2024-04-30", "x": 1},
+           {"REPORTDATE": "2023-12-31", "NOTICE_DATE": "2024-04-30", "x": 2}]
+    new = [dict(r) for r in old]
+    new[1]["x"] = 3
+    ev = FR.diff_rows("fundamentals", old, new)
+    assert len(ev) == 1 and "_rows" in ev[0]["fields"], ev
+    return {"fields": list(ev[0]["fields"])}
+
+
+def test_j_window_evicted():
+    old = [{"date": "2024-10-23", "pe_ttm": 1.0}, {"date": "2026-12-30", "pe_ttm": 2.0}]
+    new = [{"date": "2026-12-30", "pe_ttm": 2.0}]
+    ev = FR.diff_rows("val", old, new, window_start="2024-10-24")
+    assert len(ev) == 1 and ev[0]["change"] == "window_evicted" and "fields" not in ev[0], ev
+    # 同一形状但没有窗口参数 / 键在窗口内 → 仍是真 removed
+    ev2 = FR.diff_rows("val", old, new)
+    assert ev2[0]["change"] == "removed", ev2
+    ev3 = FR.diff_rows("val", old, new, window_start="2024-01-01")
+    assert ev3[0]["change"] == "removed", ev3
+    return {"evicted": ev[0]["change"]}
+
+
+def test_k_refresh_all_counts():
+    td = tempfile.mkdtemp(prefix="a94c-revlog-")
+    old = (FR.REVISION_LOG, FR.REFRESH_STATE, FR._get_json, C.atomic_write_json, C.BASE,
+           C.load_config, FR.M.universe_asof)
+    try:
+        FR.REVISION_LOG = os.path.join(td, "state", "cache_revision_events.jsonl")
+        FR.REFRESH_STATE = os.path.join(td, "state", "fund_refresh.json")
+        os.makedirs(os.path.join(td, "state"), exist_ok=True)
+        for sub in ("val", "forecast", "fundamentals"):
+            os.makedirs(os.path.join(td, "cache", sub), exist_ok=True)
+        from datetime import date, timedelta
+        today = date.fromisoformat(C.today_bj())
+        start = (today - timedelta(days=800)).isoformat()
+        evicted_day = (today - timedelta(days=801)).isoformat()
+        with open(os.path.join(td, "cache", "val", "sh600000.json"), "w", encoding="utf-8") as f:
+            json.dump({"count": 2, "rows": [{"date": evicted_day, "pe_ttm": 1.0},
+                                            {"date": "2026-12-30", "pe_ttm": 2.0}]}, f)
+
+        def fake_get(url, timeout=30):
+            if "valuation_history" in url:
+                return {"data": {"rows": [{"date": "2026-12-30", "pe_ttm": 2.5}]}}
+            if "forecast" in url:
+                return {"data": []}
+            if "fundamentals" in url:
+                return {"data": []}
+            raise RuntimeError(url)
+
+        FR._get_json = fake_get
+        C.atomic_write_json = lambda path, obj, indent=None: None
+        C.BASE = td
+        C.load_config = lambda: {"data": {"arena_data_url": "http://stub"}}
+        FR.M.universe_asof = lambda asof, cfg: ["sh600000"]
+        r = FR.refresh_all(force=True, asof="2026-12-31")
+        assert r["n_revisions"] == 1 and r["n_window_evicted"] == 1, r
+        lines = [json.loads(x) for x in open(FR.REVISION_LOG, encoding="utf-8").read().splitlines() if x.strip()]
+        assert len(lines) == 1 and lines[0]["change"] == "revised" and lines[0]["key"] == "2026-12-30", lines
+        assert all(x["change"] != "window_evicted" for x in lines), lines
+        assert start <= "2026-12-30", start
+        return {"result": {k: r[k] for k in ("n_revisions", "n_window_evicted")}}
+    finally:
+        (FR.REVISION_LOG, FR.REFRESH_STATE, FR._get_json, C.atomic_write_json, C.BASE,
+         C.load_config, FR.M.universe_asof) = old
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_f_bad_inputs():
+    for old, new in ((None, None), ([], []), ({"a": 1}, {"a": 1}), ("x", [1, 2]), ([{"nokey": 1}], [{"nokey": 2}])):
+        assert FR.diff_rows("val", old, new) == [], (old, new)
+    return {"ok": True}
+
+
+def test_g_append():
+    td = tempfile.mkdtemp(prefix="a94c-revlog-")
+    old = FR.REVISION_LOG
+    try:
+        FR.REVISION_LOG = os.path.join(td, "sub", "cache_revision_events.jsonl")
+        assert FR.append_revision_events([]) == 0
+        assert not os.path.exists(FR.REVISION_LOG), "空事件不应建文件"
+        n = FR.append_revision_events([{"kind": "val", "symbol": "sh688072", "key": "2026-12-30",
+                                        "change": "revised", "fields": {"total_shares": [1, 2]}}],
+                                      at="2027-01-02T10:00:00+08:00")
+        n2 = FR.append_revision_events([{"kind": "val", "symbol": "sh600000", "key": "2026-12-29",
+                                         "change": "removed", "fields": {}}])
+        assert n == 1 and n2 == 1, (n, n2)
+        lines = [json.loads(x) for x in open(FR.REVISION_LOG, encoding="utf-8").read().splitlines() if x.strip()]
+        assert len(lines) == 2, lines
+        assert lines[0]["symbol"] == "sh688072" and lines[0]["at"] == "2027-01-02T10:00:00+08:00", lines[0]
+        assert "at" in lines[1] and lines[1]["change"] == "removed", lines[1]
+        return {"lines": len(lines)}
+    finally:
+        FR.REVISION_LOG = old
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_h_append_failure_swallowed():
+    td = tempfile.mkdtemp(prefix="a94c-revlog-")
+    old = FR.REVISION_LOG
+    try:
+        # 把「目录」位置占成一个普通文件 → makedirs 失败 → 必须吞掉返回 0
+        blocker = os.path.join(td, "blocked")
+        open(blocker, "w").write("x")
+        FR.REVISION_LOG = os.path.join(blocker, "sub", "x.jsonl")
+        got = FR.append_revision_events([{"kind": "val", "key": "d", "change": "revised", "fields": {}}])
+        assert got == 0, got
+        return {"returned": got}
+    finally:
+        FR.REVISION_LOG = old
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_i_refresh_one_emits_revisions():
+    td = tempfile.mkdtemp(prefix="a94c-revlog-")
+    old = (FR.REVISION_LOG, FR._get_json, C.atomic_write_json, C.BASE)
+    try:
+        FR.REVISION_LOG = os.path.join(td, "cache_revision_events.jsonl")
+        for sub in ("val", "forecast", "fundamentals"):
+            os.makedirs(os.path.join(td, "cache", sub), exist_ok=True)
+        with open(os.path.join(td, "cache", "val", "sh688072.json"), "w", encoding="utf-8") as f:
+            json.dump({"count": 1, "rows": [{"date": "2026-12-30", "total_shares": 292173270}]}, f)
+        with open(os.path.join(td, "cache", "forecast", "sh688072.json"), "w", encoding="utf-8") as f:
+            json.dump([{"NOTICE_DATE": "2026-10-30", "REPORT_DATE": "2026-12-31", "PREDICT_TYPE": "预增"}], f)
+        with open(os.path.join(td, "cache", "fundamentals", "sh688072.json"), "w", encoding="utf-8") as f:
+            json.dump([{"REPORTDATE": "2026-09-30", "NOTICE_DATE": "2026-10-30", "BASIC_EPS": 1.0}], f)
+
+        def fake_get(url, timeout=30):
+            if "valuation_history" in url:
+                return {"data": {"rows": [{"date": "2026-12-30", "total_shares": 296942120},
+                                          {"date": "2026-12-31", "total_shares": 296942120}]}}
+            if "forecast" in url:
+                return {"data": [{"NOTICE_DATE": "2026-10-30", "REPORT_DATE": "2026-12-31",
+                                  "PREDICT_TYPE": "预减"}]}
+            if "fundamentals" in url:
+                return {"data": [{"REPORTDATE": "2026-09-30", "NOTICE_DATE": "2026-10-30", "BASIC_EPS": 1.0},
+                                 {"REPORTDATE": "2026-12-31", "NOTICE_DATE": "2027-01-01", "BASIC_EPS": 2.0}]}
+            raise RuntimeError(url)
+
+        FR._get_json = fake_get
+        written = {}
+        C.atomic_write_json = lambda path, obj, indent=None: written.__setitem__(path, obj)
+        C.BASE = td
+        res = FR.refresh_one("sh688072", "http://stub")
+        revs = res.get("revisions") or []
+        kinds = sorted((r["kind"], r["key"], r["change"]) for r in revs)
+        assert kinds == [("forecast", "2026-10-30", "revised"),
+                         ("val", "2026-12-30", "revised")], kinds
+        assert all(r["symbol"] == "sh688072" for r in revs), revs
+        assert len(written) == 3, list(written)
+        return {"revisions": kinds}
+    finally:
+        FR.REVISION_LOG, FR._get_json, C.atomic_write_json, C.BASE = old
+        shutil.rmtree(td, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    res = {}
+    for name, fn in (("a_val_revised", test_a_val_revised), ("b_pure_addition", test_b_pure_addition_not_revision),
+                     ("c_removed", test_c_removed), ("d_fundamentals_key", test_d_fundamentals_key),
+                     ("e_multi_rows_same_key", test_e_multi_rows_same_key),
+                     ("f_bad_inputs", test_f_bad_inputs), ("g_append", test_g_append),
+                     ("h_append_failure_swallowed", test_h_append_failure_swallowed),
+                     ("j_window_evicted", test_j_window_evicted),
+                     ("k_refresh_all_counts", test_k_refresh_all_counts),
+                     ("i_refresh_one_emits_revisions", test_i_refresh_one_emits_revisions)):
+        res[name] = fn()
+    print(json.dumps({"ok": True, "case": "cache_revision_events", "result": res}, ensure_ascii=False))
