@@ -413,6 +413,127 @@ def test_l_update_one_symbol_journals_once():
         return {"journal_rows": len(j)}
 
 
+def _req_start_probe_end(local_bars, need_start, end, cfg=None, index_bars=None):
+    """同 _req_start_probe，但允许指定 end（区分 12 天尾部窗口与整表）。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-m2-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        if index_bars:
+            M.save_local_bars("sh000300", dict(index_bars))
+        M.save_local_bars(SYM, dict(local_bars))
+        seen = []
+
+        def fetch(sym, start, end_, cfg=None, timeout=20, include_d093=True):
+            seen.append(start)
+            return ({}, {"selected": "none", "errors": {}}, {"d093": {}, "mkt": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            M._update_one_symbol(SYM, need_start, end, cfg or CFG, force=True, fetch_log={})
+        finally:
+            M.fetch_remote_pair = old
+            M._HISTORY_FLOOR_CACHE.clear()
+        return seen[0] if seen else None
+
+
+def _req_start_probe(local_bars, need_start, cfg=None, index_bars=None):
+    """跑一次 _update_one_symbol，返回远端实际收到的 start（None=没抓）。只读 tmpdir。"""
+    with tempfile.TemporaryDirectory(prefix="bars-lock-m-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        if index_bars:
+            M.save_local_bars("sh000300", dict(index_bars))
+        M.save_local_bars(SYM, dict(local_bars))
+        seen = []
+
+        def fetch(sym, start, end, cfg=None, timeout=20, include_d093=True):
+            seen.append(start)
+            return ({}, {"selected": "none", "errors": {}}, {"d093": {}, "mkt": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            M._update_one_symbol(SYM, need_start, "2099-01-07", cfg or CFG, force=True, fetch_log={})
+        finally:
+            M.fetch_remote_pair = old
+            M._HISTORY_FLOOR_CACHE.clear()
+        return seen[0] if seen else None
+
+
+def test_m_history_from_first_trading_day_no_full_refetch():
+    """缓存已从 need_start 之后的首个交易日开始 → 不得整表重抓，只抓 12 天尾部窗口。
+
+    对照：旧判定 min(local) > need_start 对这种缓存恒成立 → 每次都整表重抓（生产 200/200，
+    因为 history_start=2017-01-01 是周日）。夹具：need_start=2099-01-01（周日），首交易日 01-02；
+    本地 01-02..02-19 已有，远端到 03 月底 → 期望请求 start 落在 02-07 附近（02-19 往前 12 天），
+    而不是 need_start。若夹具的尾部窗口被 max() 夹回 need_start 就区分不出，所以本地要够长。
+    """
+    import datetime as _dt
+    d0 = _dt.date(2099, 1, 2)
+    days = [(d0 + _dt.timedelta(days=i)).isoformat() for i in range(60) if (d0 + _dt.timedelta(days=i)).weekday() < 5]
+    idx = {d: daily(d) for d in days}
+    local = {d: daily(d) for d in days if d < "2099-02-20"}           # 本地到 02-19，远端到 03 月底
+    end = days[-1]
+    req = _req_start_probe_end(local, "2099-01-01", end, index_bars=idx)
+    assert req is not None and req > "2099-01-15", req                 # 尾部窗口（02-07 附近），不是 need_start
+    return {"req_start": req, "end": end, "floor": M._history_floor("2099-01-01", CFG)}
+
+
+def test_n_missing_early_history_still_full_refetch():
+    """缓存确实缺 need_start 之后的早期交易日 → 仍整表重抓（少抓的回归面必须守住）。"""
+    idx = {f"2099-01-{d:02d}": daily(f"2099-01-{d:02d}") for d in (2, 3, 4, 5, 6, 7)}
+    local = {f"2099-01-{d:02d}": daily(f"2099-01-{d:02d}") for d in (5,)}       # 从 01-05 才有，缺 01-02..01-04
+    req = _req_start_probe(local, "2099-01-01", index_bars=idx)
+    assert req == "2099-01-01", req
+    return {"req_start": req}
+
+
+def test_o_no_index_calendar_keeps_old_behaviour():
+    """指数日历取不到 → 下界回退为 need_start（旧行为：宁可多抓，不少抓）。"""
+    local = {f"2099-01-{d:02d}": daily(f"2099-01-{d:02d}") for d in (2, 3, 4, 5)}
+    req = _req_start_probe(local, "2099-01-01", index_bars=None)                   # 没有指数缓存
+    assert req == "2099-01-01", req
+    return {"req_start": req}
+
+
+def test_p_allow_net_false_leaves_no_lock_files():
+    """7658f9b 钉住：ensure_bars(allow_net=False、本地齐全、什么都没变) 不在生产 state 留锁文件。
+
+    a1de mail#5414 N3：变异 dirty=True（回退到 8e63b8a 无条件取全局锁）此前所有回归 rc=0。
+    这里同时断言：① 没抓网；② flog 文件没被写；③ state/.bars_write.lock 与 state/.bars_locks/ 都不存在。
+    """
+    with tempfile.TemporaryDirectory(prefix="bars-lock-p-") as td:
+        _fresh(td)
+        C.BASE = td
+        M._HISTORY_FLOOR_CACHE.clear()
+        idx = {f"2099-01-{d:02d}": daily(f"2099-01-{d:02d}") for d in (2, 3, 4, 5, 6, 7)}
+        local = {f"2099-01-{d:02d}": daily(f"2099-01-{d:02d}") for d in (2, 3, 4, 5, 6, 7)}
+        M.save_local_bars("sh000300", idx)
+        M.save_local_bars(SYM, local)
+        seen = []
+
+        def fetch(*a, **kw):
+            seen.append(a)
+            return ({}, {"selected": "none", "errors": {}}, {"d093": {}, "mkt": {}})
+
+        old = M.fetch_remote_pair
+        M.fetch_remote_pair = fetch
+        try:
+            out = M.ensure_bars([SYM], "2099-01-01", "2099-01-07", cfg=CFG, allow_net=False)
+        finally:
+            M.fetch_remote_pair = old
+            M._HISTORY_FLOOR_CACHE.clear()
+        assert not seen, seen                                               # ① 没抓网
+        assert sorted(out[SYM]) == sorted(local), sorted(out[SYM])
+        assert not os.path.exists(os.path.join(td, "state", "bars_fetch_log.json")), "flog 不该被写"   # ②
+        assert not os.path.exists(os.path.join(td, "state", ".bars_write.lock"))          # ③
+        assert not os.path.exists(os.path.join(td, "state", ".bars_locks"))
+        return {"locks_left": 0}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -426,6 +547,10 @@ if __name__ == "__main__":
                      ("i_per_symbol_locks", test_i_per_symbol_locks_do_not_serialize),
                      ("j_journal_order", test_j_journal_order_matches_disk),
                      ("k_assess_journalled", test_k_assess_overwrite_is_journalled),
-                     ("l_journal_once", test_l_update_one_symbol_journals_once)):
+                     ("l_journal_once", test_l_update_one_symbol_journals_once),
+                     ("m_no_full_refetch", test_m_history_from_first_trading_day_no_full_refetch),
+                     ("n_missing_early_still_full", test_n_missing_early_history_still_full_refetch),
+                     ("o_no_calendar_old_behaviour", test_o_no_index_calendar_keeps_old_behaviour),
+                     ("p_allow_net_false_no_lock_files", test_p_allow_net_false_leaves_no_lock_files)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))

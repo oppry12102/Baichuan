@@ -898,6 +898,45 @@ def _sync_health_from_events(rows, same_value):
         write_sources_health(latest)
 
 
+_HISTORY_FLOOR_CACHE = {}
+
+
+def _history_floor(need_start, cfg=None):
+    """history_start 的「可达下界」：need_start 当天或之后的首个交易日（本地指数日历，只读）。
+
+    为什么需要（司衡 2027-01-02，e62e mail#5158 同根因）：cfg.data.history_start=2017-01-01 是周日
+    （01-02 还是假日），任何标的的缓存最早一天都 ≥ 2017-01-03 > need_start。旧判定
+    `min(local) > need_start` 因此对**全部 200 只**恒成立 → 每次 ensure_bars(all, history_start, asof)
+    都把 10 年整表重抓一遍（settle / build_ctx / validate_signal / preview_backtest 全是）。
+    整表重抓的代价不只是带宽：两个进程各持整表快照回写会丢更新（sh600309 2018-08-06）；
+    d093 在那一次抓取里若返回空/缺段，_merge_source_maps 会把**全部历史日**回落到 mkt 并落盘
+    （sh000300 一天 470 根换源、再换回来）。把判定改成与「首个可达交易日」比，缓存已从
+    首个交易日开始的标的就只走 12 天尾部增量，不再整表重抓。
+    - 指数日历取不到（空/缺 need_start 附近）→ 返回 need_start（保持旧行为：宁可多抓，不少抓）。
+    - 晚上市标的（IPO 晚于 need_start）：min(local)=上市日 > 首个交易日 → 仍按旧逻辑整表核一次
+      （12 小时内 flog 同 end 不重复抓），不在本轮改动范围。
+    """
+    if not need_start:
+        return need_start
+    cfg = cfg or C.load_config()
+    key = (str(need_start), str((cfg.get("universe") or {}).get("index_symbol") or "sh000300"))
+    hit = _HISTORY_FLOOR_CACHE.get(key)
+    if hit is not None:
+        return hit
+    idx = (cfg.get("universe") or {}).get("index_symbol") or "sh000300"
+    try:
+        loc = load_local_bars(idx, use_mem=False) or {}
+        dates = sorted(k for k in loc if k >= need_start)
+        floor = dates[0] if dates else need_start
+    except Exception:
+        floor = need_start
+    floor = str(floor)
+    if len(_HISTORY_FLOOR_CACHE) > 64:
+        _HISTORY_FLOOR_CACHE.clear()
+    _HISTORY_FLOOR_CACHE[key] = floor
+    return floor
+
+
 def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, fetch_log=None,
                        changes_sink=None, allow_sina_fill=True):
     local = dict(load_local_bars(sym))
@@ -905,7 +944,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
     req_start = None
     if not local:
         req_start = need_start
-    elif min(local) > need_start:
+    elif min(local) > _history_floor(need_start, cfg):
         req_start = need_start
     else:
         last_d = max(local)

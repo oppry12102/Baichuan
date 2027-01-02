@@ -113,6 +113,22 @@ def extra_input_fingerprint(base, share_dir=None, index_symbol="sh000300"):
     return out
 
 
+def changed_during_settle(before, after, platform_extra=EXTRA_PLATFORM):
+    """结算期间被改过的输入目录键（排序）。
+
+    core.settle 在结算前算一次基线、结算后再算一次，用这个比 sha256。**平台自己在结算流程里
+    就会重写的 extra**（cache/bars/<指数>：build_ctx/build_panels 落当日新 bar 与三源刷新）
+    不算「被外部改写」——外部改写看 health 的「内容变化 / 基线后被写过」；其余输入
+    （cache/{fund,val,forecast,fundamentals}、signals/*/local_state、share/d624）结算期间变了照常记。
+    独立成函数是为了能被回归钉住（a1de mail#5414 N4：此前两处口径变异都 rc=0）。
+    """
+    if not before:
+        return []
+    return sorted(rel for rel, v in (after or {}).items()
+                  if (v or {}).get("sha256") != ((before or {}).get(rel) or {}).get("sha256")
+                  and rel not in tuple(platform_extra or ()))
+
+
 def input_fingerprint_dirs(base, rel_dirs=INPUT_DIRS, per_file_dirs=PER_FILE_DIRS,
                            with_extras=True):
     """{rel_dir: {"n_files", "n_bytes", "sha256", "max_mtime"[, "files"]}}；读失败记 error。

@@ -573,6 +573,38 @@ def test_k_preflight_buckets():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_p_changed_during_settle_extras():
+    """a1de mail#5414 N4：结算期间「变了」的口径两处变异此前都 rc=0，这里钉住。
+    ① signals/local_state 被**并进**平台例行刷新集合（变异）→ 作者快照结算期间被改会被静默排除；
+    ② core.settle 的 _during 过滤去掉 `rel not in EXTRA_PLATFORM`（变异）→ 指数 bars 被平台自己刷新也算异常。
+    """
+    before = {k: {"sha256": "same"} for k in HF.INPUT_DIRS}
+    before[HF.EXTRA_LOCAL_STATE] = {"sha256": "ls1"}
+    before[HF.EXTRA_INDEX_BARS] = {"sha256": "idx1"}
+    before[HF.EXTRA_D624] = {"sha256": "d1"}
+    after = dict(before)
+    after[HF.EXTRA_LOCAL_STATE] = {"sha256": "ls2"}          # 作者快照结算期间被改
+    after[HF.EXTRA_INDEX_BARS] = {"sha256": "idx2"}          # 平台自己刷指数 bars
+    after[HF.INPUT_DIRS[0]] = {"sha256": "fund2"}            # cache/fund 被改
+    got = HF.changed_during_settle(before, after)
+    assert got == sorted([HF.EXTRA_LOCAL_STATE, HF.INPUT_DIRS[0]]), got        # ① local_state 必须在
+    assert HF.EXTRA_INDEX_BARS not in got, got                                  # ② 指数 bars 必须不在
+    assert HF.EXTRA_D624 not in got, got
+    # before 为空 → 不算（settle 没拿到基线时不能把全部目录报成「期间被改」）
+    assert HF.changed_during_settle({}, after) == []
+    # 只变指数 bars → 空
+    after2 = dict(before); after2[HF.EXTRA_INDEX_BARS] = {"sha256": "idx3"}
+    assert HF.changed_during_settle(before, after2) == []
+    # 新纳入的 extra（before 没有该键）→ 算变了（结算期间首次出现 = 被写）
+    after3 = dict(before); after3["cache/new"] = {"sha256": "n"}
+    assert "cache/new" in HF.changed_during_settle(before, after3)
+    # core.settle 用的是这个函数（静态钉住，防回退成内联表达式）
+    src = open(os.path.join(BASE, "src", "core.py"), encoding="utf-8").read()
+    assert "changed_during_settle(_input_fp_before, _after)" in src
+    assert "rel not in EXTRA_PLATFORM" not in src
+    return {"during": got}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_no_baseline", test_a_no_baseline), ("b_identical", test_b_identical),
@@ -583,6 +615,7 @@ if __name__ == "__main__":
                      ("l_fund_date_semantics", test_l_fund_date_semantics),
                      ("m_newer_than_settle", test_m_report_newer_than_settle),
                      ("n_extras", test_n_extras), ("o_late_threshold", test_o_late_threshold),
-                     ("k_preflight_buckets", test_k_preflight_buckets)):
+                     ("k_preflight_buckets", test_k_preflight_buckets),
+                     ("p_changed_during_extras", test_p_changed_during_settle_extras)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "signal_input_fingerprint", "result": res}, ensure_ascii=False))

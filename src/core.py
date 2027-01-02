@@ -903,15 +903,14 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
         # 信号输入缓存内容指纹（结算**后**再算一次，与结算前的基线比：结算期间被改过就记下来）
         try:
             if _input_fp_before is not None:
-                from health_fingerprint import EXTRA_PLATFORM  # noqa: WPS433
+                from health_fingerprint import changed_during_settle  # noqa: WPS433
                 _after = input_fingerprint_dirs(C.BASE)
                 # 平台自己在 build_ctx / build_panels 里就会重写 cache/bars/<指数>（当日新 bar、
                 # 三源刷新），它变**不是**「结算期间被外部改写」；外部改写看 health 的
                 # 「内容变化 / 基线后被写过」。其余输入（cache/{fund,val,forecast,fundamentals}、
-                # signals/*/local_state、share/d624）结算期间变了照常记。
-                _during = sorted(rel for rel, v in _after.items()
-                                 if v.get("sha256") != (_input_fp_before.get(rel) or {}).get("sha256")
-                                 and rel not in EXTRA_PLATFORM)
+                # signals/*/local_state、share/d624）结算期间变了照常记。口径见
+                # health_fingerprint.changed_during_settle（有回归钉住，a1de mail#5414 N4）。
+                _during = changed_during_settle(_input_fp_before, _after)
                 C.atomic_write_json(os.path.join(STATE_DIR, "signal_input_fingerprint.json"), {
                     "asof": asof, "reason": reason,
                     "baseline_at": _input_fp_at, "baseline_ts": _input_fp_ts,

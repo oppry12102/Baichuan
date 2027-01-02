@@ -609,6 +609,12 @@ def fund_date_semantics_report(base):
                  "但方案公开日更晚」这类（只有东财 RPT_SHAREBONUS_DET / 公告标题三源对账能查，平台侧无法自查）；"
                  "row_report_date 只报行日期晚于财报披露日 >"
                  f"{_ROW_REPORT_LATE_DAYS} 天的行；未声明语义、不查的文件 {len(uncovered)}: {uncovered[:6]}")
+    # a1de mail#5414 N1：fundamentals 自 2027-01-04 16:05 例行刷新起取 50 期（原 12 期），作者快照跟着变长，
+    # 本项「核 N」会成倍变大、early/late 也随之多出若干（IPO 前名册 / 东财 NOTICE_DATE 与财报口径不同）——
+    # 那是可见性变好，不是新缺陷；本项恒 OK，early/late 只是口径提示。
+    parts.append("读法：fundamentals 自 2027-01-04 16:05 起取 50 期（原 12），核验行数会成倍变多、"
+                 "early/late 可能从 0 变十几条（IPO 前名册 / 东财 NOTICE_DATE 与财报口径不同，行都在 2016–2021），"
+                 "属口径提示、本项恒 OK，不是故障")
     return "；".join(parts), rows_out
 
 
