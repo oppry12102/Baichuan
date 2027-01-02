@@ -55,16 +55,25 @@ def fp(td, metas, src="# sig\nX = 1\n", cfg=None):
     return K.compute_signals_fingerprint(sigs, cfg or CFG)
 
 
+_META_GET = (r'\.get\(\s*["\']meta["\']\s*(?:,[^)]*)?\)\s*'
+             r'(?:or\s*(?:\{\s*\}|dict\(\s*\))\s*\))?\s*')
+_META_IDX = (r'\[\s*["\']meta["\']\s*\]\s*'
+             r'(?:or\s*(?:\{\s*\}|dict\(\s*\))\s*\))?\s*')
+_META_KEY = r'(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']'
+
+
 def scan_meta_keys(txt):
-    """扫源码里对信号 meta 字典的键读取（meta.get / meta[ / x.get("meta")… / x["meta"]…，
-    含 `(… or {})` 防御式写法）。"""
+    """扫源码里对信号 meta 字典的键读取。
+
+    覆盖写法：meta.get / meta[ / x.get("meta")… / x["meta"]…，含防御式
+    `(x.get("meta") or {})`、`(x.get("meta") or dict())`、`x.get("meta", {})`、
+    `x.get("meta", None) or {}`（观澜 a1de mail#4982 N1：后三种旧正则全漏，变异验证假绿）。
+    原理上抓不到：把 meta 取出来赋给别名变量再读键（`m = ent.get("meta"); m.get("K")`）——
+    只能靠约定（平台代码里直接用 registry[sid].get("meta") / load_meta()）。
+    """
     used = set(re.findall(r'(?<![A-Za-z_])meta\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
-    used |= set(re.findall(
-        r'\.get\(\s*["\']meta["\']\s*\)\s*(?:or\s*\{\s*\}\s*\))?\s*'
-        r'(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
-    used |= set(re.findall(
-        r'\[\s*["\']meta["\']\s*\]\s*(?:or\s*\{\s*\}\s*\))?\s*'
-        r'(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+    used |= set(re.findall(_META_GET + _META_KEY, txt))
+    used |= set(re.findall(_META_IDX + _META_KEY, txt))
     return used
 
 
@@ -155,9 +164,16 @@ def main():
     # 中间有 `or {}` 时一条都不匹配（回退式变异证明会假绿）。
     probe = ('a = (ent.get("meta") or {}).get("zzz_not_whitelisted")\n'
              'b = (reg["meta"] or {}).get("yyy_not_whitelisted")\n'
-             'c = (ent.get("meta") or {}).get("top_n")\n')
+             'c = (ent.get("meta") or {}).get("top_n")\n'
+             'd = ent.get("meta", {}).get("mthree_not_whitelisted")\n'            # M3
+             'e = (ent.get("meta") or dict()).get("mfive_not_whitelisted")\n'     # M5
+             'f = (ent.get("meta", None) or {}).get("meight_not_whitelisted")\n'    # M8
+             'g = (reg["meta"] or dict())["mnine_not_whitelisted"]\n'
+             'h = ent.get("meta", {})["mten_not_whitelisted"]\n')
     hit = scan_meta_keys(probe)
-    assert {"zzz_not_whitelisted", "yyy_not_whitelisted", "top_n"} <= hit, hit
+    assert {"zzz_not_whitelisted", "yyy_not_whitelisted", "top_n", "mthree_not_whitelisted",
+            "mfive_not_whitelisted", "meight_not_whitelisted", "mnine_not_whitelisted",
+            "mten_not_whitelisted"} <= hit, hit
     assert scan_meta_keys('d = (cfg.get("other") or {}).get("zzz_not_meta")\n') == set(), \
         "非 meta 字典的键不应被误扫进来"
     # 变量名只是以 meta 结尾（如 minute.py 的 minute_meta）不算信号 meta 读取

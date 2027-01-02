@@ -97,6 +97,25 @@ def main():
             if (not (report.get("leak_check") or {}).get("leak_suspect")) else "注意：未来函数对照未通过（疑似偷看未来数据），上架后不会分配母组合资金"
     else:
         report["verdict"] = "本次运行未产出有效打分（看 normal_run.reason），修好后再试"
+    # 外部缓存的行日期语义抽查（听澜 e62e mail#4905）：未来函数对照只查 bars 混入，查不出
+    # 「cache/fund 行日期早于披露日」这类前视。这里对**本信号实际引用的** cache/fund 文件
+    # 调 health_check 的同一实现（只读、恒 OK、不改任何文件、不影响 verdict）。
+    try:
+        import health_check as HC  # tools/ 目录（脚本所在目录）在 sys.path 上
+        fund_files = set(f for f in os.listdir(os.path.join(BASE, "cache", "fund")) if f.endswith(".json"))
+        used = sorted(set(HC._FUND_FILE_RX.findall(code)) & fund_files)
+        if used:
+            _detail, _rows = HC.fund_date_semantics_report(BASE)
+            report["fund_date_semantics"] = {
+                "files": used,
+                "note": "行日期 vs cache/fundamentals 的 NOTICE_DATE；earlier_than_notice>0 = 前视嫌疑，"
+                        "unverifiable = 超出 fundamentals 最近 12 期窗口（不猜）",
+                "rows": [{k: r[k] for k in ("file", "kind", "verified", "earlier_than_notice",
+                                            "later_or_beyond_statutory", "unverifiable", "examples")}
+                         for r in _rows if r["file"] in used]}
+    except Exception as e:  # noqa: BLE001
+        report["fund_date_semantics"] = {"error": f"{type(e).__name__}: {e}"[:200]}
+
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

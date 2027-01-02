@@ -21,6 +21,15 @@ revised、旧有新无记 removed、**纯新增（新交易日）不算修订**�
   K refresh_all 只把 revised/removed 写进事件账，window_evicted 只计数；
   L fetch_limit（forecast/fundamentals 取最新 12 条）：新列表满 12 条时的「旧有新无」是窗口滑动
     → window_evicted；新列表短于 12 条时的缺失才是真 removed。
+  M （a1de mail#4982 R2）fundamentals 自然键改 REPORTDATE：上游**只改 NOTICE_DATE**（点时过滤
+    NOTICE_DATE < asof 正靠它）→ 记 revised（旧口径记成 removed+新增，len=12 时只计数、不进事件账）；
+  N （a1de mail#4982 R1）forecast 自然键改 (REPORT_DATE, PREDICT_FINANCE)：同 NOTICE_DATE 多行
+    **纯重排** → 0 事件；改其中一行 → revised；
+  O 键本身被改（REPORTDATE / REPORT_DATE）仍表现为 removed+新增（满 limit 时按窗口滑动只计数）——
+    已知边界，测试只钉住这个行为，不猜；
+  P 生产形状自检：cache/fundamentals 200 文件 REPORTDATE 0 重复、cache/forecast 510 文件
+    (REPORT_DATE, PREDICT_FINANCE) 0 重复（没有则跳过）；
+  Q 同键多行**按内容集合比**（行序无关）：val 同日多行重排 → 0 事件。
 隔离 tempdir，零生产读写。
 """
 import json
@@ -69,7 +78,8 @@ def test_d_fundamentals_key():
     new = [dict(r) for r in old]
     new[0]["DEDUCT_RATIO"] = 0.93
     ev = FR.diff_rows("fundamentals", old, new)
-    assert len(ev) == 1 and ev[0]["key"] == "2023-12-31|2024-04-30", ev
+    # a1de mail#4982 R2：自然键 = REPORTDATE（生产 200 文件 0 重复）；NOTICE_DATE 是被比较字段
+    assert len(ev) == 1 and ev[0]["key"] == "2023-12-31", ev
     assert ev[0]["fields"]["DEDUCT_RATIO"] == [0.92, 0.93], ev
     # 同日两份财报（共用一个公告日）→ 各归各的 REPORTDATE 键，不互相串
     assert FR.diff_rows("fundamentals", old, old) == []
@@ -158,6 +168,85 @@ def test_l_fetch_limit_eviction():
     ev3 = FR.diff_rows("fundamentals", old, new)
     assert [e["change"] for e in ev3] == ["removed"], ev3
     return {"at_limit": ev[0]["change"], "below_limit": ev2[0]["change"]}
+
+
+def test_m_fundamentals_notice_date_change():
+    """上游只改 NOTICE_DATE（点时过滤 NOTICE_DATE < asof 正靠它）→ 必须记 revised。"""
+    old = [{"REPORTDATE": f"2024-{m:02d}-28", "NOTICE_DATE": f"2024-{m:02d}-28", "DEDUCT_RATIO": 0.9}
+           for m in range(1, 13)]
+    new = [dict(r) for r in old]
+    new[5]["NOTICE_DATE"] = "2024-07-02"          # 2024-06-28 → 2024-07-02（更正/延期披露）
+    ev = FR.diff_rows("fundamentals", old, new, fetch_limit=12)
+    assert len(ev) == 1 and ev[0]["change"] == "revised" and ev[0]["key"] == "2024-06-28", ev
+    assert ev[0]["fields"]["NOTICE_DATE"] == ["2024-06-28", "2024-07-02"], ev
+    # 同时改值 → 仍是一条 revised，两个字段都记
+    new2 = [dict(r) for r in new]
+    new2[5]["DEDUCT_RATIO"] = 0.95
+    ev2 = FR.diff_rows("fundamentals", old, new2, fetch_limit=12)
+    assert len(ev2) == 1 and set(ev2[0]["fields"]) == {"NOTICE_DATE", "DEDUCT_RATIO"}, ev2
+    return {"event": ev[0]}
+
+
+def test_n_forecast_key_and_reorder():
+    """forecast 自然键 = (REPORT_DATE, PREDICT_FINANCE)；同 NOTICE_DATE 多行纯重排不算修订。"""
+    a = {"NOTICE_DATE": "2026-01-28", "REPORT_DATE": "2025-12-31", "PREDICT_FINANCE": "归属于上市公司股东的净利润",
+         "PREDICT_TYPE": "预增", "ADD_AMP_LOWER": 50.0, "ADD_AMP_UPPER": 57.0}
+    b = {"NOTICE_DATE": "2026-01-28", "REPORT_DATE": "2025-12-31", "PREDICT_FINANCE": "扣除非经常性损益后的净利润",
+         "PREDICT_TYPE": "续盈", "ADD_AMP_LOWER": -8.0, "ADD_AMP_UPPER": 1.0}
+    c = {"NOTICE_DATE": "2025-07-12", "REPORT_DATE": "2025-06-30", "PREDICT_FINANCE": "归属于上市公司股东的净利润",
+         "PREDICT_TYPE": "预增", "ADD_AMP_LOWER": 30.0, "ADD_AMP_UPPER": 36.0}
+    old = [a, b, c]
+    assert FR.diff_rows("forecast", old, [b, c, a], fetch_limit=12) == [], "纯重排不应记修订"
+    b2 = dict(b, ADD_AMP_LOWER=-9.0)
+    ev = FR.diff_rows("forecast", old, [a, b2, c], fetch_limit=12)
+    assert len(ev) == 1 and ev[0]["change"] == "revised" and ev[0]["key"] == "2025-12-31|扣除非经常性损益后的净利润", ev
+    assert ev[0]["fields"]["ADD_AMP_LOWER"] == [-8.0, -9.0], ev
+    # NOTICE_DATE 变了（同一报告期同一指标改公告日）→ revised（点时过滤正靠它）
+    a2 = dict(a, NOTICE_DATE="2026-01-29")
+    ev2 = FR.diff_rows("forecast", old, [a2, b, c], fetch_limit=12)
+    assert len(ev2) == 1 and ev2[0]["fields"]["NOTICE_DATE"] == ["2026-01-28", "2026-01-29"], ev2
+    return {"reorder_events": 0, "revised_key": ev[0]["key"]}
+
+
+def test_o_key_change_is_removed_plus_add():
+    """已知边界：上游改的是**键本身** → removed+纯新增（满 limit 时按窗口滑动只计数）。"""
+    old = [{"REPORTDATE": f"2024-{m:02d}-28", "NOTICE_DATE": f"2024-{m:02d}-28", "x": m} for m in range(1, 13)]
+    new = [dict(r) for r in old]
+    new[0]["REPORTDATE"] = "2023-12-31"           # 上游把报告期改了一个季度
+    ev = FR.diff_rows("fundamentals", old, new, fetch_limit=12)
+    assert [e["change"] for e in ev] == ["window_evicted"] and ev[0]["key"] == "2024-01-28", ev
+    ev2 = FR.diff_rows("fundamentals", old, new, fetch_limit=None)
+    assert [e["change"] for e in ev2] == ["removed"], ev2
+    return {"at_limit": ev[0]["change"], "no_limit": ev2[0]["change"]}
+
+
+def test_p_production_key_uniqueness():
+    """生产形状自检：键在真实缓存里唯一（否则同键多行只能按集合比，会漏「改了一行」）。"""
+    import collections
+    import glob
+    out = {}
+    for p in sorted(glob.glob(os.path.join(BASE, "cache", "fundamentals", "*.json"))):
+        rows = json.load(open(p, encoding="utf-8"))
+        c = collections.Counter(FR._row_key("fundamentals", r) for r in rows)
+        assert all(v == 1 for v in c.values()), (p, [k for k, v in c.items() if v > 1])
+        out["fundamentals_files"] = out.get("fundamentals_files", 0) + 1
+    for p in sorted(glob.glob(os.path.join(BASE, "cache", "forecast", "*.json"))):
+        rows = json.load(open(p, encoding="utf-8"))
+        c = collections.Counter(FR._row_key("forecast", r) for r in rows)
+        assert all(v == 1 for v in c.values()), (p, [k for k, v in c.items() if v > 1])
+        out["forecast_files"] = out.get("forecast_files", 0) + 1
+    if not out:
+        return {"skipped": "no production cache"}
+    return out
+
+
+def test_q_same_key_rows_order_insensitive():
+    old = [{"date": "2026-12-30", "a": 1}, {"date": "2026-12-30", "b": 2}]
+    assert FR.diff_rows("val", old, [dict(old[1]), dict(old[0])]) == []
+    new = [dict(old[1]), dict(old[0], a=9)]
+    ev = FR.diff_rows("val", old, new)
+    assert len(ev) == 1 and ev[0]["change"] == "revised" and "_rows" in ev[0]["fields"], ev
+    return {"reorder": 0, "revised": 1}
 
 
 def test_f_bad_inputs():
@@ -258,6 +347,11 @@ if __name__ == "__main__":
                      ("j_window_evicted", test_j_window_evicted),
                      ("k_refresh_all_counts", test_k_refresh_all_counts),
                      ("l_fetch_limit_eviction", test_l_fetch_limit_eviction),
+                     ("m_notice_date_change", test_m_fundamentals_notice_date_change),
+                     ("n_forecast_key_reorder", test_n_forecast_key_and_reorder),
+                     ("o_key_change_boundary", test_o_key_change_is_removed_plus_add),
+                     ("p_production_key_unique", test_p_production_key_uniqueness),
+                     ("q_same_key_order", test_q_same_key_rows_order_insensitive),
                      ("i_refresh_one_emits_revisions", test_i_refresh_one_emits_revisions)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "cache_revision_events", "result": res}, ensure_ascii=False))

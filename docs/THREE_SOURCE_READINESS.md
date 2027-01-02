@@ -1051,3 +1051,43 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
 - **未做**：不给历史修订补事件（无从回溯）；不把 cache 修订纳入信号指纹（指纹只管信号与配置，
   数据面变更靠事件账 + 快照输入指纹）。`state/cache_revision_events.jsonl` 目前**尚不存在**
   （首次真实修订时才创建），新文件，git 不跟踪 state/。
+
+## §37 信号输入缓存指纹基线 + 行日期语义抽查 + 事件账键口径 + preflight 分桶/基价（2027-01-02 12:5x CST）
+
+触发：听澜 e62e mail#4905（dividend_dps 行日期=财报披露日 → 前视；建议给 fund 类缓存加「date 字段语义」声明并在 validate 里抽查）、
+明鉴 810f mail#4920（已把 dividend_dps 换成 round72 v2「方案公开日」口径）、闻雷 4741 mail#4914（preflight 读法三条）、
+观澜 a1de mail#4982（复核 0e407da/cc9a7f1/c8b6a32/170b020：P1/R1/R2/P3/N1 五条）。
+
+1) **信号输入缓存内容指纹**（`src/health_fingerprint.py` 新；`src/core.py` settle 在 `build_ctx` 前落基线
+   `state/signal_input_fingerprint.json`，打分后再算一次记 `changed_during_settle`；health 新只读项
+   `signal_input_fingerprint`，恒 OK、不自动重结算）。背景：平台指纹只认 signal.py + meta 行为字段 + config，
+   信号**读的数据文件**（cache/fund 作者自建快照；cache/val·forecast·fundamentals 平台 16:05 刷）改了不会触发
+   重结算 → 已 settle 日的分数会和磁盘输入脱节，平台侧此前看不见。口径：内容 sha（不看 mtime 判异同），
+   4 目录 233MB 约 1.0s；cache/fund 另记逐文件指纹，health 点名「哪个文件变了 / 哪些在架信号在读」；
+   `max_mtime` 只用于判「基线后 / 结算后是否被写过」。baseline_ts 取在扫描**之后**（扫描中被写的文件不算）。
+2) **行日期语义抽查**（health `fund_date_semantics` + `tools/validate_signal.py` 的 `fund_date_semantics` 段）：
+   声明式 `_FUND_DATE_SEMANTICS`（row_report_date / notice_date / amount_match / report_date），
+   逐行与 `cache/fundamentals` 的 NOTICE_DATE 对照，报 核 / 前视 / 滞后 / 无法核。**只读、恒 OK**；
+   无法核（超出 fundamentals 最近 12 期）就明说。生产实测：6 文件 16617 行核过、**前视 0**、
+   orghold 32 行实际披露晚于法定截止 1~15 天（消费者按「报告期+法定截止」取数，属既定口径）。
+3) **事件账键口径**（`src/fund_refresh.py`，a1de R1/R2）：fundamentals 自然键 `REPORTDATE|NOTICE_DATE` → `REPORTDATE`
+   （生产 200 文件 0 重复；NOTICE_DATE 变成被比较字段 → 上游改公告日记 revised，不再是 removed+新增/满 limit 时只计数）；
+   forecast 键 → `(REPORT_DATE, PREDICT_FINANCE)`（生产 510 文件 11833 行 0 重复；旧键 NOTICE_DATE 在 479 文件里重复）；
+   同键多行按**内容集合**比（纯重排不算修订）。已知边界：上游改**键本身**仍是 removed+新增。生产只读彩排
+   （真实 :9560、cache 拷 tempdir）：200/200 ok、**事件 0**、window_evicted 186；forecast/fundamentals 与生产**逐字节同**，
+   val 186/510 不同（窗口起点滑动）。
+4) **preflight**（`tools/open_preflight.py`）：① a1de P1 基价**只快照一次**（旧版第二根 bar 落到首根已按 scale 刷过的
+   order.ref_price → 基价×scale²；scale=1.0 不受影响）——实测 1.03/0.97 下 6~7 个账本 cash/fills 变（Σ|Δcash| 46,637 / 138,998），
+   scale=1.0 全 50 账本逐位不变；② 4741 提醒1/2：`present` / `intraday_fed` / `asof_source` 字段 + 文本分桶标记 +
+   汇总行「实盘会喂 N 个引擎」。实测：实盘会喂 46（fills 452 / created 451 / raw 槽位 41），退市 3（fills 11 / raw 10），活跃无目标 1。
+5) **health `_fund_series` 认 dict 行**（a1de P3）；**`scan_meta_keys` 宽正则**（a1de N1：`.get("meta", {})` / `or dict()` / `, None) or {}`）。
+6) 新回归 `tools/test_signal_input_fingerprint.py`（A–M 13 例）；`test_cache_revision_events` 加 M–Q；
+   `test_fund_cache_freshness` 加 M；`test_open_preflight` 加 F/G（基价变异回退 → rc=1）。**33/33 rc=0**。
+7) 独立核实（只读）：生产 dividend_dps = round72 `div_map_v2` 期望值（487 只 5157 行逐位同）；202/5157 行日期后移
+   （全部往后、往前 0；中位 48 天、p90 90、最大 175、跨年 10）；每股金额多重集合与 810f 备份逐股相同；
+   12-31 截面：bb4b__payout_ratio 193/193、810f__quality_income 183/183 逐位不变，cc80__dy 3 只分数变
+   （sh600900/sh600919/sz000568）但 **top20 目标与 registry 逐位相同**。→ 12-31 已结算结果与磁盘输入的差异不影响目标。
+8) 副作用披露：为验 `validate_signal` 的新段跑了 `tools/validate_signal.py signals/cc80__dy/signal.py`
+   （该工具本就 `allow_net=True` 写生产 cache/bars）：`state/bar_source_events.jsonl` 12:53–13:00 追加 11 条
+   （sh600031 五个 2017–2018 历史日 d093→mkt→d093 来回、净 close 变化 0；sh600276 12-31 protected_official 1 条）
+   + 676 条 same_value_source_change（只计数）。**净 close 变化 0 格**；weights/mother_curve 未动。

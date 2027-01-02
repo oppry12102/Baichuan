@@ -847,6 +847,24 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
 
         # 3) 正式 asof ctx 与全量打分
         write_status(running=True, phase="score_signals")
+        # 信号输入缓存内容指纹基线（e62e mail#4905 / 810f mail#4920）：指纹只认 signal.py + meta
+        # 行为字段 + config，信号读的数据文件（cache/fund 作者自建快照、cache/val·forecast·
+        # fundamentals 平台 16:05 刷）改了不会触发重结算 → 已 settle 日的分数会和磁盘输入脱节。
+        # 在 build_ctx 之前落一份**内容**指纹（不看 mtime），health 的 signal_input_fingerprint
+        # 项每次对比并报「基线之后是否被写过 / 哪些作者快照变了 / 哪些在架信号在读」。
+        # 只读输入、只写 state，不影响任何账本/选股；失败只记 status，绝不阻断结算。
+        _input_fp_before = None
+        _input_fp_at = None
+        _input_fp_ts = None
+        try:
+            from health_fingerprint import input_fingerprint_dirs  # noqa: WPS433
+            _input_fp_before = input_fingerprint_dirs(C.BASE)
+            # 时间戳取在**扫完之后**：mtime 晚于它的文件一定是在基线读完之后才被写的
+            # （扫描 233MB 约 1s，扫的过程中被写的文件不算「基线后被写过」）。
+            _input_fp_ts = round(time.time(), 3)
+            _input_fp_at = C.now_bj().isoformat(timespec="seconds")
+        except Exception as exc:  # noqa: BLE001
+            write_status(signal_input_fingerprint_error=f"{type(exc).__name__}: {exc}"[:160])
         ctx = M.build_ctx(asof, universe=u, lookback=lookback, extra_future=0, cfg=cfg, allow_net=True)
         ctx_p = os.path.join(STATE_DIR, "ctx", f"ctx_{asof}.json")
         C.atomic_write_json(ctx_p, ctx)
@@ -882,6 +900,21 @@ def settle(asof=None, force=False, allow_redecide=False, notify=True, reason="au
 
         run_dir = os.path.join(STATE_DIR, "runs", asof)
         res_by_sid = run_signals_batch(signals_map, registry, ctx_p, run_dir, cfg, leak_mode=False)
+        # 信号输入缓存内容指纹（结算**后**再算一次，与结算前的基线比：结算期间被改过就记下来）
+        try:
+            if _input_fp_before is not None:
+                _after = input_fingerprint_dirs(C.BASE)
+                _during = sorted(rel for rel, v in _after.items()
+                                 if v.get("sha256") != (_input_fp_before.get(rel) or {}).get("sha256"))
+                C.atomic_write_json(os.path.join(STATE_DIR, "signal_input_fingerprint.json"), {
+                    "asof": asof, "reason": reason,
+                    "baseline_at": _input_fp_at, "baseline_ts": _input_fp_ts,
+                    "settle_at": C.now_bj().isoformat(timespec="seconds"),
+                    "dirs": _input_fp_before, "changed_during_settle": _during})
+                # 每次 settle 都写（空列表也写）：status 里这一项只反映最近一次结算
+                write_status(signal_input_changed_during_settle=_during)
+        except Exception as exc:  # noqa: BLE001
+            write_status(signal_input_fingerprint_error=f"{type(exc).__name__}: {exc}"[:160])
 
         active_keys = []
         for sid in signals_map:

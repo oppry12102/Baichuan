@@ -78,6 +78,18 @@ def _raw_close_map(asof, syms):
     return out
 
 
+def _load_registry():
+    """state/registry.json（盘中喂价名单 core._intraday_engine_targets 的同源数据）。缺失 → None。"""
+    p = os.path.join(BASE, "state", "registry.json")
+    if not os.path.exists(p):
+        return None
+    try:
+        d = json.load(open(p))
+    except Exception:  # noqa: BLE001
+        return None
+    return d if isinstance(d, dict) else None
+
+
 def _last_close_from_ctx(asof):
     p = os.path.join(BASE, "state", "ctx", f"ctx_{asof}.json")
     if not os.path.exists(p):
@@ -111,12 +123,27 @@ def sim_one(name, asof=None, scale=1.0, day=None):
         e = Engine(td, cfg)
         if not e.current_target:
             return {"ledger": name, "error": "no current_target"}
+        asof_source = "arg" if asof else "trading_day"
         if not asof:
             asof = e.trading_day
         if not asof:
             # 账本没有 CONFIG day-open 事件（如测试用合成账本）：取最后一条事件日兜底
             r0 = e.db.execute("select max(ts) from events").fetchone()
             asof = str((r0[0] if r0 else "") or "")[:10] or None
+            asof_source = "last_event"
+        # 实盘会不会喂这个账本（4741 mail#4914 提醒1）：盘中名单 = mother + registry 里
+        # present=true 且有 target_portfolio 的信号。退市账本（present=false）实盘不再喂价，
+        # 它的预演行只是历史对账；活跃但无 target_portfolio（空仓日）同样不喂。
+        reg = _load_registry()
+        sid = name[4:] if name.startswith("sig_") else None
+        if sid is None:
+            present, fed = True, True
+        elif reg is None or sid not in reg:
+            present, fed = None, None
+        else:
+            ent = reg.get(sid) or {}
+            present = bool(ent.get("present", True))
+            fed = present and bool(ent.get("target_portfolio"))
         day = day or _next_trade_day(asof)
         proj = {}
         row = e.db.execute("select v from state where k='projection'").fetchone()
@@ -160,10 +187,16 @@ def sim_one(name, asof=None, scale=1.0, day=None):
                           and not (proj.get("positions") or {}).get(k, {}).get("last_price")
                           and not any(o["symbol"] == k and o.get("ref_price") for o in e.orders.values()))
 
+        # 基价**只快照一次**（a1de mail#4982 P1）：px() 里有一路是「挂单 ref_price」，而挂单
+        # 在第一根 bar 撮合后会被按 scale 刷成 基价×scale → 第二根 bar 再走 ref_price 那路就
+        # 变成 基价×scale²（实测 --scale 2.0 时 sh600028 11.96 → 23.92）。scale=1.0 不受影响，
+        # 但压力口径的结论全错。循环外取一次，mk() 只读这份快照。
+        base_px = {k: px(k) for k in syms}
+
         def mk(ts):
             bars = []
             for k in sorted(syms):
-                v = px(k)
+                v = base_px.get(k)
                 if not v:
                     continue
                 v2 = round(v * scale, 2)
@@ -172,6 +205,7 @@ def sim_one(name, asof=None, scale=1.0, day=None):
             return bars
 
         out = {"ledger": name, "day": day, "scale": scale, "asof": asof,
+               "asof_source": asof_source, "present": present, "intraday_fed": fed,
                "syms": len(syms), "missing_marks": missing,
                "price_from_cache_bars": raw_used, "ctx_fallback_syms": ctx_fallback,
                "open_orders_before": len([o for o in e.orders.values()
@@ -253,10 +287,20 @@ def sim_one(name, asof=None, scale=1.0, day=None):
         # ok 判据只看「真损失」：负现金 / 残留 open 单 / 缺 marks / 目标残余缺口>1.5% 权益
         out["ok"] = (not neg_cash and out["open_orders_after"] == 0
                      and not missing and short_value <= 0.015 * max(eq_end, 1.0))
+        notes = []
         if not syms:
             # 没有任何 marks/持仓/目标/挂单 → 一根 bar 都喂不进，引擎的 day_closed 保持原值；
             # ok=True 但这一格是空账本噪声，读 day_closed 的人要知道（a1de mail#4789 订正②）。
-            out["note"] = "空账本：无 bar 可喂，day_closed 保持原值（非异常）"
+            notes.append("空账本：无 bar 可喂，day_closed 保持原值（非异常）")
+        if present is False:
+            notes.append("退市账本(present=false)：实盘不再喂价，本行仅供历史对账；"
+                         f"asof 取 e.trading_day={asof}（{asof_source}）")
+        elif fed is False:
+            notes.append("活跃但 registry 无 target_portfolio（空仓日）：实盘不喂价")
+        elif present is None:
+            notes.append("registry 无此信号（合成/未知账本）：实盘喂价状态未知")
+        if notes:
+            out["note"] = "；".join(notes)
         e.db.close()
         return out
     finally:
@@ -295,7 +339,16 @@ def main():
         if r.get("error"):
             print(f"!! {r['ledger']}: {r['error']}")
             continue
-        print(f"{'OK ' if r['ok'] else 'WARN'} {r['ledger']:<34} day={r['day']} "
+        if r.get("present") is False:
+            tag = " [retired]"
+        elif r.get("intraday_fed") is False:
+            tag = " [no-target]"
+        elif r.get("intraday_fed") is None:
+            tag = " [unknown]"
+        else:
+            tag = ""
+        print(f"{'OK ' if r['ok'] else 'WARN'} {r['ledger']:<34}{tag} day={r['day']} "
+              f"asof={r.get('asof')}({r.get('asof_source')}) "
               f"cash={r['cash_end']:.0f} min={r['min_cash']:.0f} fills={r['fills']} "
               f"created={r['orders_created']} open_after={r['open_orders_after']} "
               f"icash={r['insufficient_cash_expiries']} neg={r['negative_cash']} "
@@ -303,7 +356,22 @@ def main():
               + (f" raw_px={len(r['price_from_cache_bars'])}" if r.get("price_from_cache_bars") else "")
               + (f" ctx_fallback={r['ctx_fallback_syms']}" if r.get("ctx_fallback_syms") else "")
               + (f"  # {r['note']}" if r.get("note") else ""))
-    print(f"\n合计 {len(res)} 账本，异常 {len(bad)}")
+    ok_rows = [r for r in res if not r.get("error")]
+    fed = [r for r in ok_rows if r.get("intraday_fed")]
+    retired = [r for r in ok_rows if r.get("present") is False]
+    notarget = [r for r in ok_rows if r.get("present") is not False and r.get("intraday_fed") is False]
+    unknown = [r for r in ok_rows if r.get("intraday_fed") is None]
+    raw_fed = sum(len(r.get("price_from_cache_bars") or []) for r in fed)
+    raw_fed_ledgers = sum(1 for r in fed if r.get("price_from_cache_bars"))
+    fills_fed = sum(int(r.get("fills") or 0) for r in fed)
+    created_fed = sum(int(r.get("orders_created") or 0) for r in fed)
+    print(f"\n合计 {len(res)} 账本，异常 {len(bad)}；"
+          f"实盘会喂 {len(fed)} 个引擎（fills {fills_fed} / created {created_fed}；"
+          f"其中 {raw_fed_ledgers} 个账本有 raw 兜底槽位，合计 {raw_fed} 个）；"
+          f"退市 {len(retired)}；活跃但无目标 {len(notarget)}；未知 {len(unknown)}")
+    print("口径：退市/无目标账本实盘不会被喂 bar（core._intraday_engine_targets），"
+          "它们的 fills/槽位不计入「实盘会喂」；asof 缺省取 e.trading_day，"
+          "退市账本停在退市日（asof_source=trading_day），要统一口径用 --day/显式 asof。")
 
 
 if __name__ == "__main__":

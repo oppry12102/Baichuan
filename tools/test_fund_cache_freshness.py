@@ -24,6 +24,7 @@
 隔离 tempdir，零生产读写。
 """
 import copy
+import datetime
 import importlib.util
 import json
 import os
@@ -231,6 +232,33 @@ def test_k_full_check_ok_and_verdict():
         shutil.rmtree(td, ignore_errors=True)
 
 
+def test_m_dict_rows():
+    """a1de mail#4982 P3：dict 行（{"date": ...}）也要认成时间序列——旧实现只认 list 行，
+    dict 行文件 series=0 被报成「静态表」永远不超期（停更 200 天也 stale=False）。"""
+    rows = [{"date": (datetime.date(2098, 1, 1) + datetime.timedelta(days=92 * i)).isoformat(),
+             "v": float(i)} for i in range(10)]
+    detail, out = _run({"hn.json": {"hn": {"sh600000": rows}}},
+                       {"s_hn": 'open(os.path.join(p, "hn.json"))\n'})
+    r = _by_file(out)["hn.json"]
+    exp_max = (datetime.date(2098, 1, 1) + datetime.timedelta(days=92 * 9)).isoformat()
+    assert r["series"] == 1 and r["max_date"] == exp_max, r
+    assert "静态表" not in detail, detail
+    # 停更 400 天 → 超期（不再被「静态表」掩盖）
+    rows2 = [{"date": (datetime.date(2096, 1, 1) + datetime.timedelta(days=92 * i)).isoformat(),
+              "v": float(i)} for i in range(10)]
+    detail2, out2 = _run({"hn.json": {"hn": {"sh600000": rows2}}},
+                        {"s_hn": 'open(os.path.join(p, "hn.json"))\n'})
+    r2 = _by_file(out2)["hn.json"]
+    assert r2["stale"] is True and "超期 1" in detail2, (r2, detail2)
+    # 不是所有行都有日期字段 → 不猜，跳过（仍按静态表报）
+    rows3 = [{"date": "2098-01-01", "v": 1}, {"v": 2}]
+    detail3, out3 = _run({"hn.json": {"hn": {"sh600000": rows3}}},
+                        {"s_hn": 'open(os.path.join(p, "hn.json"))\n'})
+    r3 = _by_file(out3)["hn.json"]
+    assert r3["max_date"] is None and "静态表" in detail3, (r3, detail3)
+    return {"dict_rows_series": r["series"], "stale_when_stopped": r2["stale"]}
+
+
 def test_l_future_dated_rows():
     rows = _rows("2098-12-20", 17, 1) + [["2099-06-30", 1.0, 2.0], ["2099-07-01", 1.0, 2.0]]
     detail, out = _run({"cf.json": {"cf": {"sh600000": rows}}},
@@ -250,6 +278,7 @@ if __name__ == "__main__":
                      ("g_broken_json", test_g_broken_json), ("h_static_table", test_h_static_table),
                      ("i_universe_gap", test_i_universe_gap),
                      ("j_dependency_scan_forms", test_j_dependency_scan_forms),
+                     ("m_dict_rows", test_m_dict_rows),
                      ("l_future_dated_rows", test_l_future_dated_rows),
                      ("k_full_check_ok_and_verdict", test_k_full_check_ok_and_verdict)):
         res[name] = fn()

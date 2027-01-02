@@ -31,20 +31,38 @@ _FORECAST_DATE_KEYS = ("NOTICE_DATE", "REPORT_DATE", "REPORTDATE", "date")
 
 
 def _row_key(kind, row):
+    """自然键（**只用来配对旧行/新行**；键以外的字段都是被比较字段，变了就记 revised）。
+
+    - val：交易日 date。
+    - forecast：(REPORT_DATE, PREDICT_FINANCE) —— 生产 510 文件 11833 行里 0 重复。旧口径用
+      NOTICE_DATE，在 479/509 个文件里重复（同键最多 6 行），上游**纯重排**就会被记成 revised
+      （观澜 a1de mail#4982 R1）。NOTICE_DATE 是点时过滤键（2ea3/3f5d 按 nd<asof 取行），放进
+      被比较字段后它一变就是 revised，不会再隐身成 removed+新增。
+    - fundamentals：REPORTDATE —— 生产 200 文件 0 重复。旧口径 (REPORTDATE|NOTICE_DATE) 把
+      NOTICE_DATE 放在键里，上游一改 NOTICE_DATE（点时过滤 NOTICE_DATE < asof 正靠它）就变成
+      removed/window_evicted + 纯新增，len=12 时只计数不进事件账 → 修订完全不可见
+      （a1de mail#4982 R2）。改成键=REPORTDATE 后 NOTICE_DATE 变成被比较字段 → revised。
+    已知边界：上游若改的是**键本身**（REPORTDATE / REPORT_DATE），仍表现为 removed+新增（满 limit
+    时按窗口滑动只计数）——这层不猜，只在文档里写明。
+    """
     if not isinstance(row, dict):
         return None
     if kind == "val":
         return str(row.get("date") or "")[:10] or None
     if kind == "forecast":
-        # 业绩预告的字段名随源变动（NOTICE_DATE / REPORT_DATE / date），按出现顺序取第一个非空日期
+        rd = str(row.get("REPORT_DATE") or row.get("REPORTDATE") or "")[:10]
+        pf = str(row.get("PREDICT_FINANCE") or "")
+        if rd and pf:
+            return f"{rd}|{pf}"
         for k in _FORECAST_DATE_KEYS:
             v = str(row.get(k) or "")[:10]
             if v:
                 return v
         return None
-    a = str(row.get("REPORTDATE") or "")[:10]
-    b = str(row.get("NOTICE_DATE") or "")[:10]
-    return f"{a}|{b}" if (a or b) else None
+    rd = str(row.get("REPORTDATE") or "")[:10]
+    if rd:
+        return rd
+    return str(row.get("NOTICE_DATE") or "")[:10] or None
 
 
 def _canon(rows):
@@ -60,6 +78,11 @@ def _index(kind, rows):
         if k:
             out.setdefault(k, []).append(r)
     return out
+
+
+def _canon_set(rows):
+    """同键多行按内容排序（**行序无关**）：上游纯重排不算修订（a1de mail#4982 R1）。"""
+    return sorted(_canon(r) for r in rows)
 
 
 def _changed_fields(old_rows, new_rows):
@@ -83,7 +106,7 @@ def diff_rows(kind, old_rows, new_rows, window_start=None, fetch_limit=None):
     ev = []
     o, n = _index(kind, old_rows), _index(kind, new_rows)
     for k in sorted(set(o) & set(n)):
-        if _canon(o[k]) != _canon(n[k]):
+        if _canon_set(o[k]) != _canon_set(n[k]):
             ev.append({"kind": kind, "key": k, "change": "revised", "fields": _changed_fields(o[k], n[k])})
     at_limit = bool(fetch_limit) and isinstance(new_rows, list) and len(new_rows) >= int(fetch_limit)
     for k in sorted(set(o) - set(n)):

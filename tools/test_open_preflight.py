@@ -54,7 +54,16 @@ def make_ledger(td):
     e.db.close()
 
 
-def run_sim(td, scale=1.0, day=D1, raw=None, ctx_b=20.0):
+FEED_LOG = []          # 记录 sim_one 喂给引擎的每批 bar（用于 F：两根 bar 的价必须同基价）
+
+
+class RecordingEngine(Engine):
+    def feed_bars(self, bars):
+        FEED_LOG.append([(b["symbol"], b["ts"], b["close"]) for b in bars])
+        return super().feed_bars(bars)
+
+
+def run_sim(td, scale=1.0, day=D1, raw=None, ctx_b=20.0, registry=None, asof=D0):
     """把临时账本目录塞进 P.BASE 结构并调用 sim_one。
 
     raw：桩掉 cache/bars 未复权兜底（None=不桩，会读到生产 cache/bars；{} = 没有 raw 兜底，
@@ -72,15 +81,23 @@ def run_sim(td, scale=1.0, day=D1, raw=None, ctx_b=20.0):
     ctxp.parent.mkdir(parents=True, exist_ok=True)
     ctxp.write_text(json.dumps({"asof": D0, "bars": {
         A: [{"ts": D0, "close": 10.0}], B: [{"ts": D0, "close": float(ctx_b)}]}}))
+    rp = base / "state" / "registry.json"
+    if registry is None:
+        if rp.exists():
+            rp.unlink()
+    else:
+        rp.write_text(json.dumps(registry))
     # 账本 trading_day 走 replay 的 day-open 事件（合成账本没有 → 取最后事件日兜底）
-    old = (P.BASE, P._raw_close_map)
+    old = (P.BASE, P._raw_close_map, C.get_engine_cls)
     P.BASE = str(base)
     if raw is not None:
         P._raw_close_map = lambda asof, syms: dict(raw)
+    C.get_engine_cls = lambda: RecordingEngine
+    FEED_LOG.clear()
     try:
-        return P.sim_one("sig_t", D0, scale, day)
+        return P.sim_one("sig_t", asof, scale, day)
     finally:
-        P.BASE, P._raw_close_map = old
+        P.BASE, P._raw_close_map, C.get_engine_cls = old
 
 
 def main():
@@ -118,13 +135,50 @@ def main():
         # want_qty 更多 → 现金用得多；后复权兜底会**少买少用现金**，把真实现金需求低估。
         assert r3["cash_end"] < r4["cash_end"], (r3["cash_end"], r4["cash_end"])
         assert r3["ok"] and r4["ok"], (r3, r4)
+        # F 基价只快照一次（a1de mail#4982 P1）：B 的价只能走 raw 兜底（无 marks），bar1 收盘后
+        # 引擎按 bar1 价挂出 ref_price=基价×scale 的 open 单；旧实现 bar2 再走「挂单 ref_price」
+        # 那路 → 基价×scale²（复利）。现在两根 bar 的价必须同基价。
+        # （scale=2.0 时 B 从 20 跳到 40，超出 2% 追价带 → 买单不成交、日终过期，ok=False 属正常；
+        #   这里要验的只是「两根 bar 同基价」，不是成交。）
+        r5 = run_sim(td, scale=2.0, raw={B: 20.0}, ctx_b=21.0)
+        assert not r5["negative_cash"] and r5["min_cash"] >= 0, r5
+        assert len(FEED_LOG) == 2, FEED_LOG
+        by_ts = [{sym: px for sym, _ts, px in batch} for batch in FEED_LOG]
+        assert by_ts[0] == by_ts[1], (FEED_LOG[0], FEED_LOG[1])
+        assert by_ts[0][B] == 40.0, by_ts[0]          # 基价 20 × scale 2.0，只乘一次
+        assert r5["price_from_cache_bars"] == [B] and r5["ctx_fallback_syms"] == [], r5
+        # scale=1.0 时同口径：两根 bar 同价（与改动前逐位相同）
+        r6 = run_sim(td, scale=1.0, raw={B: 20.0}, ctx_b=21.0)
+        assert {sym: px for sym, _ts, px in FEED_LOG[0]} == {sym: px for sym, _ts, px in FEED_LOG[1]}
+        assert r6["cash_end"] == r3["cash_end"] and r6["fills"] == r3["fills"], (r6, r3)
+        # G 实盘喂价分桶 + asof 来源（4741 mail#4914 提醒1/2）
+        g1 = run_sim(td, registry={"t": {"present": False, "target_portfolio": {B: 0.5}}})
+        assert g1["present"] is False and g1["intraday_fed"] is False and g1["asof_source"] == "arg", g1
+        assert "退市账本" in g1["note"], g1
+        g2 = run_sim(td, registry={"t": {"present": True, "target_portfolio": {}}})
+        assert g2["present"] is True and g2["intraday_fed"] is False and "无 target_portfolio" in g2["note"], g2
+        g3 = run_sim(td, registry={"t": {"present": True, "target_portfolio": {B: 0.5}}})
+        assert g3["present"] is True and g3["intraday_fed"] is True and not g3.get("note"), g3
+        g4 = run_sim(td, registry={"other": {"present": True, "target_portfolio": {B: 0.5}}})
+        assert g4["present"] is None and g4["intraday_fed"] is None and "registry 无此信号" in g4["note"], g4
+        # 合成账本没有 CONFIG day-open 事件 → asof 缺省时落到「最后一条事件的墙钟日期」，
+        # 标 asof_source=last_event（生产账本有 day-open，走 trading_day）。来源必须可见。
+        g5 = run_sim(td, asof=None)
+        assert g5["asof_source"] == "last_event" and len(g5["asof"]) == 10, g5
         print(json.dumps({"ok": True, "case_A": {k: r[k] for k in (
             "day", "cash_end", "min_cash", "fills", "day_closed")},
             "scales": [0.5, 2.0],
             "case_C_raw": {k: r3[k] for k in ("price_from_cache_bars", "ctx_fallback_syms",
                                               "cash_end", "fills")},
             "case_C_ctx": {k: r4[k] for k in ("price_from_cache_bars", "ctx_fallback_syms",
-                                              "cash_end", "fills")}}, ensure_ascii=False))
+                                              "cash_end", "fills")},
+            "case_F_scale2": {"bars": FEED_LOG and by_ts[0], "cash_end": r5["cash_end"],
+                              "fills": r5["fills"]},
+            "case_G_buckets": {"retired": [g1["present"], g1["intraday_fed"]],
+                               "no_target": [g2["present"], g2["intraday_fed"]],
+                               "fed": [g3["present"], g3["intraday_fed"]],
+                               "unknown": [g4["present"], g4["intraday_fed"]],
+                               "asof_source": g5["asof_source"]}}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

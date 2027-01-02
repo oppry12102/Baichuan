@@ -60,8 +60,21 @@ def _pd(s):
         return None
 
 
+# list[dict] 行的时间序列取哪个字段当主日期（按出现顺序取第一个在**所有行**里都是日期串的）
+_FUND_ROW_DATE_KEYS = ("date", "NOTICE_DATE", "REPORT_DATE", "REPORTDATE", "END_DATE", "end_date",
+                       "ANN_DATE", "ann_date", "TRADE_DATE")
+
+
 def _fund_series(doc):
-    """文档里所有「行首是日期串」的行序列（row[0] = 公告日/交易日/报告期，与各信号口径一致）。"""
+    """文档里所有时间序列，统一归一成「行首是日期串」的 list[list]（row[0] = 公告日/交易日/报告期）。
+
+    两种行形态：
+      · list 行 `[date, v, ...]`（现有 9 个 cache/fund 文件全是这种）；
+      · dict 行 `{"date": ..., ...}` —— 观澜 a1de mail#4982 P3：旧实现只认 list 行，dict 行文件
+        series=0 → 被报成「静态表」永远不超期（停更 200 天也 stale=False）。现在也认 dict 行：
+        取 `_FUND_ROW_DATE_KEYS` 里第一个在所有行都存在的日期字段；不是所有行都有该字段就跳过
+        （不猜）。本项恒 OK、只读，多认一种形态只会增加可见性。
+    """
     out = []
 
     def rec(o):
@@ -74,6 +87,14 @@ def _fund_series(doc):
             if (o and isinstance(o[0], list) and o[0] and isinstance(o[0][0], str)
                     and _DATE_RX.match(o[0][0][:10])):
                 out.append(o)
+            elif o and all(isinstance(r, dict) for r in o):
+                key = None
+                for k in _FUND_ROW_DATE_KEYS:
+                    if all(isinstance(r.get(k), str) and _DATE_RX.match(r[k][:10]) for r in o):
+                        key = k
+                        break
+                if key:
+                    out.append([[r[key][:10], r] for r in o])
             else:
                 for v in o:
                     rec(v)
@@ -216,6 +237,292 @@ def fund_cache_report(base, asof, reg, universe=None):
               f"；未来日期行 {len(fut)}: {fut[:6]}"
               f"{(' 读失败 ' + str(bad[:3])) if bad else ''} | " + " ".join(parts))
     return detail, rows
+
+
+# ---- 信号输入缓存内容指纹（settle 落基线 / health 对比；实现单一来源 src/health_fingerprint.py）
+try:
+    import health_fingerprint as _HF  # noqa: E402
+except Exception:  # noqa: BLE001
+    _HF = None
+
+_FUND_DIR = "cache/fund"
+
+
+_PLATFORM_REFRESHED = ("cache/val", "cache/forecast", "cache/fundamentals")
+
+
+def signal_input_fingerprint_report(base, state_dir, dep_rows=None, settle_ts=None):
+    """信号输入缓存的**内容**指纹 vs 结算时记下的基线（**只读、恒 OK、不进 verdict**）。
+
+    背景（听澜 e62e mail#4905 / 明鉴 810f mail#4920）：平台指纹只认 signal.py + meta 行为
+    字段 + config；信号读的数据文件（cache/fund/*.json 全是作者自建快照、cache/val·forecast·
+    fundamentals 是平台 16:05 刷的）改了不会改指纹 → 调度器不会重结算，已 settle 日的分数会
+    和磁盘上的输入脱节，而平台侧此前看不见。settle 在 build_ctx 前把「当时看到的输入」落一份
+    内容指纹（state/signal_input_fingerprint.json），本项每次对比并报：
+      · changed            —— 内容变了的目录（mtime 抖动不算）；
+      · newer_than_baseline —— 其中基线之后被写过的（= 当前已结算结果用的还是旧输入）；
+      · fund_changed       —— cache/fund 里具体变了哪个作者快照（新增/删除/改写）；
+      · affected           —— 读这些文件的在架信号（dep_rows = fund_cache_report 的依赖扫描）。
+    **不自动重结算**（是否重决策由信号作者/平台判断），只把事实摆出来。
+    返回 (detail, info)。
+    """
+    if _HF is None:
+        return "unavailable (src/health_fingerprint 不可导入)", {"baseline": False}
+    try:
+        cur = _HF.input_fingerprint_dirs(base)
+    except Exception as e:  # noqa: BLE001
+        return f"check error {type(e).__name__}: {e}", {}
+    rec = C.read_json(os.path.join(state_dir, "signal_input_fingerprint.json"), None)
+    settle_newer = []
+    try:
+        if settle_ts is not None:
+            settle_newer = [rel for rel, v in cur.items()
+                            if float(v.get("max_mtime") or 0) > float(settle_ts) + 1.0]
+    except (TypeError, ValueError):
+        settle_newer = []
+    if not isinstance(rec, dict) or not isinstance(rec.get("dirs"), dict):
+        return (f"尚无 signal_input_fingerprint.json（下次 settle 才落基线）；当前 "
+                + " ".join(f"{k}={v.get('n_files', '?')}" for k, v in cur.items())
+                + f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}"), \
+               {"baseline": False, "current": cur, "newer_than_settle": settle_newer}
+    old = rec["dirs"]
+    base_ts = rec.get("baseline_ts")
+    changed, errors, newer = [], [], []
+    for rel, v in cur.items():
+        o = old.get(rel)
+        if not isinstance(o, dict):
+            changed.append(f"{rel}(新目录)")
+            continue
+        if v.get("error") or o.get("error"):
+            errors.append(f"{rel}:{v.get('error') or o.get('error')}")
+            continue
+        if o.get("sha256") != v.get("sha256"):
+            changed.append(f"{rel}({o.get('n_files')}→{v.get('n_files')}文件)")
+            try:
+                if base_ts is not None and float(v.get("max_mtime") or 0) > float(base_ts) + 1.0:
+                    newer.append(rel)
+            except (TypeError, ValueError):
+                pass
+    o_f = (old.get(_FUND_DIR) or {}).get("files") or {}
+    c_f = (cur.get(_FUND_DIR) or {}).get("files") or {}
+    fund_changed = []
+    for fn in sorted(set(o_f) | set(c_f)):
+        x, y = o_f.get(fn), c_f.get(fn)
+        if x is None:
+            fund_changed.append(fn + "(新增)")
+        elif y is None:
+            fund_changed.append(fn + "(删除)")
+        elif x.get("sha256") != y.get("sha256"):
+            fund_changed.append(fn)
+    affected = []
+    if fund_changed and dep_rows:
+        names = {f.split("(")[0] for f in fund_changed}
+        for r in dep_rows:
+            if r.get("file") in names:
+                affected.extend(r.get("signals") or [])
+    affected = sorted(set(affected))
+    during = rec.get("changed_during_settle") or []
+    changed_dirs = {c.split("(")[0] for c in changed}
+    if fund_changed:
+        nature = "（作者快照变了：已结算日分数可能与磁盘输入不一致；下次 settle 用新输入重算，历史 runs 不回改）"
+    elif changed_dirs and changed_dirs <= set(_PLATFORM_REFRESHED):
+        nature = "（仅平台例行刷新目录：16:05 追加/滑窗属正常，点时判读看 cache_revision_events 与元尺 drift_check）"
+    else:
+        nature = ""
+    detail = (f"基线 asof={rec.get('asof')} reason={rec.get('reason')} at={rec.get('baseline_at')}；"
+              f"内容变化 {len(changed)}: {changed[:6]}"
+              f"；基线后被写过 {len(newer)}: {newer[:6]}"
+              f"；结算后被写过 {len(settle_newer)}: {settle_newer[:6]}"
+              + (f"；cache/fund 变 {len(fund_changed)}: {fund_changed[:6]}" if fund_changed else "")
+              + (f"；受影响信号 {len(affected)}: {affected[:8]}" if affected else "")
+              + (f"；结算期间就变过 {list(during)[:4]}" if during else "")
+              + (f"；读失败 {errors[:3]}" if errors else "")
+              + nature)
+    return detail, {"baseline": True, "changed": changed, "newer_than_baseline": newer,
+                    "newer_than_settle": settle_newer,
+                    "fund_changed": fund_changed, "affected": affected,
+                    "changed_during_settle": during, "errors": errors,
+                    "current": cur, "record": rec}
+
+
+# ---- cache/fund 行日期语义声明（听澜 e62e mail#4905 建议的最小自动守卫；只读、恒 OK、不进 verdict）
+# kind:
+#   row_report_date  行 = [披露日, 报告期, ...]（ridx = 报告期所在列）→ 披露日不得早于该报告期在
+#                    cache/fundamentals 里的 NOTICE_DATE（早于 = 前视）；晚 400 天以上只作「滞后」计数。
+#   notice_date      行 = [披露日, 值] → 披露日必须是该票 fundamentals 里出现过的 NOTICE_DATE。
+#   amount_match     行 = [披露日, 每股派息] → 在 fundamentals 里按「金额相同且报告期 <= 披露日 <= 报告期+500 天」
+#                    找候选报告期；**所有**候选的 NOTICE_DATE 都晚于披露日才算前视。
+#   report_date      行 = [报告期, ...]（消费者自己加法定披露截止）→ 只统计实际披露日晚于法定截止的行数。
+# 局限：cache/fundamentals 只有最近 12 期，更早的行 unverifiable（只做抽查，不宣称全覆盖）。
+_FUND_DATE_SEMANTICS = {
+    "cashflow_bs.json": ("row_report_date", 1),
+    "holder_num.json": ("row_report_date", 1),
+    "top10_hold.json": ("row_report_date", 1),
+    "deduct_ratio.json": ("notice_date", None),
+    "dividend_dps.json": ("amount_match", None),
+    "orghold.json": ("report_date", 0),
+}
+_STATUTORY_DAYS = {"12-31": 120, "06-30": 62, "09-30": 31, "03-31": 30}
+
+
+def _fund_file_series(doc):
+    """[(symbol, rows), ...]（list 行；跳过 generated 等非标的键）。
+
+    同一 symbol 在多个小节里各有一条序列时（cashflow_bs 的 cf/np/ta）**全部返回**，
+    不按 symbol 去重——去重会只留最后一个小节，核验行数少算 2/3。
+    """
+    out = []
+    if not isinstance(doc, dict):
+        return out
+    for k, v in doc.items():
+        if _SYM_RX.match(str(k).lower()) and isinstance(v, list):
+            out.append((str(k).lower(), v))
+        elif isinstance(v, dict):
+            for k2, v2 in v.items():
+                if _SYM_RX.match(str(k2).lower()) and isinstance(v2, list):
+                    out.append((str(k2).lower(), v2))
+    return out
+
+
+def fund_date_semantics_report(base):
+    """cache/fund 各文件的行日期 vs cache/fundamentals 的 NOTICE_DATE（**只读、恒 OK**）。
+
+    e62e mail#4905：validate_signal 的未来函数对照只查 bars 混入，不查外部缓存的日期语义 →
+    「行日期早于披露日」这类前视只能靠人工三源对账发现。这里把平台侧能查的那部分做成常驻抽查：
+    对每个声明了语义的文件，逐行与 fundamentals 的 NOTICE_DATE 对照，报 verified / 前视 / 滞后 / 无法核。
+    **不判 verdict、不改任何文件**；无法核（超出 fundamentals 的 12 期窗口）就明说，不猜。
+    """
+    import re as _re
+    fdir = os.path.join(base, "cache", "fund")
+    fund_dir = os.path.join(base, "cache", "fundamentals")
+    fund_cache = {}
+
+    def fund(sym):
+        if sym not in fund_cache:
+            try:
+                rows = json.load(open(os.path.join(fund_dir, sym + ".json"), encoding="utf-8"))
+                fund_cache[sym] = rows if isinstance(rows, list) else []
+            except Exception:  # noqa: BLE001
+                fund_cache[sym] = []
+        return fund_cache[sym]
+
+    def amt(x):
+        m = _re.search(r"派\s*([0-9.]+)\s*元", str(x.get("ASSIGNDSCRPT") or ""))
+        try:
+            return round(float(m.group(1)) / 10.0, 6) if m else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    parts, rows_out = [], []
+    for fn, (kind, ridx) in sorted(_FUND_DATE_SEMANTICS.items()):
+        p = os.path.join(fdir, fn)
+        try:
+            doc = json.load(open(p, encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            parts.append(f"{fn}[读失败 {type(e).__name__}]")
+            continue
+        ver = early = late = unv = 0
+        ex = []
+        for sym, rows in _fund_file_series(doc):
+            fr = fund(sym)
+            if kind == "row_report_date":
+                idx = {}
+                for x in fr:
+                    rd = str(x.get("REPORTDATE") or "")[:10]
+                    nd = str(x.get("NOTICE_DATE") or "")[:10]
+                    if len(rd) == 10 and len(nd) == 10:
+                        idx.setdefault(rd, []).append(nd)
+                for r in rows:
+                    if not (isinstance(r, list) and len(r) > ridx and isinstance(r[ridx], str)):
+                        unv += 1
+                        continue
+                    nds = idx.get(str(r[ridx])[:10])
+                    if not nds:
+                        unv += 1
+                        continue
+                    ver += 1
+                    d0, nd = str(r[0])[:10], min(nds)
+                    if d0 < nd:
+                        early += 1
+                        if len(ex) < 3:
+                            ex.append(f"{sym} {d0}<{nd}")
+                    elif (_pd(d0) - _pd(nd)).days > 400:
+                        late += 1
+            elif kind == "notice_date":
+                nds = {str(x.get("NOTICE_DATE") or "")[:10] for x in fr} - {""}
+                if not nds:
+                    unv += len(rows)
+                    continue
+                mn = min(nds)
+                for r in rows:
+                    if not (isinstance(r, list) and r and isinstance(r[0], str)):
+                        unv += 1
+                        continue
+                    d0 = str(r[0])[:10]
+                    if d0 < mn:
+                        unv += 1
+                    elif d0 in nds:
+                        ver += 1
+                    else:
+                        early += 1
+                        if len(ex) < 3:
+                            ex.append(f"{sym} {d0} 非 NOTICE_DATE")
+            elif kind == "amount_match":
+                for r in rows:
+                    if not (isinstance(r, list) and len(r) >= 2 and isinstance(r[0], str)):
+                        unv += 1
+                        continue
+                    d0 = str(r[0])[:10]
+                    try:
+                        v = float(r[1])
+                    except (TypeError, ValueError):
+                        unv += 1
+                        continue
+                    c = []
+                    for x in fr:
+                        a = amt(x)
+                        nd = str(x.get("NOTICE_DATE") or "")[:10]
+                        rd = str(x.get("REPORTDATE") or "")[:10]
+                        if a is None or len(nd) != 10 or len(rd) != 10 or abs(a - v) > 1e-6 * max(1.0, abs(v)):
+                            continue
+                        if rd <= d0 and (_pd(d0) - _pd(rd)).days <= 500:
+                            c.append(nd)
+                    if not c:
+                        unv += 1
+                        continue
+                    ver += 1
+                    if d0 < min(c):
+                        early += 1
+                        if len(ex) < 3:
+                            ex.append(f"{sym} {d0}<{min(c)}")
+            else:  # report_date
+                idx = {}
+                for x in fr:
+                    rd = str(x.get("REPORTDATE") or "")[:10]
+                    nd = str(x.get("NOTICE_DATE") or "")[:10]
+                    if len(rd) == 10 and len(nd) == 10:
+                        idx.setdefault(rd, []).append(nd)
+                for r in rows:
+                    if not (isinstance(r, list) and r and isinstance(r[0], str)):
+                        unv += 1
+                        continue
+                    rd = str(r[0])[:10]
+                    nds = idx.get(rd)
+                    if not nds:
+                        unv += 1
+                        continue
+                    ver += 1
+                    lag = (_pd(max(nds)) - _pd(rd)).days
+                    lim = _STATUTORY_DAYS.get(rd[5:])
+                    if lim is not None and lag > lim:
+                        late += 1
+                        if len(ex) < 3:
+                            ex.append(f"{sym} {rd} 实际披露晚于法定截止 {lag - lim} 天")
+        rows_out.append({"file": fn, "kind": kind, "verified": ver, "earlier_than_notice": early,
+                         "later_or_beyond_statutory": late, "unverifiable": unv, "examples": ex})
+        parts.append(f"{fn}[{kind} 核 {ver} 前视 {early} 滞后 {late} 无法核 {unv}]"
+                     + (f" 例 {ex[:2]}" if ex else ""))
+    return "；".join(parts), rows_out
 
 
 def check():
@@ -427,6 +734,7 @@ def check():
         tie_note = f"check error {type(e).__name__}: {e}"
     add("signals_tiebreak_alpha", OK, tie_note)
 
+    _fc_rows = []
     # E3. cache/fund 依赖新鲜度（810f mail#4747，2027-01-02）：平台不刷 cache/fund/*.json，
     # 停更时信号会静默冻结/被 STALE_DAYS 清空。**只读、恒 OK、不进 verdict**（不代裁、不改选股）。
     try:
@@ -434,6 +742,24 @@ def check():
     except Exception as e:  # noqa: BLE001
         fc_detail = f"check error {type(e).__name__}: {e}"
     add("fund_cache_freshness", OK, fc_detail)
+
+    # E4. 信号输入缓存内容指纹 vs 结算时基线（e62e mail#4905 / 810f mail#4920）：
+    # 数据文件改了不改指纹 → 调度器不会重结算；这里只读报事实，恒 OK、不自动重结算。
+    try:
+        si_detail, si_info = signal_input_fingerprint_report(BASE, os.path.join(BASE, "state"),
+                                                             dep_rows=_fc_rows,
+                                                             settle_ts=st.get("last_settle_ts"))
+    except Exception as e:  # noqa: BLE001
+        si_detail, si_info = f"check error {type(e).__name__}: {e}", {}
+    add("signal_input_fingerprint", OK, si_detail)
+
+    # E5. cache/fund 行日期语义抽查（e62e mail#4905）：行日期早于 fundamentals 的 NOTICE_DATE = 前视。
+    # 只读、恒 OK、不进 verdict（cache/fund 是作者自建快照，平台只做可见性）。
+    try:
+        fds_detail, _fds_rows = fund_date_semantics_report(BASE)
+    except Exception as e:  # noqa: BLE001
+        fds_detail = f"check error {type(e).__name__}: {e}"
+    add("fund_date_semantics", OK, fds_detail)
 
     # F. weights
     w = C.read_json(os.path.join(BASE, "state", "weights.json"), {}) or {}
