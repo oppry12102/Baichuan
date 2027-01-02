@@ -1025,14 +1025,15 @@ def ensure_bars(symbols, need_start, end, cfg=None, force=False, allow_net=True,
     # 改成也照样原子重写（回归测试因此触碰生产 state 的 mtime）。只为真变了的键落盘。
     # 读—改—写放进跨进程锁并在锁内重读：否则引擎与研究工具并发跑时，后写的一方会把
     # 先写一方刚记的取数记录整份盖掉（e62e mail#5158：07:54 那批的 flog 条目就是这么丢的）。
-    with _bars_file_lock():
-        disk_log = _fetch_log()
-        changed = False
-        for s in syms:
-            if s in flog and flog.get(s) != flog0.get(s):
-                disk_log[s] = flog[s]
-                changed = True
-        if changed:
+    # 没真变就不取锁（allow_net=False 的路径什么都不写）：既不与研究工具抢全局锁，
+    # 也不在生产 state 里留下空的锁文件（回归测试的「零生产写」口径）。
+    dirty = any(s in flog and flog.get(s) != flog0.get(s) for s in syms)
+    if dirty:
+        with _bars_file_lock():
+            disk_log = _fetch_log()
+            for s in syms:
+                if s in flog and flog.get(s) != flog0.get(s):
+                    disk_log[s] = flog[s]
             _save_fetch_log(disk_log)
     events = [dict(event, symbol=sym) for sym, changes in changes_by_sym.items()
               for event in changes]
