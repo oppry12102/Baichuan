@@ -913,8 +913,10 @@ def _history_floor(need_start, cfg=None):
     （sh000300 一天 470 根换源、再换回来）。把判定改成与「首个可达交易日」比，缓存已从
     首个交易日开始的标的就只走 12 天尾部增量，不再整表重抓。
     - 指数日历取不到（空/缺 need_start 附近）→ 返回 need_start（保持旧行为：宁可多抓，不少抓）。
-    - 晚上市标的（IPO 晚于 need_start）：min(local)=上市日 > 首个交易日 → 仍按旧逻辑整表核一次
-      （12 小时内 flog 同 end 不重复抓），不在本轮改动范围。
+    - 晚上市标的（IPO 晚于 need_start）：min(local)=上市日 > 首个交易日。整表抓取后若两源并集
+      最早日 == 本地最早日（= 上市首日）→ 在 flog 记 first_day（_confirmed_first_day），
+      之后 `_update_one_symbol` 的下界取 max(floor, first_day)，只走 12 天尾部增量
+      （e62e mail#5453：残余 70/200 只每晚整表重抓）。
     """
     if not need_start:
         return need_start
@@ -937,15 +939,50 @@ def _history_floor(need_start, cfg=None):
     return floor
 
 
+def _confirmed_first_day(raw, local_min, errors):
+    """整表抓取后能否确认「本地最早日 = 远端可达最早日」（= 上市首日），可则返回该日；否则 None。
+
+    凭据（e62e mail#5453 ∈ round86f 复核）：整表窗口 [need_start, end] 抓完之后，两源并集里
+    最早的日期就是不晚于本地最早日；若远端最早的 ≥ 本地最早（即谁也没见过更早的日线），
+    说明该标的就是这一天上市的 → 记下来，以后只走 12 天尾部增量。
+    - 有「可疑失败」（非 404 的抓取错误，如 TimeoutError）→ 不确定远端是否还有更早数据 → 不确认。
+      d093 对次新股常返回 404（该源本来就没这只），不算可疑。
+    """
+    rdays = set(raw.get("mkt") or {}) | set(raw.get("d093") or {})
+    if not rdays or not local_min:
+        return None
+    errs = errors or {}
+    for src, err in errs.items():
+        if not err:
+            continue
+        if "404" in str(err):
+            continue
+        return None
+    rmin = min(rdays)
+    # 合并后 local_min ≤ rmin 恒成立（本地是本地∪远端的并集）；两者不等 = 远端本轮没给到
+    # 本地已有的最早日（缺段/截断）→ 不确定，不确认。
+    if rmin != str(local_min):
+        return None
+    return str(local_min)
+
+
 def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, fetch_log=None,
                        changes_sink=None, allow_sina_fill=True):
     local = dict(load_local_bars(sym))
     flog = fetch_log if fetch_log is not None else _fetch_log()
+    floor = str(_history_floor(need_start, cfg))
+    old_fd = (flog.get(sym) or {}).get("first_day")
+    # 下界：首个交易日，或已确认的上市首日（晚上市标的）。本地最早日晚于它 → 本地缺早期数据 → 整表重抓修复；
+    # 等于它 → 已从上市首日起有数据，只走 12 天尾部增量（e62e mail#5453：70/200 只 nightly 整表重抓的残余）。
+    limit = max(floor, str(old_fd)) if old_fd else floor
     req_start = None
+    full_branch = False
     if not local:
         req_start = need_start
-    elif min(local) > _history_floor(need_start, cfg):
+        full_branch = True
+    elif min(local) > limit:
         req_start = need_start
+        full_branch = True
     else:
         last_d = max(local)
         if last_d < end:
@@ -963,6 +1000,7 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
             # 单票瞬断，用未收敛的新浪 15:00 聚合覆盖本地官方 mkt/d093。
             cache_events = []
             sina_fills = []
+            new_fd = None
             now_iso = C.now_bj().isoformat()
             # 网络取数在锁外；「读盘→合并→落盘」整段放进跨进程锁，且**在锁内重新读盘**：
             # 取数期间别的进程可能已经写过这个文件，用取数前的快照合并会丢它的更新
@@ -1023,17 +1061,26 @@ def _update_one_symbol(sym, need_start, end, cfg, force=False, allow_net=True, f
                                       if e.get("kind") not in ("refresh", "same_value_source_change")])
                 for e in cache_events:
                     e["_journaled"] = True
-            if allow_sina_fill or new_bars or cache_events:
-                flog[sym] = {"end": end, "ts": time.time(), "src": src,
-                             "errors": summary.get("errors") or {},
-                             # 保留既有尾部 src；本批变更另在 cache_sources_delta 中可见。
-                             "cache_sources": {k: local[k].get("src") for k in sorted(new_bars)
-                                               if k in local},
-                             "cache_sources_delta": {str(e.get("day")): {
-                                 "from": e.get("from_src"), "to": e.get("to_src"),
-                                 "kind": e.get("kind")} for e in cache_events},
-                             "sina_fills": sina_fills,
-                             "cache_changes": [_strip_internal(e) for e in cache_events]}
+                # 整表抓取后确认「本地最早日 = 上市首日」（e62e mail#5453 follow-up）：
+                # 以后下界取 max(floor, first_day)，该标的只走 12 天尾部增量，不再每晚整表重抓。
+                _lmin = min(local) if local else None
+                new_fd = (_confirmed_first_day(raw, _lmin, summary.get("errors") or {})
+                          if (full_branch and _lmin and _lmin > floor) else None)
+            if allow_sina_fill or new_bars or cache_events or new_fd:
+                entry = {"end": end, "ts": time.time(), "src": src,
+                         "errors": summary.get("errors") or {},
+                         # 保留既有尾部 src；本批变更另在 cache_sources_delta 中可见。
+                         "cache_sources": {k: local[k].get("src") for k in sorted(new_bars)
+                                           if k in local},
+                         "cache_sources_delta": {str(e.get("day")): {
+                             "from": e.get("from_src"), "to": e.get("to_src"),
+                             "kind": e.get("kind")} for e in cache_events},
+                         "sina_fills": sina_fills,
+                         "cache_changes": [_strip_internal(e) for e in cache_events]}
+                keep_fd = new_fd or old_fd
+                if keep_fd:
+                    entry["first_day"] = str(keep_fd)
+                flog[sym] = entry
             if changes_sink is not None:
                 changes_sink[sym] = cache_events
     _LAST_FETCH.setdefault(sym, {"end": end, "raw": {}, "summary": {"selected": "local"}})
