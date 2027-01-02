@@ -1365,3 +1365,30 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 **01-04 读法（替换 §43 末段）**：锁后 journal 里历史日 d093↔mkt 的 1 分钱来回 = **d093 当批失败→恢复**的代价（行上 `batch_errors.d093` 直接可读），不是回测窗口代价；
 01-04 起整表基本消失（floor + first_day）→ 即便 d093 失败也只换 **12 天尾部内**的日子，量级从「全史」降到「≤12 天」。
 锁失效的标志仍只有「cache/bars (sym,day) 的 close/src 与 journal 末事件不一致」或「cache_changes 记了但磁盘没变」。
+
+## §45 a1de #5957 复核 e8d46cd 通过：W2 收编 V3（batch_errors 的 kind 覆盖面）+ 口径注记（2027-01-02 19:3x–19:5x CST）
+
+**复核结论**：a1de 35/35 rc=0（0 生产写）、health 32=29+原 3 WARN、19:22 后 49 BOOT/0 非 BOOT、flog 177 first_day 同备份、01-04 预演命中 0。
+
+1. **测试缺口 → W2 收编**（a1de 新发现 1，其 V3 全绿、变异 M4 rc=1）：W 只钉 source_change，`batch_errors` 在
+   `source_upgrade`（Y1：尾部日本地 d093、d093 当批空 → mkt 同值受控升级 `tail_day_source_preferred_upgrade`）与
+   `value_change`（Y2：同源 mkt→mkt 上游回改）上无回归 → M4「只挂 source_change」存活。
+   `tools/test_bars_write_lock.py` 22 → **23**：新 **W2** 收编 Y1/Y2 + Z1/Z2 正常批对照（不带 batch_errors）；
+   变异 M4（`in ("source_change",)`）→ W2 **rc=1**（本口实跑）。
+   两条路径在 d093 空批下**真实可达**：生产 01-01 23:36 sh600011 / 23:36 sh600276 / 23:44 sh601166 三批正是
+   「历史日 source_change + end 日 source_upgrade 同秒」混合签名。**生产代码无需改**（两路径原本就正确附）。
+2. **口径注记（不改成结论）**：§44 evidence 的 `n_batches_multi_day=4` = 「同 (sym, at) 有 **≥2 个历史日**
+   source_change d093→mkt」：sh600031@17:08:32(5 天)、sh600025@17:08:40(2 天)、sh600031@07:54:09(5)、sh600031@12:53:55(5)
+   —— 其中 17:08:32 / 17:08:40 两批**同时**带 end 日 `source_upgrade`（2026-12-10），另两批只有历史日。
+   a1de 的 **9 批** = 同 (sym, at) **d093→mkt 总行数（source_change + source_upgrade）≥2**：上面 4 批 +
+   另 5 批「1 历史日 source_change + end 日 source_upgrade」混合签名（sh600188@17:08:25、sh600276@17:08:27、
+   sh600276@23:36:49、sh600011@23:36:51、sh601166@23:44:21）→ 4 + 5 = **9**。两种计数都对、只是口径不同；
+   §44/§45 写「4 批」处读作「≥2 历史日 source_change 的 4 批」，总量按 (sym,at) 口径 = 9 批。机制同（d093 当批空）。
+3. **01-04 暴露量化（本口独立复算，与 a1de 1,453 一致但拆分更细）**：窗口 [2026-12-19, 2027-01-04]、`cache/bars` 现 src=d093：
+   - 非指数 universe 200 只 → **199 只**有 d093 行（sh688801 次新、d093 404，全程 0 行）、共 **1,446 行**（12-21…12-29 各 199、12-30 53）；
+   - 指数 sh000300 → **7 行**（12-21…12-29）；合计 **1,453 行 / 200 只**（a1de 的「200 只」= 199 成分 + 指数）。
+   若 01-04 settle 时 raw.d093 空：最多 ~1,446 行 d093→mkt（异值进 journal 带 `batch_errors.d093`，同值进 same_value 不进），
+   d093 恢复后换回；**不是锁失效**。首个真实 `batch_errors` 生产实例 = 01-04 settle。
+4. **低（仅记）**：`cfg.data.parallel_history_refresh=false` 时 `include_d093=False` → raw.d093 恒空、无 error →
+   `_confirmed_first_day` 恒 None → first_day 永不确认、每晚整表（保守但低效，行为安全）；已在 docstring 写明。当前 True。
+   M6（不过滤空串）、M7（静默空判定挪到 rmin 比较之后）均等价存活，预期。

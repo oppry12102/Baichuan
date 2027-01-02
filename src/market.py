@@ -985,6 +985,9 @@ def _confirmed_first_day(raw, local_min, errors):
       d093 对次新股常返回 404（该源本来就没这只），不算可疑。
     - 任一官方源静默空（有响应但 0 行、无 error）→ 不确认（a1de mail#5901 ④）：d093 是历史优先源，
       它缺席时 rmin 只是 mkt 的最早日，「两源可达最早日」名不副实。
+    - 若 cfg.data.parallel_history_refresh=false（调用方 include_d093=False，d093 根本不抓）→ raw.d093 恒空、
+      无 error → 本函数恒返回 None：first_day 永不确认、每晚整表（保守但低效，行为安全）。
+      a1de mail#5957 F 仅记录；当前配置 True，线上可达。
     """
     rdays = set(raw.get("mkt") or {}) | set(raw.get("d093") or {})
     if not rdays or not local_min:

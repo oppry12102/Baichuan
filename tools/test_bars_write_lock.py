@@ -42,6 +42,11 @@ journal 07:54:07 记 d093→mkt 47.05，cache 现值却是 d093/47.04，之后 j
   W **触发源=d093 当批空**（a1de mail#5901）：raw.d093 空（errors.d093=TimeoutError）→ 窗口内**多日同秒** d093→mkt
     （生产 07:54 形态；end 逻辑做不到）→ 每行带 batch_errors → d093 恢复后换回 → journal 两段都可见、磁盘==journal 末行；
     正常批（errors 空）的行**不带** batch_errors（零字节）。
+  W2 **batch_errors 的 kind 覆盖面**（a1de mail#5957 C 收编其 V3；W 只钉 source_change，M4「只挂 source_change」会存活）：
+    Y1 尾部日（end）本地 src=d093、d093 当批空 → mkt 同值受控升级（tail_day_source_preferred_upgrade）→ source_upgrade 带 batch_errors；
+       （生产 01-01 23:36 sh600011 / 23:36 sh600276 / 23:44 sh601166 三批 = 「历史日 source_change + end 日 source_upgrade 同秒」混合签名）
+    Y2 同源 mkt→mkt 上游回改值（d093 当批空）→ value_change 带 batch_errors；
+    Z1/Z2 对照：正常批（errors 空）下同两条路径**不带** batch_errors。
 隔离 tempdir，零生产读写、无网络。
 """
 import contextlib
@@ -776,6 +781,74 @@ def test_w_d093_empty_batch_multi_day_flip_then_restore():
     return {"flip": got, "restore": got2, "journal_rows": len(j)}
 
 
+def test_w2_batch_errors_kinds_source_upgrade_and_value_change():
+    """a1de mail#5957 C（其 V3 收编）：W 只钉 source_change；batch_errors 在另外两种可达 kind 上也要带。
+
+    M4（batch_errors 只挂 source_change）在 W+X/X2 下存活 → 本用例必 rc=1 抓住：
+      Y1 尾部日本地 d093、d093 当批空 → mkt 同值受控升级 source_upgrade（tail_day_source_preferred_upgrade）；
+      Y2 同源 mkt→mkt 上游回改值 value_change（d093 当批空）；
+      Z1/Z2 正常批（errors 空）同两条路径不带 batch_errors（零字节）。
+    两条路径在 d093 空批下真实可达（生产 01-01 23:36 sh600011 / 23:36 sh600276 / 23:44 sh601166 即 Y1 型混合签名）。
+    """
+    H1, END = "2099-01-05", "2099-01-20"
+    ERR = {"d093": "TimeoutError: timed out"}
+
+    def _run(td, local, raw_mkt, raw_d093, errors):
+        _fresh(td)
+        C.BASE = td
+        M.save_local_bars(SYM, local)
+        old = M.fetch_remote_pair
+        try:
+            def fetch(sym, start, end_, cfg=None, timeout=20, include_d093=True):
+                merged = M._merge_source_maps(raw_mkt, raw_d093, "mkt", "d093", end_)
+                return merged, {"selected": "mkt" if not raw_d093 else "d093+mkt", "errors": errors}, \
+                       {"mkt": raw_mkt, "d093": raw_d093}
+            M.fetch_remote_pair = fetch
+            flog = {}
+            M._update_one_symbol(SYM, "2099-01-01", END, CFG, force=True, fetch_log=flog, allow_sina_fill=False)
+        finally:
+            M.fetch_remote_pair = old
+        return flog[SYM], M.load_local_bars(SYM, use_mem=False), _journal(td)
+
+    # Y1 尾部日 source_upgrade（d093 空，mkt 同值）
+    def y1(errors):
+        with tempfile.TemporaryDirectory(prefix="bars-lock-w2-y1-") as td:
+            local = {H1: daily(H1, 10.5, src="d093"), END: daily(END, 11.0, src="d093")}
+            raw_mkt = {H1: daily(H1, 10.5, src="mkt"), END: daily(END, 11.0, src="mkt")}
+            fl, disk, j = _run(td, local, raw_mkt, {}, errors)
+            ev = [e for e in fl["cache_changes"] if e.get("day") == END]
+            return {"kinds": [e.get("kind") for e in ev], "has_be": ["batch_errors" in e for e in ev],
+                    "journal": [(e.get("kind"), "batch_errors" in e) for e in j if e.get("day") == END],
+                    "disk_src": disk[END]["src"]}
+
+    # Y2 同源 mkt→mkt value_change
+    def y2(errors):
+        with tempfile.TemporaryDirectory(prefix="bars-lock-w2-y2-") as td:
+            local = {H1: daily(H1, 10.0, src="mkt"), END: daily(END, 11.0, src="mkt")}
+            raw_mkt = {H1: daily(H1, 10.3, src="mkt"), END: daily(END, 11.0, src="mkt")}
+            fl, disk, j = _run(td, local, raw_mkt, {}, errors)
+            ev = [e for e in fl["cache_changes"] if e.get("day") == H1]
+            return {"kinds": [e.get("kind") for e in ev], "has_be": ["batch_errors" in e for e in ev],
+                    "journal": [(e.get("kind"), "batch_errors" in e) for e in j if e.get("day") == H1]}
+
+    r_y1 = y1(ERR)
+    assert r_y1["kinds"] == ["source_upgrade"], r_y1
+    assert r_y1["has_be"] == [True], r_y1
+    assert r_y1["journal"] == [("source_upgrade", True)], r_y1
+    assert r_y1["disk_src"] == "mkt", r_y1
+    r_y2 = y2(ERR)
+    assert r_y2["kinds"] == ["value_change"], r_y2
+    assert r_y2["has_be"] == [True], r_y2
+    assert r_y2["journal"] == [("value_change", True)], r_y2
+    r_z1 = y1({})
+    assert r_z1["kinds"] == ["source_upgrade"] and r_z1["has_be"] == [False], r_z1
+    assert r_z1["journal"] == [("source_upgrade", False)], r_z1
+    r_z2 = y2({})
+    assert r_z2["kinds"] == ["value_change"] and r_z2["has_be"] == [False], r_z2
+    assert r_z2["journal"] == [("value_change", False)], r_z2
+    return {"y1": r_y1, "y2": r_y2, "z1": r_z1, "z2": r_z2}
+
+
 if __name__ == "__main__":
     res = {}
     for name, fn in (("a_value_change", test_a_value_change_is_journalled),
@@ -799,6 +872,7 @@ if __name__ == "__main__":
                      ("s_floor_not_before_need_start", test_s_floor_not_before_need_start),
                      ("t_floor_failure_not_cached", test_t_floor_read_failure_not_cached),
                      ("v_narrow_then_normal_visible", test_v_narrow_window_then_normal_window_is_visible),
-                     ("w_d093_empty_multi_day_flip", test_w_d093_empty_batch_multi_day_flip_then_restore)):
+                     ("w_d093_empty_multi_day_flip", test_w_d093_empty_batch_multi_day_flip_then_restore),
+                     ("w2_batch_errors_kinds", test_w2_batch_errors_kinds_source_upgrade_and_value_change)):
         res[name] = fn()
     print(json.dumps({"ok": True, "case": "bars_write_lock", "result": res}, ensure_ascii=False))
