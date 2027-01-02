@@ -340,14 +340,25 @@ def load_meta(sdir):
     if isinstance(raw, dict):
         return raw
     if raw not in (None, {}):        # None 视同缺文件（read_json 的默认）
-        try:
-            META_BAD.append({"dir": os.path.basename(str(sdir)), "type": type(raw).__name__})
-        except Exception:
-            pass
+        _note_meta_bad(sdir, type(raw).__name__)
     return {}
 
 
-META_BAD = []      # 非 dict meta.json 归一告警（load_meta 侧写，status 读取展示用）
+# 非 dict meta.json 归一告警：load_meta 与指纹两侧都写，进程内按 (dir, type) 去重。
+# 当前**没有生产读者**（/status 不含该字段）；盘上的坏文件由 tools/health_check.py 的
+# signals_meta_type 独立检测。留着只是给调试/探针看（a1de mail#4789 N2 订正注释）。
+META_BAD = []
+_META_BAD_SEEN = set()
+
+
+def _note_meta_bad(sdir, type_name):
+    try:
+        key = (os.path.basename(str(sdir)), str(type_name))
+        if key not in _META_BAD_SEEN:
+            _META_BAD_SEEN.add(key)
+            META_BAD.append({"dir": key[0], "type": key[1]})
+    except Exception:
+        pass
 
 
 def map_scores_to_target(scores, asof, u_set, raw_by_sym, cfg, top_n, meta=None):
@@ -726,12 +737,10 @@ def compute_signals_fingerprint(signals_map, cfg):
         if os.path.exists(mp):
             meta = C.read_json(mp, {})
             if not isinstance(meta, dict):
-                # 非 dict meta 按空 meta 进指纹（与 load_meta / settle 侧同口径，G4）
-                try:
-                    META_BAD.append({"dir": os.path.basename(os.path.dirname(mp)),
-                                     "type": type(meta).__name__})
-                except Exception:
-                    pass
+                # 非 dict meta 按空 meta 进指纹（与 load_meta / settle 侧同口径，G4）；
+                # None 视同缺文件、不记告警（与 load_meta 的 `raw not in (None, {})` 对称，N2）
+                if meta is not None:
+                    _note_meta_bad(os.path.dirname(mp), type(meta).__name__)
                 meta = {}
             h.update(json.dumps(meta_behavior_payload(meta), sort_keys=True,
                                 ensure_ascii=False, separators=(",", ":")).encode())

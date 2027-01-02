@@ -55,6 +55,19 @@ def fp(td, metas, src="# sig\nX = 1\n", cfg=None):
     return K.compute_signals_fingerprint(sigs, cfg or CFG)
 
 
+def scan_meta_keys(txt):
+    """扫源码里对信号 meta 字典的键读取（meta.get / meta[ / x.get("meta")… / x["meta"]…，
+    含 `(… or {})` 防御式写法）。"""
+    used = set(re.findall(r'(?<![A-Za-z_])meta\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+    used |= set(re.findall(
+        r'\.get\(\s*["\']meta["\']\s*\)\s*(?:or\s*\{\s*\}\s*\))?\s*'
+        r'(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+    used |= set(re.findall(
+        r'\[\s*["\']meta["\']\s*\]\s*(?:or\s*\{\s*\}\s*\))?\s*'
+        r'(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+    return used
+
+
 def main():
     base_meta = {"author": "xx", "name": "n", "thesis": "t", "top_n": 20,
                  "params": {"w": 60}, "horizon_days": 20}
@@ -98,6 +111,35 @@ def main():
         # E4 行为键写 null ≠ 键不写（a1de G1：故意不归一，防静默用默认值）
         m_null = dict(base_meta); m_null["target_exposure"] = None
         assert fp(td, {"aa__one": m_null}) != f0
+        # E5 META_BAD 告警表（a1de mail#4789 N2）：按 (dir, type) 去重、两侧对称
+        # （meta.json 内容为 null 视同缺文件，两侧都不记），且不改变指纹值。
+        _mb, _seen = list(K.META_BAD), set(K._META_BAD_SEEN)
+        try:
+            K.META_BAD.clear()
+            K._META_BAD_SEEN.clear()
+            # load_meta 侧：同一个坏文件读两次只记一条
+            assert K.load_meta(str(d_bad)) == {}
+            assert K.load_meta(str(d_bad)) == {}
+            # 指纹侧：同一个坏文件算两次也只记一条，且指纹值不变
+            assert fp(td, {"bb__nonedict": 42}) == f_empty
+            assert fp(td, {"bb__nonedict": 42}) == f_empty
+            assert [(x["dir"], x["type"]) for x in K.META_BAD] == [("dd__nonedict", "int"),
+                                                                   ("bb__nonedict", "int")], K.META_BAD
+            # meta.json 内容为 null：视同缺文件，**两侧都不记**（对称），指纹与「内容 {}」相同
+            d_null = Path(td) / "signals" / "ee__nullmeta"
+            d_null.mkdir(parents=True, exist_ok=True)
+            (d_null / "signal.py").write_text("# sig\nX = 1\n", encoding="utf-8")
+            (d_null / "meta.json").write_text("null", encoding="utf-8")
+            assert K.load_meta(str(d_null)) == {}
+            f_null = K.compute_signals_fingerprint({"ee__nullmeta": str(d_null / "signal.py")}, CFG)
+            assert f_null == K.compute_signals_fingerprint({"ee__nullmeta": str(d_null / "signal.py")}, CFG)
+            assert len(K.META_BAD) == 2, K.META_BAD
+            (d_null / "meta.json").write_text("{}", encoding="utf-8")
+            assert K.compute_signals_fingerprint({"ee__nullmeta": str(d_null / "signal.py")}, CFG) == f_null
+        finally:
+            K.META_BAD[:] = _mb
+            K._META_BAD_SEEN.clear()
+            K._META_BAD_SEEN.update(_seen)
     # D 白名单自检（只读源码）。a1de mail#4702 G2：换宽正则 + 扫全部 src/*.py
     # （minute.py 的 meta 是收盘确认元数据，显式排除），并覆盖 ent.get("meta").get("X")
     # / registry[sid].get("meta")["X"] 这类「不叫 meta 变量名」的读法。
@@ -107,12 +149,19 @@ def main():
     for p in sorted(src_dir.glob("*.py")):
         if p.name == "minute.py":
             continue
-        txt = p.read_text(encoding="utf-8")
-        used |= set(re.findall(r'(?<![A-Za-z_])meta\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
-        used |= set(re.findall(
-            r'\.get\(\s*["\']meta["\']\s*\)\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
-        used |= set(re.findall(
-            r'\[\s*["\']meta["\']\s*\]\s*(?:\.get\(|\[)\s*["\']([a-zA-Z_]+)["\']', txt))
+        used |= scan_meta_keys(p.read_text(encoding="utf-8"))
+    # D2 常驻断言（a1de mail#4789 N1）：防御式 `(x.get("meta") or {}).get("K")` /
+    # `(x["meta"] or {}).get("K")` 必须被扫到——旧正则要求 .get("meta") 后紧跟 .get/[，
+    # 中间有 `or {}` 时一条都不匹配（回退式变异证明会假绿）。
+    probe = ('a = (ent.get("meta") or {}).get("zzz_not_whitelisted")\n'
+             'b = (reg["meta"] or {}).get("yyy_not_whitelisted")\n'
+             'c = (ent.get("meta") or {}).get("top_n")\n')
+    hit = scan_meta_keys(probe)
+    assert {"zzz_not_whitelisted", "yyy_not_whitelisted", "top_n"} <= hit, hit
+    assert scan_meta_keys('d = (cfg.get("other") or {}).get("zzz_not_meta")\n') == set(), \
+        "非 meta 字典的键不应被误扫进来"
+    # 变量名只是以 meta 结尾（如 minute.py 的 minute_meta）不算信号 meta 读取
+    assert scan_meta_keys('e = minute_meta.get("close_confirmed_at")\n') == set()
     missing = sorted(used - allowed)
     assert not missing, f"src 读了 meta 键但不在指纹白名单/展示名单里: {missing}"
     print(json.dumps({"ok": True, "cases": 7, "behavior_keys": list(K.META_BEHAVIOR_KEYS),

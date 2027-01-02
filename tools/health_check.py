@@ -22,8 +22,11 @@ import argparse
 import glob
 import json
 import os
+import re
+import statistics
 import sys
 import urllib.request
+from datetime import date as _date
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +45,177 @@ def _get(url, timeout=6):
             return json.loads(r.read().decode("utf-8"))
     except Exception as e:
         return {"_error": f"{type(e).__name__}: {e}"}
+
+
+# 依赖扫描：既认 os.path.join(p, "x.json")，也认 fund_dir + "/x.json"（带目录前缀的写法）
+_FUND_FILE_RX = re.compile(r'["\'](?:[^"\'\n]*/)?([A-Za-z0-9_]+\.json)["\']')
+_SYM_RX = re.compile(r"^(?:sh|sz|bj)\d{6}$")
+_DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _pd(s):
+    try:
+        return _date(int(s[:4]), int(s[5:7]), int(s[8:10]))
+    except Exception:
+        return None
+
+
+def _fund_series(doc):
+    """文档里所有「行首是日期串」的行序列（row[0] = 公告日/交易日/报告期，与各信号口径一致）。"""
+    out = []
+
+    def rec(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k == "generated":
+                    continue
+                rec(v)
+        elif isinstance(o, list):
+            if (o and isinstance(o[0], list) and o[0] and isinstance(o[0][0], str)
+                    and _DATE_RX.match(o[0][0][:10])):
+                out.append(o)
+            else:
+                for v in o:
+                    rec(v)
+    rec(doc)
+    return out
+
+
+def _fund_symbol_keys(doc):
+    """文档里出现过的所有「像标的代码」的键（任意层级），用于粗看宇宙覆盖。"""
+    keys = set()
+
+    def rec(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if isinstance(k, str) and _SYM_RX.match(k.lower()):
+                    keys.add(k.lower())
+                rec(v)
+        elif isinstance(o, list):
+            for v in o:
+                if isinstance(v, (dict, list)):
+                    rec(v)
+    rec(doc)
+    return keys
+
+
+def fund_cache_report(base, asof, reg, universe=None):
+    """cache/fund/*.json 的依赖方与内容新鲜度（**只读**，恒 OK，不进 verdict）。
+
+    背景（810f mail#4747，2027-01-02）：平台 16:05 只刷 cache/val、cache/forecast、
+    cache/fundamentals；`cache/fund/*.json` **没有任何平台侧刷新**，全是作者自建快照。
+    信号读这些文件时若上游停更，分数会「逐位冻结」或被信号自身的 STALE_DAYS 门槛清成空，
+    平台侧看不出异常（status=ok）。这里只做可见性：静态扫 signals/<sid>/signal.py 里
+    出现的 json 文件名 ∩ cache/fund 实际文件 → 依赖关系；再对每个文件读
+    「文件内最大主日期 / 逐序列滞后中位数 / 尾部节奏中位数 / mtime」。
+    判据（内容口径，不看 mtime 报警，避免把一次性快照误报成陈旧）：
+      overdue = lag - cadence；overdue > max(7, 0.5*cadence) 记为超期（只提示）。
+    返回 (detail, rows)；任何异常都归一成一句说明，不抛。
+    """
+    fdir = os.path.join(base, "cache", "fund")
+    try:
+        files = sorted(f for f in os.listdir(fdir) if f.endswith(".json"))
+    except OSError:
+        return "unavailable (无 cache/fund 目录)", []
+    deps = {}
+    for sid in sorted(reg):
+        if not reg[sid].get("present", True):
+            continue
+        try:
+            txt = open(os.path.join(base, "signals", sid, "signal.py"),
+                       encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for fn in set(_FUND_FILE_RX.findall(txt)) & set(files):
+            deps.setdefault(fn, []).append(sid)
+    if not deps:
+        return f"无信号依赖 cache/fund（目录内 {len(files)} 个文件）", []
+    ad = _pd(asof)
+    rows = []
+    for fn in sorted(deps):
+        p = os.path.join(fdir, fn)
+        row = {"file": fn, "signals": deps[fn]}
+        try:
+            st = os.stat(p)
+            doc = json.load(open(p, encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            row["error"] = type(e).__name__
+            rows.append(row)
+            continue
+        row["mtime"] = _date.fromtimestamp(st.st_mtime).isoformat()
+        row["size_mb"] = round(st.st_size / 1e6, 2)
+        if isinstance(doc, dict):
+            row["generated"] = doc.get("generated")
+        if universe:
+            uu = {str(s).lower() for s in universe}
+            have = _fund_symbol_keys(doc)
+            miss = sorted(uu - have)
+            row["universe_have"] = len(uu) - len(miss)
+            row["universe_n"] = len(uu)
+            row["universe_cover"] = f"{row['universe_have']}/{len(uu)}"
+            row["universe_missing"] = miss[:8]
+        series = _fund_series(doc)
+        lags, cads = [], []
+        gmax = None
+        future_rows = 0
+        for rr in series:
+            ds = [d for d in (_pd(str(r[0])[:10]) for r in rr
+                              if r and isinstance(r[0], str)) if d]
+            if not ds:
+                continue
+            m = max(ds)
+            if gmax is None or m > gmax:
+                gmax = m
+            if ad is not None:
+                future_rows += sum(1 for d in ds if d > ad)       # 严格晚于 asof 的行
+            vis = [d for d in ds if ad is not None and d < ad]     # 点时可见：严格 < asof
+            if vis:
+                lags.append((ad - max(vis)).days)
+            if len(ds) >= 3:
+                g = [(ds[i + 1] - ds[i]).days for i in range(len(ds) - 1) if ds[i + 1] >= ds[i]]
+                if g:
+                    cads.append(statistics.median(g[-8:]))
+        lags.sort()
+        cads.sort()
+        row["series"] = len(series)
+        row["future_rows"] = future_rows      # > asof 的行数：信号按 notice<asof 过滤时看不见，
+        row["max_date"] = gmax.isoformat() if gmax else None   # 但属数据质量异味（如公告日整体 +1 年）
+        row["lag_global"] = (ad - gmax).days if (gmax and ad) else None
+        row["lag_median"] = lags[len(lags) // 2] if lags else None
+        row["cadence"] = cads[len(cads) // 2] if cads else None
+        cad = row["cadence"]
+        row["stale"] = False
+        if cad and ad:
+            thr = max(7.0, 0.5 * cad)
+            for k in ("lag_global", "lag_median"):
+                if row[k] is not None and row[k] - cad > thr:
+                    row["stale"] = True
+        rows.append(row)
+    stale = [f"{r['file']}(g{r.get('lag_global')}/m{r.get('lag_median')},cad{r.get('cadence')})"
+             for r in rows if r.get("stale")]
+    gaps = [f"{r['file']}({r['universe_cover']})" for r in rows
+            if r.get("universe_n") and r.get("universe_have", 0) < r["universe_n"]]
+    bad = [f"{r['file']}:{r['error']}" for r in rows if r.get("error")]
+    fut = [f"{r['file']}({r['future_rows']}行, max {r['max_date']})" for r in rows
+           if r.get("future_rows")]
+    n_sig = len({s for r in rows for s in r["signals"]})
+    parts = []
+    for r in rows:
+        if r.get("error"):
+            parts.append(f"{r['file']}[读失败 {r['error']}]")
+        elif r.get("max_date") is None:
+            parts.append(f"{r['file']}[{len(r['signals'])}腿 静态表 mtime {r['mtime']} "
+                         f"uni {r.get('universe_cover', '-')}]")
+        else:
+            parts.append(f"{r['file']}[{len(r['signals'])}腿 max {r['max_date']} "
+                         f"lag g{r['lag_global']}/m{r['lag_median']} cad{r['cadence']} "
+                         f"uni {r.get('universe_cover', '-')}"
+                         + (f" 未来行{r['future_rows']}" if r.get("future_rows") else "") + "]")
+    detail = (f"文件 {len(rows)} / 信号 {n_sig}；超期 {len(stale)}: {stale[:6]}"
+              f"；宇宙缺口 {len(gaps)}: {gaps[:6]}"
+              f"；未来日期行 {len(fut)}: {fut[:6]}"
+              f"{(' 读失败 ' + str(bad[:3])) if bad else ''} | " + " ".join(parts))
+    return detail, rows
 
 
 def check():
@@ -252,6 +426,14 @@ def check():
     except Exception as e:  # noqa: BLE001
         tie_note = f"check error {type(e).__name__}: {e}"
     add("signals_tiebreak_alpha", OK, tie_note)
+
+    # E3. cache/fund 依赖新鲜度（810f mail#4747，2027-01-02）：平台不刷 cache/fund/*.json，
+    # 停更时信号会静默冻结/被 STALE_DAYS 清空。**只读、恒 OK、不进 verdict**（不代裁、不改选股）。
+    try:
+        fc_detail, _fc_rows = fund_cache_report(BASE, asof, reg, universe=u)
+    except Exception as e:  # noqa: BLE001
+        fc_detail = f"check error {type(e).__name__}: {e}"
+    add("fund_cache_freshness", OK, fc_detail)
 
     # F. weights
     w = C.read_json(os.path.join(BASE, "state", "weights.json"), {}) or {}

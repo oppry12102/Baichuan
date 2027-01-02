@@ -976,3 +976,51 @@ commit 见 git log（add: `tools/test_universe_readpath_guard.py`）。
   docker exec 版够用（容器停着失败就失败）。
 - 另：`tools/open_preflight.py` 已进 git（eee766e），README 工具清单见 §34；改完已 POST /restart
   （pid 131579，09:13:21 CST），重启后 0 条非 BOOT 账本事件，46/46 active，n_leak=0。
+
+### §35 追加：cache/fund 只读体检 fund_cache_freshness（810f mail#4747/#4814）+ a1de mail#4789 N1/N2
+- **背景**：`src/server.py::fund_refresh_loop` 每天 16:05 只刷 `cache/val`、`cache/forecast`、
+  `cache/fundamentals`；**`cache/fund/*.json` 没有任何平台侧刷新**，全是作者自建快照。
+  上游停更时读它的信号会「逐位冻结」或被自身 `STALE_DAYS` 门槛清成空，平台侧看不出异常
+  （status=ok、n_scores 不变）。实测（asof 往后拨，用生产 ctx 与 signal.py 原样跑）：
+  · `810f__holder_conc` / `810f__ind_top10conc` / `810f__top10_conc` 2027-05-31 起 **返回 {}**（STALE_DAYS=200 门槛）；
+  · `cc80__dy` 逐月失去非零分（178 → 0 到 2027-11），`810f__accrual_quality`/`inst_flow`/`ind_instflow` 自 2027-01-31 起逐位冻结；
+  · 12 条读 cache/fund 的腿合计权重 ≈ 24.0%（最大 `cc80__earnings_quality` 5.45%、`810f__margin_cool` 3.56%）。
+- **处置（只读、恒 OK、不进 verdict、不代裁、不改选股逻辑）**：`tools/health_check.py` 新增
+  `fund_cache_freshness`：
+  · 依赖关系 = 静态扫 `signals/<sid>/signal.py` 里出现的 json 文件名（认 `os.path.join(p,"x.json")`、
+    `fund_dir + "/x.json"`、`".../cache/fund/x.json"` 三种写法）∩ `cache/fund` 实际文件；
+  · 每个文件读：文件内最大主日期（row[0] 日期串）、逐序列「点时可见（严格 < asof）滞后」中位数、
+    尾部节奏中位数、mtime、**宇宙覆盖**（universe 里多少票在文件里）、**严格晚于 asof 的行数**；
+  · 超期判据按**内容节奏**而不是 mtime（避免把一次性快照误报成陈旧）：
+    `lag - cadence > max(7, 0.5*cadence)` 才提示；坏 JSON 只记「读失败」。
+  · 2027-01-02 实测：文件 9 / 信号 12，**超期 0**；宇宙缺口 2（`dividend_dps.json` 187/200、
+    `holder_num.json` 187/200）；未来日期行 0（810f 已把 cashflow_bs 的 NOTICE_DATE 纠正为真值）。
+- **读数口径的两个坑（写给后来人）**：
+  ① `generated` / mtime 只能当线索：作者可以在停更后重跑 build 把日期刷新；
+  ② 宇宙缺口不等于错误：`dividend_dps` 缺的 13 只在 fundamentals 里全是「不分配不转增」，
+  `holder_num` 缺的 13 只是东财 RPT_HOLDERNUM_DET 没有该票 → **缺得对**。所以只提示不下结论。
+- **独立核对（只读）**：810f 第26口换掉 `cashflow_bs.json`（NOTICE_DATE 覆盖为真值）、重建
+  `dividend_dps.json`/`industry.json` 之后，我用生产 ctx + signal.py 复算 12 条腿，asof=2026-12-31
+  的打分与 `state/runs/2026-12-31/*.json` **逐位一致**（指纹 f00bb0dd1f67e598d066c582 未变）；
+  `cc80__earnings_quality` 最新档与 `cache/fundamentals` 的 `DEDUCT_RATIO` 200/200 一致
+  （更早年份有 4 处历史差异，都是同日多份财报共用一个公告日造成的归并差异，非当前档）。
+- **新回归** `tools/test_fund_cache_freshness.py`（A–L 12 例：无目录/无依赖/日频新鲜/日频停更/
+  季频节奏内/季频超期/坏 JSON/静态表/宇宙缺口/三种依赖写法/完整 check 不改 verdict/未来日期行）。
+  **31/31 tools/test_*.py rc=0**。
+- **a1de mail#4789 复核的两条已修**：
+  · **N1**（自检 D 的正则漏 `(x.get("meta") or {}).get("K")` 这类防御式写法，旧版会假绿）：
+    抽成 `scan_meta_keys()`，第 2/3 条正则补 `(?:or\s*\{\s*\}\s*\))?`，并加 **D2 常驻合成断言**
+    （含 `or {}` 的代码必须被扫到；非 meta 字典不误扫；`minute_meta` 这类变量名不算）。
+  · **N2**（`META_BAD` 注释说「status 读取展示用」但无读者、无界、两侧不对称）：
+    改为按 `(dir, type)` 去重（`_META_BAD_SEEN`），指纹侧 `meta is None` 视同缺文件不记
+    （与 `load_meta` 的 `raw not in (None, {})` 对称），注释订正为「无生产读者，坏文件由
+    health 的 `signals_meta_type` 独立检测」；测试加 E5（去重 + 对称 + 指纹值不变）。
+  · **订正①**（preflight 数字）：insufficient_cash 过期 **7 张 / 4 账本**
+    （810f__margin_cool 3、3f5d__capitulation 2、3f5d__beta_asym 1、4741__evt_subst 1），
+    我上一口总述「无 insufficient_cash 过期」写错；87 张 TTL 过期 = 87 张 open 单（21 账本）。
+  · **订正②**：`2ea3__forecast_dip_rebound` 在 preflight 里 `syms=0`（合法空仓日）→ 喂不进 bar，
+    `day_closed` 保持 2026-12-31；工具已加 `note` 字段与文本输出注脚（ok=True 属空账本噪声）。
+- **状态**：本口只改 `tools/health_check.py`、`tools/test_signals_fingerprint.py`、
+  `tools/open_preflight.py`、`src/core.py`（META_BAD 告警表，不进指纹）、docs；
+  **未重启引擎**（core.py 改动下次重启生效，语义与现网一致）、未 run_now / 未 force settle、
+  零新账本事件；weights 4668b2626df071f3 / mother_curve 5453e511c63f5155 未动。

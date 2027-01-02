@@ -211,6 +211,10 @@ def sim_one(name, asof=None, scale=1.0, day=None):
         # ok 判据只看「真损失」：负现金 / 残留 open 单 / 缺 marks / 目标残余缺口>1.5% 权益
         out["ok"] = (not neg_cash and out["open_orders_after"] == 0
                      and not missing and short_value <= 0.015 * max(eq_end, 1.0))
+        if not syms:
+            # 没有任何 marks/持仓/目标/挂单 → 一根 bar 都喂不进，引擎的 day_closed 保持原值；
+            # ok=True 但这一格是空账本噪声，读 day_closed 的人要知道（a1de mail#4789 订正②）。
+            out["note"] = "空账本：无 bar 可喂，day_closed 保持原值（非异常）"
         e.db.close()
         return out
     finally:
@@ -253,7 +257,7 @@ def main():
               f"cash={r['cash_end']:.0f} min={r['min_cash']:.0f} fills={r['fills']} "
               f"created={r['orders_created']} open_after={r['open_orders_after']} "
               f"icash={r['insufficient_cash_expiries']} neg={r['negative_cash']} "
-              f"miss={r['missing_marks']}")
+              f"miss={r['missing_marks']}" + (f"  # {r['note']}" if r.get("note") else ""))
     print(f"\n合计 {len(res)} 账本，异常 {len(bad)}")
 
 
