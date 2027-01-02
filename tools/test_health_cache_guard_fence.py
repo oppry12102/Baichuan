@@ -723,6 +723,53 @@ def test_recount_uses_report_date_not_latest_date():
             C.BASE = old_base
 
 
+def test_recount_uses_report_date_when_not_ready():
+    """W11c（a1de #6789 观察 2）：report.ready=False 时 counts 也必须按 report.date 重算。
+
+    形状（01-04 首触 assess('mkt') 未就绪：mkt 不满 201 或缺指数）：latest.date=D0=12-31、
+    report.date=D=01-04、report.ready=False、report.ready_asof=None。HEAD 的 _hd 取 report.date；
+    若有人把 _hd 改成 date if report.ready else ""（已就绪日才重算），counts 会留在 D0 的旧值
+    {d093:1}，与同一份 health 在 D 日的来源图对不上（13 例全部 ready=True，钉不住这条）。
+    """
+    with tempfile.TemporaryDirectory(prefix="sl-counts-notready-") as td:
+        old_base = C.BASE
+        C.BASE = td
+        try:
+            os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+            os.makedirs(os.path.join(td, "state"), exist_ok=True)
+            for k in ("_BARS_MEM", "_BARS_STAT", "_LAST_FETCH", "_FETCHED_TAIL"):
+                getattr(M, k).clear()
+            S1, D0 = "sh600001", "2099-01-19"
+            M.save_local_bars(S1, {D0: _daily(D0, 10.0, "d093"), D: _daily(D, 12.0, "mkt")})
+            M.save_local_bars("sh000300", {D: _daily(D, 3000.0, "mkt")})
+            hp = os.path.join(td, "state", "sources_health.json")
+            C.atomic_write_json(hp, {"version": 1, "date": D0, "ready": True, "ready_asof": D0,
+                                     "ready_source": "mkt", "ready_reasons": [], "sources": {},
+                                     "reconciliation": {}, "mkt_probe": {},
+                                     "selected_sources": {S1: {D0: "d093"}}, "audit_pending": [],
+                                     "cache_guard": {"same_value_source_changes_total": 3,
+                                                     "source_counts_on_health_date": {"d093": 1}}})
+            report = {"version": 1, "date": D, "ready": False, "ready_asof": None, "ready_source": None,
+                      "ready_reasons": ["mkt_coverage<0.98"], "sources": {}, "reconciliation": {},
+                      "mkt_probe": {}, "selected_sources": {S1: {D0: "d093", D: "d093"}},
+                      "audit_pending": [],
+                      "cache_rule": "date_union;today_mkt;history_d093;missing_sina"}
+            M.write_sources_health(report, keep_disk_cache_guard=True,
+                                   selected_sources_syms=[S1, "sh000300"])
+            h = json.load(open(hp, encoding="utf-8"))
+            g = h.get("cache_guard") or {}
+            sel = h.get("selected_sources") or {}
+            assert h.get("date") == D and h.get("ready") is False and h.get("ready_asof") is None, h
+            assert sorted(sel) == ["sh000300", S1] and sel[S1][D] == "mkt", sel
+            assert g.get("source_counts_on_health_date") == _recount(sel, D), (
+                "ready=False 时 counts 没按 report.date 重算（是否把 ready 当条件？）", g, _recount(sel, D))
+            assert g.get("source_counts_on_health_date") == {"mkt": 2}, g
+            assert g.get("source_counts_on_health_date") != _recount(sel, D0), g
+            assert g.get("same_value_source_changes_total") == 3, "其它 guard 字段应保留"
+            print("W11c ok: ready=False still recounts counts at report.date")
+        finally:
+            C.BASE = old_base
+
 if __name__ == "__main__":
     test_fence()
     test_fence_has_teeth()
@@ -737,4 +784,5 @@ if __name__ == "__main__":
     test_refresh_counts_follow_reread()
     test_refresh_counts_follow_reread_has_teeth()
     test_recount_uses_report_date_not_latest_date()
+    test_recount_uses_report_date_when_not_ready()
     print("ALL OK")

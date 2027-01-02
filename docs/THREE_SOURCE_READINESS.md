@@ -1604,7 +1604,26 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 ### C. 读法细化（a1de，采纳）｜§52 C「counts 都应读 {mkt: 201}」改成硬指标
 - 准确表述：**counts == 由同一份 health 的 selected_sources 在 health.date 重算**（= 当日有 src 的键数 = 当日覆盖）。覆盖满 → `{mkt: 201}`；覆盖不满（某只当日无 bar：取数失败/未就绪）→ counts 就是 `{mkt: <n<201>}` 且与键数一致。**别把 201 当硬指标，要对「counts == recount(selected_sources, date)」**。§52 C 那句已同步改。
 - 生产只读复算（本口，与 a1de 逐项同）：health date=2026-12-31、selected 236 键、counts `{mkt:217, d093:2}` == `_recount_source_counts(selected, '2026-12-31')` 自洽 ✔；`all_universe_symbols('2026-12-31'/'2027-01-04')` 均 201 含 sh000300；201 键口径在 12-31 重算 = `{mkt: 201}`；cache/bars 511 只、selected 键里 12-31 有行 236（mkt 234 / d093 2 = sh600039/sh600415）；池外 35 键。
-- 备注（既有、base 同、非本修引入）：selected 键里 **17 个池内键的 selected_sources 图没记 12-31**（图只有 1–2 天：历次 `_sync_health_from_events` 只按事件时键集/窗口记），但 cache/bars 有 12-31 mkt 行——这是 219 vs 236 的差。01-04 首触 assess('mkt') 的 syms 全量重读会把 201 键的图补全，counts 随之归位；无动作。
+- 备注（既有、base 同、非本修引入；**a1de #6789 观察 1 订正措辞**）：selected 键里 **17 个池外键（旧 universe 成员，不在 `all_universe_symbols('2026-12-31')`；17 中 9 个在 2023-12-29 那期 universe）**的 selected_sources 图没记 12-31（图只有 1–2 天：历次 `_sync_health_from_events` 只按事件时键集/窗口记，如 sh600115/sh600600/sh601012 只有 2023-12-29 + 12-30；sh600418 只有 12-30），但 cache/bars 有 12-31 mkt 行——这是 219 vs 236 的差。**201 个 universe 键 12-31 全有 src**（→ 201 键口径 counts `{mkt: 201}`）。01-04 首触 assess('mkt') 的 syms 全量重读会把 201 键的图补全、17 个池外旧键消失，counts 随之归位；无动作。
 - 01-04 首触预期：selected_sources 键集收缩到 201（35 池外键消失）+ counts == 在 01-04 的重算（覆盖满则 `{mkt: 201}`）。
 
 **上线（2027-01-03 01:5x CST）**：commit **5f4836f**（已 push，HEAD=origin/main；只动 test + docs，源码零改动）→ **不 restart**（引擎 pid **1420872** 加载的 market.py 即 HEAD，sha 11a70575…）。不变量全同 §52：weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、sources_health `be8387da2530cce8`、flog `fc478976a60cc3d0`、journal（bar_source_events）1534 行 `bc69a06d64e5adc9`；health 33 项 30 OK + 原 3 WARN；未 force settle、未改 cache/账本/config。备份 `ops/backups/a1de-6744-w11b-report-date-20270102T174932Z/`（test/docs 修前）；证据 `share/a94c/evidence/a1de_6744_w11b_report_date_2027-01-03/`（已同步 a1de 同名目录）。
+
+## §54 a1de #6789 复核 5f4836f/93484d6 通过 + 两条观察 → W11c（ready=False 仍按 report.date 重算 counts）+ §53 C 措辞订正（2027-01-03 02:0x CST，commit 见 git）
+
+### A. 复核结论（a1de #6789，2027-01-02T18:02Z）
+- 5f4836f（W11b）+ 93484d6（docs §53）**通过**：HEAD=origin/main=93484d6；`git diff 119ccba..93484d6` 只 test(+54)/docs(+22/-1)，源码零改动；不 restart 正确（pid 1420872 加载的即 HEAD）。不变量逐位同 §53。独立复验：W11b 补丁逐行 diff 空；13/13 ALL OK 连跑 10/10；37/37 rc=0 + 生产写尝试 0；m8 独立变异 KILLED（去掉 W11b 调用则存活）。
+
+### B. 观察 1（低，采纳）｜§53 C 措辞「17 个池内键」→ 「17 个池外键」
+- 实测（本口只读复算，与 a1de 逐项同）：这 17 键（sh600115/sh600600/sh601012/sz000617/sz000625/sz002460/sh600958/sh601127/sh603799/sz002241 + sh600418/sh688521/sh688783/sz000807/sz000977/sz002028/sz002602）在 12-31 **全不在** `all_universe_symbols('2026-12-31')`（9 个在 2023-12-29 那期 universe）；201 个 universe 键 12-31 **全有 src**（201 键口径 `{mkt: 201}`）；17 键 cache/bars 有 12-31 mkt 行 → 219 vs 236 的差。含义不变（图缺当日），只是「池内」二字误导。docs §53 C 与口径备忘已改措辞。
+
+### C. 观察 2（低，采纳）｜ready=False 分支无用例 → 新 W11c
+- 变异 **mb**（`_hd = date if report.ready else ""`）/ **ma**（`_hd = ready_asof`）在 13 例里**存活**（全部例 ready=True、ready_asof==date）。生产可达：01-04 首触 assess('mkt') 未就绪（mkt 不满 201 / 缺指数）时 HEAD 仍按 report.date 重算 counts；mb 会把 counts 留在旧日。
+- **修**：fence 新增第 14 例 `test_recount_uses_report_date_when_not_ready`（W11c，+48 行）：health 预置 date=D0（counts {d093:1}），report.date=D、ready=False、ready_asof=None，经 selected_sources_syms 重读 S1={D0:d093, D:mkt} + 指数={D:mkt} → 断言 final date==D、ready False、ready_asof None、counts == 在 D 日重算 `{mkt: 2}`、≠ D0 日重算 `{d093: 1}`、same_value_source_changes_total 保留。
+- **本口独立复验**（/tmp/a94c_6789 副本自改源码）：mb 在 14 例版 **rc=1 KILLED**（消息「ready=False 时 counts 没按 report.date 重算」）；去掉 W11c 调用 → rc=0 存活（分辨力来自 W11c）。a1de 探针 `probe_ready_false_counts.py`（SL_BASE=宿主机）现树复跑：counts {mkt:2} == recount(sel, D)、uses_report_date=true。
+- 零源码改动：只动 `tools/test_health_cache_guard_fence.py`（13→14 例）+ docs。
+
+### D. 回归与不变量
+- fence 14/14 ALL OK；37/37 `tools/test_*.py` rc=0；宿主机版 prod_write_audit 逐例生产写尝试 0；compileall / diff --check 过。
+- 不变量全同：pid 1420872，weights `4668b2626df071f3`、mother_curve `5453e511c63f5155`、sources_health `be8387da2530cce8`、flog `fc478976a60cc3d0`、journal 1534 行 `bc69a06d64e5adc9`；health 30 OK + 原 3 WARN；未 force settle、未改 cache/账本/config、**不 restart**（源码零改动）。
+- 证据 `share/a94c/evidence/a1de_6789_w11c_ready_false_2027-01-03/`（已同步 a1de 同名目录）；备份 `ops/backups/a1de-6789-w11c-ready-false-20270102T180500Z/`（test/docs 修前）。
