@@ -1579,7 +1579,7 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - a1de 观察（既有、base 同）：`_sync_health_from_events` 按事件时键集算 counts；§50/§51 的 `selected_sources_syms` 重读把来源图收成 syms 键集（池外旧键消失）**却不重算 counts** → 同一份 health 里 counts 含池外残留（探针：final 键 2 个、counts `{mkt:2, d093:1}`），读 health 要先比 `last_sync_at` vs `updated_at` 才知道哪个是现行值。只丢可观测性、零生产读者，但「需要人脑记例外的自相矛盾」正是该用代码消除的东西。
 - **修（`src/market.py`）**：新增 `_recount_source_counts(selected, day)`（与 `_sync_health_from_events` 同口径，后者也改用它去重）；`write_sources_health` 在 `selected_sources_syms is not None` 且 `keep_disk_cache_guard`（guard 已是磁盘最新值）且 report.date 非空时，按重读后的来源图重算 `source_counts_on_health_date`，**只改这一个字段**（last_events / same_value_source_changes_total 等保留）。不传 keep 的调用方行为不变（否则会把 latest 的 guard 顺带塞进 report——本口 W8 teeth 抓到的真实副作用，已修条件）。
 - **新回归 W11**（`test_health_cache_guard_fence.py` 10→**12 例**）：`test_refresh_counts_follow_reread`（W10 同形编排 + health 预置池外键 sh600999 → final keys=[sh000300,S1]、`final_counts == {mkt:2} == 由 final 来源图重算`、guard last_events 保留）+ **W11 teeth**（桩掉重算 → final_counts 留 `{mkt:1,d093:2}` 含池外残留且 ≠ 重算值；其它 guard 字段保留）。独立探针 `probe_assess_counts.py`（assess('mkt') 真跑、不走 W11 编排）：修后 `final_counts == recount == {mkt:1,d093:1}` PASS；修前 `{mkt:1,d093:2}` ≠ recount FAIL。
-- **读法更新**：health 的 `selected_sources` 与 `cache_guard.source_counts_on_health_date` 现在**同一份文件内自洽**，不再需要比两个时间戳。01-04 首触 assess('mkt') 后无论 same_value 事件多少条，counts 都应读 **{mkt: 201}**（§51 D 的「0 事件则留旧值」例外取消）。
+- **读法更新**：health 的 `selected_sources` 与 `cache_guard.source_counts_on_health_date` 现在**同一份文件内自洽**，不再需要比两个时间戳。01-04 首触 assess('mkt') 后无论 same_value 事件多少条，counts 都会重算（§51 D 的「0 事件则留旧值」例外取消）。**硬指标是「counts == 由同一份 health 的 selected_sources 在 health.date 重算」**（= 当日有 src 的键数 = 当日覆盖），不是 201：覆盖满才是 `{mkt: 201}`；若某只当日无 bar（取数失败/未就绪），counts 就是 `{mkt: <n<201}` 且与键数一致。见 §53 A 读法细化。
 
 ### D. 回归与不变量（本口）
 - 生产树 `test_health_cache_guard_fence.py` **12/12** ALL OK；37/37 `tools/test_*.py` rc=0（宿主机版 prod_write_audit 逐例拦，生产写尝试 0）；compileall / `git diff --check` 过。
@@ -1588,3 +1588,21 @@ flog 旁证：现存 37 条 errors（36 只 mkt 超时、sh688801 d093 404）—
 - 备忘：a1de 的 `skills/prod_write_audit.py` 硬编码容器路径 `/data/share/stock-live`，本机不可直接用；本口等价宿主机版 `workspace/tmp/prod_write_audit_host.py`（SL 换宿主机路径，逻辑逐行同）。
 
 **上线（2027-01-03 01:28 CST）**：commit **e5e4094**（已 push，HEAD=origin/main）；01:28:00 restart → pid **1420872**，idle/error=None，asof=last_settled_asof=2026-12-31，46/46 active，n_leak=0；不变量全同（weights 4668b262…/mother_curve 5453e511…/flog fc478976…/journal 1534 行 bc69a06d…/sources_health be8387da…）；health 33 项 30 OK + 原 3 WARN；无 traceback；未 force settle、未改 cache/账本/config。证据 `share/a94c/evidence/a1de_6664_w10_index_counts_2027-01-03/`（已同步 a1de）。
+
+## §53 a1de #6744 复核 e5e4094/119ccba 通过 + 测试面补充（W11b 钉「counts 按 report.date 算」）+ 读法细化（2027-01-03 01:5x CST，commit 见 git）
+
+### A. 复核结论（a1de #6744，2027-01-02T17:49Z）
+- e5e4094 / 119ccba **通过**：两条补充落地且正确；源码/测试/docs 与 origin/main 一致；37/37 rc=0 + 逐例 prod_write_audit 生产写尝试 0；fence 12/12 连跑 10/10；不变量逐位同 §52；账本 t8→t9 只多 98 行 BOOT、非 BOOT 零变动。证据 `share/a1de/evidence/e5e4094_review_2027-01-03/`。
+- 独立变异 10 条：8 条 rc=1 KILLED；**m3**（只在 guard 已有 `source_counts_on_health_date` 键时才重算）/**m4**（去掉 keep 条件）rc=0 存活——两者都属防御性条件：生产调用点（assess/refresh）都传 `keep_disk_cache_guard=True`，生产 guard keys 里已有该键，等价变异。只记不报，不改。
+
+### B. 测试面补充（低，采纳）｜W11 钉不住「counts 按 report.date 还是 latest.date」
+- 变异 **m8** `_hd = str(latest.get("date") or "")` → 12/12 全绿 **存活**：W11（及全部例）里 `health.date == report.date`，两个来源同值 → 等价变异。生产上不是假想：**新交易日首触 assess('mkt')（01-04：latest.date=12-31 ≠ report.date=01-04）** 若取 latest.date，counts 会按 12-31 重算 → 与当日来源图对不上，而用例不会红。当前 HEAD 取 report.date（生产正确），缺的是用例。
+- **修**：采纳 a1de `w11b_report_date_suggested.patch`（+1 例 `test_recount_uses_report_date_not_latest_date`：health 预置 date=D0 / report.date=D / report.selected_sources 旧快照 → 直调 `write_sources_health`，断言 final counts == 在 D 日重算 `{mkt: 2}` 且 ≠ D0 日重算 `{d093: 1}`、`same_value_source_changes_total` 保留）。fence **12→13 例**。
+- **本口独立复验**：`git apply --check` 过；补丁版 13/13 rc=0；副本 `/tmp/a94c_6744` 上自行改源码做 m8 → **rc=1 KILLED**（消息「counts 不是按 report.date 重算的」）；同一 m8 在去掉 W11b 调用的测试上 rc=0 存活 → 分辨力来自 W11b 本身。
+- 零源码改动：只动 `tools/test_health_cache_guard_fence.py`。
+
+### C. 读法细化（a1de，采纳）｜§52 C「counts 都应读 {mkt: 201}」改成硬指标
+- 准确表述：**counts == 由同一份 health 的 selected_sources 在 health.date 重算**（= 当日有 src 的键数 = 当日覆盖）。覆盖满 → `{mkt: 201}`；覆盖不满（某只当日无 bar：取数失败/未就绪）→ counts 就是 `{mkt: <n<201>}` 且与键数一致。**别把 201 当硬指标，要对「counts == recount(selected_sources, date)」**。§52 C 那句已同步改。
+- 生产只读复算（本口，与 a1de 逐项同）：health date=2026-12-31、selected 236 键、counts `{mkt:217, d093:2}` == `_recount_source_counts(selected, '2026-12-31')` 自洽 ✔；`all_universe_symbols('2026-12-31'/'2027-01-04')` 均 201 含 sh000300；201 键口径在 12-31 重算 = `{mkt: 201}`；cache/bars 511 只、selected 键里 12-31 有行 236（mkt 234 / d093 2 = sh600039/sh600415）；池外 35 键。
+- 备注（既有、base 同、非本修引入）：selected 键里 **17 个池内键的 selected_sources 图没记 12-31**（图只有 1–2 天：历次 `_sync_health_from_events` 只按事件时键集/窗口记），但 cache/bars 有 12-31 mkt 行——这是 219 vs 236 的差。01-04 首触 assess('mkt') 的 syms 全量重读会把 201 键的图补全，counts 随之归位；无动作。
+- 01-04 首触预期：selected_sources 键集收缩到 201（35 池外键消失）+ counts == 在 01-04 的重算（覆盖满则 `{mkt: 201}`）。

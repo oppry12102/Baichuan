@@ -24,6 +24,10 @@ W9（a1de #6430 B）：selected_sources 同病——栅栏只换 cache_guard，�
   final selected_sources[S2] 必须 == 磁盘 cache/bars（不是 T1 的旧快照 {D_prev: d093}），
   source_counts_on_health_date 必须是 {d093:1, mkt:1}（S1 仍 d093、S2 已 mkt）。
 
+W11b（a1de #6664 复核补充，2027-01-03）：W11 的 health.date == report.date，钉不住「_hd 取 report.date 还是 latest.date」
+  （变异 _hd=latest.date 12/12 全绿存活）。新交易日首触 assess（01-04：latest.date=12-31、report.date=01-04）两者不同：
+  health 预置 date=D0、report.date=D → final counts 必须 == 在 D 日重算 {mkt: 2}，不是 D0 日的 {d093: 1}。
+
 W11（a1de #6664 读法补充，2027-01-03）：write_sources_health 用 selected_sources_syms 重读后来源图收成
   syms 键集（池外旧键消失），但 source_counts_on_health_date 只在 _sync_health_from_events 按「事件时的
   键集」算、不随重算 → 同一份 health 里 counts 与 selected_sources 自相矛盾（要靠 last_sync_at vs
@@ -670,6 +674,55 @@ def test_refresh_counts_follow_reread_has_teeth():
             M._recount_source_counts = orig_counts
 
 
+
+
+def test_recount_uses_report_date_not_latest_date():
+    """W11b：counts 必须按 report.date（新就绪日）重算，不是按磁盘 latest.date（上一交易日）。
+
+    生产形状（01-04 首触 assess('mkt')）：latest.date=12-31 ≠ report.date=01-04；
+    若 _hd 取 latest.date，counts 会按旧日重算 → 与 final selected_sources 在新日的数据对不上。
+    直调 write_sources_health（不走 W10/W11 编排）：health 预置 date=D0、来源图 {S1:{D0:d093}}，
+    report.date=D、来源图经 selected_sources_syms 重读为 S1={D0:d093, D:mkt} + 指数={D:mkt}
+    → final counts 必须 == 在 D 日重算 {mkt: 2}（不是 D0 日的 {d093: 1}）。
+    """
+    with tempfile.TemporaryDirectory(prefix="sl-counts-date-") as td:
+        old_base = C.BASE
+        C.BASE = td
+        try:
+            os.makedirs(os.path.join(td, "cache", "bars"), exist_ok=True)
+            os.makedirs(os.path.join(td, "state"), exist_ok=True)
+            for k in ("_BARS_MEM", "_BARS_STAT", "_LAST_FETCH", "_FETCHED_TAIL"):
+                getattr(M, k).clear()
+            S1, D0 = "sh600001", "2099-01-19"
+            M.save_local_bars(S1, {D0: _daily(D0, 10.0, "d093"), D: _daily(D, 12.0, "mkt")})
+            M.save_local_bars("sh000300", {D: _daily(D, 3000.0, "mkt")})
+            hp = os.path.join(td, "state", "sources_health.json")
+            C.atomic_write_json(hp, {"version": 1, "date": D0, "ready": True, "ready_asof": D0,
+                                     "ready_source": "mkt", "ready_reasons": [], "sources": {},
+                                     "reconciliation": {}, "mkt_probe": {},
+                                     "selected_sources": {S1: {D0: "d093"}}, "audit_pending": [],
+                                     "cache_guard": {"same_value_source_changes_total": 3,
+                                                     "source_counts_on_health_date": {"d093": 1}}})
+            report = {"version": 1, "date": D, "ready": True, "ready_asof": D, "ready_source": "mkt",
+                      "ready_reasons": [], "sources": {}, "reconciliation": {}, "mkt_probe": {},
+                      "selected_sources": {S1: {D0: "d093", D: "d093"}}, "audit_pending": [],
+                      "cache_rule": "date_union;today_mkt;history_d093;missing_sina"}
+            M.write_sources_health(report, keep_disk_cache_guard=True,
+                                   selected_sources_syms=[S1, "sh000300"])
+            h = json.load(open(hp, encoding="utf-8"))
+            g = h.get("cache_guard") or {}
+            sel = h.get("selected_sources") or {}
+            assert h.get("date") == D, h.get("date")
+            assert g.get("source_counts_on_health_date") == _recount(sel, D), (
+                "counts 不是按 report.date 重算的（是否取了磁盘 latest.date？）", g, _recount(sel, D))
+            assert g.get("source_counts_on_health_date") == {"mkt": 2}, g
+            assert g.get("source_counts_on_health_date") != _recount(sel, D0), g
+            assert g.get("same_value_source_changes_total") == 3, "其它 guard 字段应保留"
+            print("W11b ok: counts recounted at report.date (not latest.date)")
+        finally:
+            C.BASE = old_base
+
+
 if __name__ == "__main__":
     test_fence()
     test_fence_has_teeth()
@@ -683,4 +736,5 @@ if __name__ == "__main__":
     test_refresh_selected_sources_fence_has_teeth()
     test_refresh_counts_follow_reread()
     test_refresh_counts_follow_reread_has_teeth()
+    test_recount_uses_report_date_not_latest_date()
     print("ALL OK")
